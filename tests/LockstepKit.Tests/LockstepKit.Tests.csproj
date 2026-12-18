@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <RootNamespace>LockstepKit.Tests</RootNamespace>
+    <AssemblyName>LockstepKit.Tests</AssemblyName>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <LibsDir>$(MSBuildThisFileDirectory)..\..\Libs\</LibsDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\LockstepKit.Core\LockstepKit.Core.csproj" />
+    <ProjectReference Include="..\..\src\LockstepKit.Protocol\LockstepKit.Protocol.csproj" />
+    <ProjectReference Include="..\..\src\LockstepKit.Simulation\LockstepKit.Simulation.csproj" />
+    <ProjectReference Include="..\..\src\LockstepKit.Replay\LockstepKit.Replay.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="LiteNetLib">
+      <HintPath>$(LibsDir)LiteNetLib.1.3.5\lib\netstandard2.1\LiteNetLib.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
+</Project>

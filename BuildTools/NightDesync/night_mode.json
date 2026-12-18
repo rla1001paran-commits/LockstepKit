@@ -1,0 +1,5 @@
+{
+  "judge": true,
+  "judgeUntil": "06:00",
+  "net": "server"
+}
