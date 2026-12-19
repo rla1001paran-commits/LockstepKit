@@ -8,6 +8,12 @@ using LockstepKit.Simulation.Deterministic;
 
 namespace LockstepKit.Playtest
 {
+    public enum ResourceType : byte
+    {
+        TypeA = 0, // 생체 비중 높음 (미네랄 / 바이오 크리스탈)
+        TypeB = 1, // 기계 비중 높음 (에너지 코어 / 가스)
+    }
+
     public enum UnitKind
     {
         Base = 0,
@@ -17,6 +23,8 @@ namespace LockstepKit.Playtest
         Worker = 4,
         Barracks = 5,
         Turret = 6,
+        Range = 7,    // 생체 원거리(Ranger) 전용 생산 건물 (사격장)
+        Factory = 8,  // 기계 전차(Heavy) 전용 생산 건물 (군수공장)
     }
 
     public enum UnitOrder
@@ -31,19 +39,39 @@ namespace LockstepKit.Playtest
     }
 
     /// <summary>
-    /// 1:1:1:1(4인 개인전 FFA) 및 1:1(2인) 지원 결정론적 RTS 시뮬레이션 시스템 (<see cref="ISimSystem"/>).
-    /// - 경제/건설: 일꾼(Worker) 광물 채집 → 본영 반납 → 병영(Barracks)/방어 포탑(Turret) 건설 → 병력 생산
-    /// - 지형: 평지(Lv1) / 고지대(Lv2, 사거리+1.8m·공격력+30%) / 경사로(오르막 80%·내리막 115%) / 얕은 물(이속 55%) / 깊은 물·절벽 산(통행 불가)
-    /// - 길찾기: 정수 기반 고도·절벽 인식 결정론적 8방향 A* (<see cref="TerrainMap"/>)
-    /// - 진영 구성: 1:1:1:1 개인전 (P1 파랑 vs P2 빨강 vs P3 시안 vs P4 주황)
+    /// 256x256 1:1:1:1(4인 FFA) 및 1:1(2인) 지원 결정론적 RTS 시뮬레이션 시스템 (<see cref="ISimSystem"/>).
+    /// - 이중 자원(A 생체 비중 / B 기계 비중), 1자원 1유닛 독점 점유, 빈 자원 없을 시 최단 완료 자원 대기
+    /// - 순수 채집 경제 (자동/처치 수입 없음), 본진 1개 + 일꾼 1기 시작, 본진 멀티 확장 가능
+    /// - 모든 전투/일꾼 유닛별 전용 생산 건물: Base→Worker, Barracks→Infantry, Range→Ranger, Factory→Heavy
     /// </summary>
     public sealed class PlaytestRtsSystem : ISimSystem
     {
         public const int MapWidthMm = TerrainMap.Width * TerrainMap.TileSizeMm;
         public const int MapHeightMm = TerrainMap.Height * TerrainMap.TileSizeMm;
-        public const int StartResources = 240;
-        public const int HealCost = 40;
+        public const int StartResourceA = 50;
+        public const int StartResourceB = 0;
+        public const int HealCostA = 40;
+        public const int HealCostB = 0;
         public const int HealAmount = 35;
+        public const int GatherDurationTicks = 20;
+        public const int MaxUnitsPerPlayer = 64;
+        public const int MaxWorkersPerPlayer = 24;
+
+        public readonly struct ExpansionSite
+        {
+            public readonly int Xmm;
+            public readonly int Ymm;
+            public readonly bool IsMain;
+            public readonly bool IsRich;
+
+            public ExpansionSite(int xMm, int yMm, bool isMain, bool isRich)
+            {
+                Xmm = xMm;
+                Ymm = yMm;
+                IsMain = isMain;
+                IsRich = isRich;
+            }
+        }
 
         public sealed class ResourceNode
         {
@@ -53,6 +81,8 @@ namespace LockstepKit.Playtest
             public int Remaining;
             public int MaxAmount;
             public bool IsRich;
+            public ResourceType Type;
+            public int OccupiedByUnitId = -1;
         }
 
         public sealed class UnitState
@@ -83,8 +113,11 @@ namespace LockstepKit.Playtest
 
             // 경제·건설 상태 (결정론)
             public int CarryAmount;
+            public ResourceType CarryType;
+            public ResourceType DesiredResourceType;
             public int TargetResourceId;
             public int GatherWorkTicks;
+            public bool IsWaitingForResource;
             public bool IsUnderConstruction;
             public int BuildProgress;
             public int BuildTotalTicks;
@@ -114,6 +147,7 @@ namespace LockstepKit.Playtest
             public int FromXmm, FromYmm, ToXmm, ToYmm;
             public bool IsBuild;
             public bool IsRich;
+            public ResourceType ResourceType;
             public int SpawnTick;
         }
 
@@ -122,13 +156,15 @@ namespace LockstepKit.Playtest
 
         public TerrainMap Terrain { get; } = new TerrainMap();
 
-        /// <summary>활성 플레이어 수 (2 = 1v1, 4 = 2v2). 게임 시작 시 명부 길이에 맞춰 설정됩니다.</summary>
+        /// <summary>활성 플레이어 수 (2 = 1v1, 4 = 1:1:1:1 FFA). 게임 시작 시 명부 길이에 맞춰 설정됩니다.</summary>
         public int ActivePlayerCount { get; set; } = 4;
 
         private readonly DeterministicRandom _rng;
-        private readonly List<UnitState> _units = new List<UnitState>(160);
-        private readonly List<ResourceNode> _resourceNodes = new List<ResourceNode>(32);
-        private readonly Dictionary<int, int> _resources = new Dictionary<int, int>();
+        private readonly List<UnitState> _units = new List<UnitState>(256);
+        private readonly List<ResourceNode> _resourceNodes = new List<ResourceNode>(128);
+        private readonly List<ExpansionSite> _expansionSites = new List<ExpansionSite>(16);
+        private readonly Dictionary<int, int> _resourceA = new Dictionary<int, int>();
+        private readonly Dictionary<int, int> _resourceB = new Dictionary<int, int>();
         private readonly List<AttackEffect> _recentEffects = new List<AttackEffect>(64); // 표시 전용
         private readonly List<WorkEffect> _recentWorkEffects = new List<WorkEffect>(64); // 표시 전용
         private int _nextUnitId = 1;
@@ -138,6 +174,7 @@ namespace LockstepKit.Playtest
 
         public IReadOnlyList<UnitState> Units => _units;
         public IReadOnlyList<ResourceNode> ResourceNodes => _resourceNodes;
+        public IReadOnlyList<ExpansionSite> ExpansionSites => _expansionSites;
         public IReadOnlyList<AttackEffect> RecentEffects => _recentEffects;
         public IReadOnlyList<WorkEffect> RecentWorkEffects => _recentWorkEffects;
         /// <summary>0=진행 중, 1~4=해당 플레이어 승리(1:1:1:1 FFA / 1:1), -1=무승부.</summary>
@@ -148,13 +185,46 @@ namespace LockstepKit.Playtest
             _rng = rng;
         }
 
-        public static bool IsBuilding(UnitKind kind) => kind == UnitKind.Base || kind == UnitKind.Barracks || kind == UnitKind.Turret;
-        public static bool IsCombatUnit(UnitKind kind) => kind == UnitKind.Infantry || kind == UnitKind.Ranger || kind == UnitKind.Heavy;
+        public static bool IsBuilding(UnitKind kind)
+            => kind == UnitKind.Base || kind == UnitKind.Barracks || kind == UnitKind.Turret
+            || kind == UnitKind.Range || kind == UnitKind.Factory;
+
+        public static bool IsCombatUnit(UnitKind kind)
+            => kind == UnitKind.Infantry || kind == UnitKind.Ranger || kind == UnitKind.Heavy;
+
+        public static UnitKind GetProducerBuilding(UnitKind unitKind)
+        {
+            switch (unitKind)
+            {
+                case UnitKind.Worker: return UnitKind.Base;
+                case UnitKind.Infantry: return UnitKind.Barracks;
+                case UnitKind.Ranger: return UnitKind.Range;
+                case UnitKind.Heavy: return UnitKind.Factory;
+                default: return UnitKind.Base;
+            }
+        }
 
         public static int GetTeamId(int playerId) => playerId;
         public static bool IsEnemy(int pA, int pB) => pA != pB;
 
-        public int GetResource(int playerId) => _resources.TryGetValue(playerId, out int v) ? v : 0;
+        public int GetResourceA(int playerId) => _resourceA.TryGetValue(playerId, out int v) ? v : 0;
+        public int GetResourceB(int playerId) => _resourceB.TryGetValue(playerId, out int v) ? v : 0;
+        public int GetResource(int playerId) => GetResourceA(playerId);
+
+        public bool CanAfford(int playerId, int costA, int costB)
+            => GetResourceA(playerId) >= costA && GetResourceB(playerId) >= costB;
+
+        public bool CanAfford(int playerId, UnitKind kind)
+        {
+            GetUnitCost(kind, out int costA, out int costB);
+            return CanAfford(playerId, costA, costB);
+        }
+
+        private void SpendResources(int playerId, int costA, int costB)
+        {
+            _resourceA[playerId] = GetResourceA(playerId) - costA;
+            _resourceB[playerId] = GetResourceB(playerId) - costB;
+        }
 
         public int CountUnits(int playerId, bool includeBase = false)
         {
@@ -180,6 +250,27 @@ namespace LockstepKit.Playtest
             return c;
         }
 
+        public int CountWorkersByResourceType(int playerId, ResourceType type)
+        {
+            int c = 0;
+            for (int i = 0; i < _units.Count; i++)
+            {
+                var u = _units[i];
+                if (u.Hp <= 0 || u.OwnerId != playerId || u.Kind != UnitKind.Worker) continue;
+                if (u.Order == UnitOrder.Gather)
+                {
+                    var node = FindResourceNode(u.TargetResourceId);
+                    var rt = node != null ? node.Type : u.DesiredResourceType;
+                    if (rt == type) c++;
+                }
+                else if (u.Order == UnitOrder.ReturnResource && u.CarryType == type)
+                {
+                    c++;
+                }
+            }
+            return c;
+        }
+
         public int CountTeamUnits(int teamId, bool includeBase = false)
         {
             int c = 0;
@@ -192,27 +283,42 @@ namespace LockstepKit.Playtest
             return c;
         }
 
-        public static int GetUnitCost(UnitKind kind)
+        /// <summary>
+        /// 자원 비용: A타입(생체/기본 인프라 비중 높음), B타입(기계/하이테크 비중 높음).
+        /// </summary>
+        public static void GetUnitCost(UnitKind kind, out int costA, out int costB)
         {
             switch (kind)
             {
-                case UnitKind.Worker: return 40;
-                case UnitKind.Infantry: return 50;
-                case UnitKind.Ranger: return 80;
-                case UnitKind.Heavy: return 140;
-                case UnitKind.Barracks: return 120;
-                case UnitKind.Turret: return 90;
-                default: return 0;
+                case UnitKind.Worker:   costA = 40;  costB = 0;   break; // 본진 생산
+                case UnitKind.Infantry: costA = 50;  costB = 0;   break; // 생체 보병 (A 100%)
+                case UnitKind.Ranger:   costA = 65;  costB = 20;  break; // 생체 원거리 (A 높음, B 소량)
+                case UnitKind.Heavy:    costA = 50;  costB = 100; break; // 기계 중전차 (B 비중 높음!)
+                case UnitKind.Base:     costA = 280; costB = 0;   break; // 멀티 확장 본진
+                case UnitKind.Barracks: costA = 100; costB = 0;   break; // 보병 생산 건물
+                case UnitKind.Range:    costA = 110; costB = 20;  break; // 원거리 생산 건물
+                case UnitKind.Factory:  costA = 110; costB = 60;  break; // 기계 생산 건물
+                case UnitKind.Turret:   costA = 70;  costB = 30;  break; // 방어 포탑
+                default:                costA = 0;   costB = 0;   break;
             }
+        }
+
+        public static int GetUnitCost(UnitKind kind)
+        {
+            GetUnitCost(kind, out int a, out _);
+            return a;
         }
 
         public static int GetBuildingBuildTicks(UnitKind kind)
         {
             switch (kind)
             {
-                case UnitKind.Barracks: return 60;
+                case UnitKind.Base: return 95;
+                case UnitKind.Barracks: return 55;
+                case UnitKind.Range: return 60;
+                case UnitKind.Factory: return 70;
                 case UnitKind.Turret: return 45;
-                default: return 40;
+                default: return 50;
             }
         }
 
@@ -221,7 +327,9 @@ namespace LockstepKit.Playtest
             switch (kind)
             {
                 case UnitKind.Base: return 2_400;
-                case UnitKind.Barracks: return 2_100;
+                case UnitKind.Barracks: return 2_050;
+                case UnitKind.Range: return 2_000;
+                case UnitKind.Factory: return 2_200;
                 case UnitKind.Turret: return 1_350;
                 case UnitKind.Heavy: return 1_150;
                 case UnitKind.Infantry: return 850;
@@ -236,7 +344,9 @@ namespace LockstepKit.Playtest
             Terrain.BuildDefault2v2RiverMap();
             _units.Clear();
             _resourceNodes.Clear();
-            _resources.Clear();
+            _expansionSites.Clear();
+            _resourceA.Clear();
+            _resourceB.Clear();
             _recentEffects.Clear();
             _recentWorkEffects.Clear();
             _nextUnitId = 1;
@@ -248,60 +358,126 @@ namespace LockstepKit.Playtest
 
             int players = ActivePlayerCount >= 4 ? 4 : 2;
             for (int p = 1; p <= players; p++)
-                _resources[p] = StartResources;
+            {
+                _resourceA[p] = StartResourceA;
+                _resourceB[p] = StartResourceB;
+            }
 
             if (players == 2)
             {
-                SpawnStartingForce(1, 16_000, 16_000, dirX: 1, dirY: 1);
-                SpawnStartingForce(2, MapWidthMm - 16_000, MapHeightMm - 16_000, dirX: -1, dirY: -1);
+                SpawnStartingForce(1, 24_000, 24_000, dirX: 1, dirY: 1);
+                SpawnStartingForce(2, MapWidthMm - 24_000, MapHeightMm - 24_000, dirX: -1, dirY: -1);
             }
             else
             {
-                // 128x128 4코너 → 중앙 집결 2:2 배치 (Team 0: NW P1, SW P3 vs Team 1: NE P2, SE P4)
-                SpawnStartingForce(1, 16_000, 16_000, dirX: 1, dirY: 1);
-                SpawnStartingForce(3, 16_000, MapHeightMm - 16_000, dirX: 1, dirY: -1);
-                SpawnStartingForce(2, MapWidthMm - 16_000, 16_000, dirX: -1, dirY: 1);
-                SpawnStartingForce(4, MapWidthMm - 16_000, MapHeightMm - 16_000, dirX: -1, dirY: -1);
+                // 256x256 4코너 1:1:1:1 FFA 배치
+                SpawnStartingForce(1, 24_000, 24_000, dirX: 1, dirY: 1);
+                SpawnStartingForce(2, MapWidthMm - 24_000, 24_000, dirX: -1, dirY: 1);
+                SpawnStartingForce(3, 24_000, MapHeightMm - 24_000, dirX: 1, dirY: -1);
+                SpawnStartingForce(4, MapWidthMm - 24_000, MapHeightMm - 24_000, dirX: -1, dirY: -1);
             }
         }
 
         private void SpawnMapResourceNodes()
         {
-            // 4개 모서리 본영 요새 내 일반 광물 지대 (각 본영당 4개 × 1,500)
-            AddResourceNode(8_500, 10_500, 1500, false);
-            AddResourceNode(11_500, 8_500, 1500, false);
-            AddResourceNode(8_500, 15_500, 1500, false);
-            AddResourceNode(15_500, 8_500, 1500, false);
+            // ── 1) 4개 모서리 본진 (각 6 A × 2,500 + 3 B × 2,500 = 22,500 자원) ──
+            AddMainBaseCluster(24_000, 24_000, mirrorX: false, mirrorY: false);
+            AddMainBaseCluster(MapWidthMm - 24_000, 24_000, mirrorX: true, mirrorY: false);
+            AddMainBaseCluster(24_000, MapHeightMm - 24_000, mirrorX: false, mirrorY: true);
+            AddMainBaseCluster(MapWidthMm - 24_000, MapHeightMm - 24_000, mirrorX: true, mirrorY: true);
 
-            AddResourceNode(119_500, 10_500, 1500, false);
-            AddResourceNode(116_500, 8_500, 1500, false);
-            AddResourceNode(119_500, 15_500, 1500, false);
-            AddResourceNode(112_500, 8_500, 1500, false);
+            // ── 2) 4개 앞마당 멀티 평지 (각 5 A × 2,500 + 3 B × 2,500 = 20,000 자원) ──
+            AddNaturalCluster(76_000, 30_000, mirrorX: false, mirrorY: false);
+            AddNaturalCluster(MapWidthMm - 76_000, 30_000, mirrorX: true, mirrorY: false);
+            AddNaturalCluster(76_000, MapHeightMm - 30_000, mirrorX: false, mirrorY: true);
+            AddNaturalCluster(MapWidthMm - 76_000, MapHeightMm - 30_000, mirrorX: true, mirrorY: true);
 
-            AddResourceNode(8_500, 117_500, 1500, false);
-            AddResourceNode(11_500, 119_500, 1500, false);
-            AddResourceNode(8_500, 112_500, 1500, false);
-            AddResourceNode(15_500, 119_500, 1500, false);
+            // ── 3) 4개 외곽 방면(북·남·서·동) 전략 멀티 고지대 (각 4 Rich A × 3,000 + 3 Rich B × 3,000) ──
+            AddHorizontalMidCluster(128_000, 26_000, isSouth: false);
+            AddHorizontalMidCluster(128_000, MapHeightMm - 26_000, isSouth: true);
+            AddVerticalMidCluster(26_000, 128_000, isEast: false);
+            AddVerticalMidCluster(MapWidthMm - 26_000, 128_000, isEast: true);
 
-            AddResourceNode(119_500, 117_500, 1500, false);
-            AddResourceNode(116_500, 119_500, 1500, false);
-            AddResourceNode(119_500, 112_500, 1500, false);
-            AddResourceNode(112_500, 119_500, 1500, false);
+            // ── 4) 정중앙 "왕좌의 고지" (6 Rich A × 3,500 + 4 Rich B × 3,500 = 35,000 자원!) ──
+            _expansionSites.Add(new ExpansionSite(128_000, 128_000, isMain: false, isRich: true));
+            AddResourceNode(117_000, 124_000, 3500, isRich: true, ResourceType.TypeA);
+            AddResourceNode(117_000, 132_000, 3500, isRich: true, ResourceType.TypeA);
+            AddResourceNode(139_000, 124_000, 3500, isRich: true, ResourceType.TypeA);
+            AddResourceNode(139_000, 132_000, 3500, isRich: true, ResourceType.TypeA);
+            AddResourceNode(128_000, 116_000, 3500, isRich: true, ResourceType.TypeA);
+            AddResourceNode(128_000, 140_000, 3500, isRich: true, ResourceType.TypeA);
 
-            // 정중앙 "왕좌의 고지" 풍부한 황금 광물 4개 (각 2,500 · 1회 채집 30!)
-            AddResourceNode(58_500, 64_000, 2500, true);
-            AddResourceNode(69_500, 64_000, 2500, true);
-            AddResourceNode(64_000, 58_500, 2500, true);
-            AddResourceNode(64_000, 69_500, 2500, true);
-
-            // 동·서 전략 포대 언덕 황금 광물 (각 2개 × 2,000)
-            AddResourceNode(33_000, 60_500, 2000, true);
-            AddResourceNode(33_000, 67_500, 2000, true);
-            AddResourceNode(95_000, 60_500, 2000, true);
-            AddResourceNode(95_000, 67_500, 2000, true);
+            AddResourceNode(121_500, 118_500, 3500, isRich: true, ResourceType.TypeB);
+            AddResourceNode(134_500, 118_500, 3500, isRich: true, ResourceType.TypeB);
+            AddResourceNode(121_500, 137_500, 3500, isRich: true, ResourceType.TypeB);
+            AddResourceNode(134_500, 137_500, 3500, isRich: true, ResourceType.TypeB);
         }
 
-        private void AddResourceNode(int xMm, int yMm, int amount, bool isRich)
+        private void AddMainBaseCluster(int baseX, int baseY, bool mirrorX, bool mirrorY)
+        {
+            _expansionSites.Add(new ExpansionSite(baseX, baseY, isMain: true, isRich: false));
+            int sx = mirrorX ? -1 : 1;
+            int sy = mirrorY ? -1 : 1;
+
+            // 6 Type-A (생체/미네랄) 호형 배치
+            int[,] aOffsets = { { -12_500, -1_000 }, { -12_500, -5_500 }, { -10_500, -10_000 }, { -5_500, -12_500 }, { -1_000, -12_500 }, { 3_500, -12_500 } };
+            for (int i = 0; i < aOffsets.GetLength(0); i++)
+                AddResourceNode(baseX + sx * aOffsets[i, 0], baseY + sy * aOffsets[i, 1], 2500, false, ResourceType.TypeA);
+
+            // 3 Type-B (기계/에너지 코어) 양측면 배치
+            int[,] bOffsets = { { -12_500, 4_500 }, { -12_500, 9_500 }, { 8_500, -12_500 } };
+            for (int i = 0; i < bOffsets.GetLength(0); i++)
+                AddResourceNode(baseX + sx * bOffsets[i, 0], baseY + sy * bOffsets[i, 1], 2500, false, ResourceType.TypeB);
+        }
+
+        private void AddNaturalCluster(int siteX, int siteY, bool mirrorX, bool mirrorY)
+        {
+            _expansionSites.Add(new ExpansionSite(siteX, siteY, isMain: false, isRich: false));
+            int sx = mirrorX ? -1 : 1;
+            int sy = mirrorY ? -1 : 1;
+
+            // 5 Type-A 외곽 호형
+            int[,] aOffsets = { { -9_500, -10_500 }, { -5_000, -12_500 }, { 0, -13_000 }, { 5_000, -12_500 }, { 9_500, -10_500 } };
+            for (int i = 0; i < aOffsets.GetLength(0); i++)
+                AddResourceNode(siteX + sx * aOffsets[i, 0], siteY + sy * aOffsets[i, 1], 2500, false, ResourceType.TypeA);
+
+            // 3 Type-B 측면
+            int[,] bOffsets = { { -11_500, -5_000 }, { 11_500, -5_000 }, { -11_500, 1_000 } };
+            for (int i = 0; i < bOffsets.GetLength(0); i++)
+                AddResourceNode(siteX + sx * bOffsets[i, 0], siteY + sy * bOffsets[i, 1], 2500, false, ResourceType.TypeB);
+        }
+
+        private void AddHorizontalMidCluster(int siteX, int siteY, bool isSouth)
+        {
+            _expansionSites.Add(new ExpansionSite(siteX, siteY, isMain: false, isRich: true));
+            int sy = isSouth ? -1 : 1;
+
+            // 북/남 멀티 고지대 [114..141, 11..38] 내부 외곽선
+            int[,] aOffsets = { { -7_500, -10_000 }, { -2_500, -11_000 }, { 2_500, -11_000 }, { 7_500, -10_000 } };
+            for (int i = 0; i < aOffsets.GetLength(0); i++)
+                AddResourceNode(siteX + aOffsets[i, 0], siteY + sy * aOffsets[i, 1], 3000, true, ResourceType.TypeA);
+
+            int[,] bOffsets = { { -10_500, -5_000 }, { 10_500, -5_000 }, { -10_500, 6_500 } };
+            for (int i = 0; i < bOffsets.GetLength(0); i++)
+                AddResourceNode(siteX + bOffsets[i, 0], siteY + sy * bOffsets[i, 1], 3000, true, ResourceType.TypeB);
+        }
+
+        private void AddVerticalMidCluster(int siteX, int siteY, bool isEast)
+        {
+            _expansionSites.Add(new ExpansionSite(siteX, siteY, isMain: false, isRich: true));
+            int sx = isEast ? -1 : 1;
+
+            // 서/동 멀티 고지대 [11..38, 114..141] 내부 외곽선
+            int[,] aOffsets = { { -10_000, -7_500 }, { -11_000, -2_500 }, { -11_000, 2_500 }, { -10_000, 7_500 } };
+            for (int i = 0; i < aOffsets.GetLength(0); i++)
+                AddResourceNode(siteX + sx * aOffsets[i, 0], siteY + aOffsets[i, 1], 3000, true, ResourceType.TypeA);
+
+            int[,] bOffsets = { { -5_000, -10_500 }, { -5_000, 10_500 }, { 6_500, -10_500 } };
+            for (int i = 0; i < bOffsets.GetLength(0); i++)
+                AddResourceNode(siteX + sx * bOffsets[i, 0], siteY + bOffsets[i, 1], 3000, true, ResourceType.TypeB);
+        }
+
+        private void AddResourceNode(int xMm, int yMm, int amount, bool isRich, ResourceType type)
         {
             _resourceNodes.Add(new ResourceNode
             {
@@ -311,33 +487,24 @@ namespace LockstepKit.Playtest
                 Remaining = amount,
                 MaxAmount = amount,
                 IsRich = isRich,
+                Type = type,
+                OccupiedByUnitId = -1,
             });
         }
 
+        /// <summary>규칙 7: 본진 건물 1개와 일꾼 유닛 1기로 시작합니다.</summary>
         private void SpawnStartingForce(int playerId, int baseX, int baseY, int dirX, int dirY)
         {
             SpawnUnit(playerId, UnitKind.Base, baseX, baseY);
 
-            // 초기 일꾼 4기 → 가장 가까운 광물 노드로 자동 채집 시작!
-            var w1 = SpawnUnit(playerId, UnitKind.Worker, baseX - dirX * 3_200, baseY - dirY * 1_600);
-            var w2 = SpawnUnit(playerId, UnitKind.Worker, baseX - dirX * 1_600, baseY - dirY * 3_200);
-            var w3 = SpawnUnit(playerId, UnitKind.Worker, baseX - dirX * 3_500, baseY + dirY * 800);
-            var w4 = SpawnUnit(playerId, UnitKind.Worker, baseX + dirX * 800, baseY - dirY * 3_500);
-            AssignWorkerToNearestResource(w1);
-            AssignWorkerToNearestResource(w2);
-            AssignWorkerToNearestResource(w3);
-            AssignWorkerToNearestResource(w4);
-
-            // 초기 정찰/수비 호위 병력 (보병 2 + 원거리 1)
-            SpawnUnit(playerId, UnitKind.Infantry, baseX + dirX * 5_200, baseY + dirY * 2_400);
-            SpawnUnit(playerId, UnitKind.Infantry, baseX + dirX * 2_400, baseY + dirY * 5_200);
-            SpawnUnit(playerId, UnitKind.Ranger, baseX + dirX * 4_400, baseY + dirY * 4_400);
+            // 초기 일꾼 1기 → 가장 가까운 A타입 자원 노드로 자동 채집 시작
+            var w1 = SpawnUnit(playerId, UnitKind.Worker, baseX - dirX * 3_800, baseY - dirY * 1_600);
+            AssignWorkerToBestResource(w1, ResourceType.TypeA, baseX, baseY);
         }
 
         public UnitState SpawnUnit(int ownerId, UnitKind kind, int xMm, int yMm, bool underConstruction = false, bool ejectOverlapping = true)
         {
             bool isBldg = IsBuilding(kind);
-            // 장애물/깊은 물(유닛은 건물 점유 포함) 위에 스폰되지 않도록 가장 가까운 통행 가능 타일로 보정
             if (!isBldg && !Terrain.IsPassableAtMm(xMm, yMm))
             {
                 var safe = Terrain.FindNearestPassableTile(xMm / TerrainMap.TileSizeMm, yMm / TerrainMap.TileSizeMm);
@@ -357,22 +524,26 @@ namespace LockstepKit.Playtest
             switch (kind)
             {
                 case UnitKind.Base:
-                    hp = 1400; speed = 0; range = 10_500; dmg = 16; cd = 14; radius = GetUnitRadiusMm(kind); turnRate = 0; break;
+                    hp = 1600; speed = 0; range = 10_500; dmg = 16; cd = 14; radius = GetUnitRadiusMm(kind); turnRate = 0; break;
                 case UnitKind.Barracks:
                     hp = 750; speed = 0; range = 0; dmg = 0; cd = 0; radius = GetUnitRadiusMm(kind); turnRate = 0; break;
+                case UnitKind.Range:
+                    hp = 700; speed = 0; range = 0; dmg = 0; cd = 0; radius = GetUnitRadiusMm(kind); turnRate = 0; break;
+                case UnitKind.Factory:
+                    hp = 900; speed = 0; range = 0; dmg = 0; cd = 0; radius = GetUnitRadiusMm(kind); turnRate = 0; break;
                 case UnitKind.Turret:
-                    hp = 460; speed = 0; range = 11_500; dmg = 19; cd = 12; radius = GetUnitRadiusMm(kind); turnRate = 18; break;
+                    hp = 480; speed = 0; range = 12_000; dmg = 20; cd = 12; radius = GetUnitRadiusMm(kind); turnRate = 18; break;
                 case UnitKind.Worker:
-                    hp = 65; speed = 390; range = 2_600; dmg = 5; cd = 16; radius = GetUnitRadiusMm(kind); turnRate = 24; break;
+                    hp = 65; speed = 410; range = 2_600; dmg = 5; cd = 16; radius = GetUnitRadiusMm(kind); turnRate = 24; break;
                 case UnitKind.Ranger:
-                    hp = 75; speed = 370; range = 10_500; dmg = 11; cd = 14; radius = GetUnitRadiusMm(kind); turnRate = 20; break;
+                    hp = 80; speed = 380; range = 11_000; dmg = 13; cd = 14; radius = GetUnitRadiusMm(kind); turnRate = 20; break;
                 case UnitKind.Heavy:
-                    hp = 260; speed = 280; range = 4_800; dmg = 26; cd = 18; radius = GetUnitRadiusMm(kind); turnRate = 11; break;
-                default: // Infantry
-                    hp = 115; speed = 420; range = 3_600; dmg = 12; cd = 11; radius = GetUnitRadiusMm(kind); turnRate = 24; break;
+                    hp = 330; speed = 310; range = 6_400; dmg = 34; cd = 18; radius = GetUnitRadiusMm(kind); turnRate = 12; break;
+                default: // Infantry (생체 돌격병)
+                    hp = 120; speed = 430; range = 3_800; dmg = 13; cd = 11; radius = GetUnitRadiusMm(kind); turnRate = 24; break;
             }
 
-            int initFacing = (kind == UnitKind.Base || kind == UnitKind.Barracks) ? 0 : IntAtan2Deg(MapWidthMm / 2 - xMm, MapHeightMm / 2 - yMm);
+            int initFacing = (isBldg && kind != UnitKind.Turret) ? 0 : IntAtan2Deg(MapWidthMm / 2 - xMm, MapHeightMm / 2 - yMm);
             int buildTotal = underConstruction ? GetBuildingBuildTicks(kind) : 0;
 
             var u = new UnitState
@@ -400,6 +571,9 @@ namespace LockstepKit.Playtest
                 TargetYmm = yMm,
                 TargetUnitId = -1,
                 TargetResourceId = -1,
+                CarryType = ResourceType.TypeA,
+                DesiredResourceType = ResourceType.TypeA,
+                IsWaitingForResource = false,
                 IsUnderConstruction = underConstruction,
                 BuildProgress = 0,
                 BuildTotalTicks = buildTotal,
@@ -456,44 +630,162 @@ namespace LockstepKit.Playtest
             return null;
         }
 
-        public ResourceNode FindNearestResourceNode(int fromXmm, int fromYmm, int maxDistMm = 220_000, int ownerIdForSafety = 0)
+        private void ReleaseWorkerResourceLock(UnitState u)
+        {
+            if (u == null) return;
+            for (int i = 0; i < _resourceNodes.Count; i++)
+            {
+                if (_resourceNodes[i].OccupiedByUnitId == u.Id)
+                    _resourceNodes[i].OccupiedByUnitId = -1;
+            }
+        }
+
+        private void ValidateResourceOccupancy()
+        {
+            for (int i = 0; i < _resourceNodes.Count; i++)
+            {
+                var node = _resourceNodes[i];
+                if (node.OccupiedByUnitId < 0) continue;
+                if (node.Remaining <= 0)
+                {
+                    node.OccupiedByUnitId = -1;
+                    continue;
+                }
+                var occ = FindUnit(node.OccupiedByUnitId);
+                if (occ == null || occ.Hp <= 0 || occ.Kind != UnitKind.Worker ||
+                    occ.Order != UnitOrder.Gather || occ.TargetResourceId != node.Id ||
+                    occ.CarryAmount > 0)
+                {
+                    node.OccupiedByUnitId = -1;
+                }
+            }
+        }
+
+        private int GetNodeRemainingWorkTicks(ResourceNode node)
+        {
+            if (node == null || node.OccupiedByUnitId < 0) return 0;
+            var occ = FindUnit(node.OccupiedByUnitId);
+            if (occ == null || occ.Hp <= 0) return 0;
+            int rem = GatherDurationTicks - occ.GatherWorkTicks;
+            return rem < 1 ? 1 : rem;
+        }
+
+        /// <summary>
+        /// 규칙 1·2 핵심 탐색기:
+        /// 1) 지정 반경(또는 전역)에서 지정 타입의 미점유(빈) 자원 중 가장 가까운 안전 자원을 우선 선택.
+        /// 2) 빈 자원이 없다면 해당 클러스터/범위에서 채집이 가장 일찍 끝나는(남은 틱 최소) 자원을 선택.
+        /// </summary>
+        public ResourceNode FindBestResourceNode(
+            int fromXmm,
+            int fromYmm,
+            ResourceType? requiredType = null,
+            int maxDistMm = 400_000,
+            int ownerIdForSafety = 0,
+            int workerId = -1,
+            int clusterLimitMm = 30_000)
         {
             long maxD2 = (long)maxDistMm * maxDistMm;
-            ResourceNode bestSafe = null;
-            long bestSafeD2 = maxD2;
-            ResourceNode bestAny = null;
-            long bestAnyD2 = maxD2;
+            long clusterD2 = (long)clusterLimitMm * clusterLimitMm;
+
+            // 1단계: 현재 거점(클러스터 반경 내)에서 빈 자원 우선 탐색
+            ResourceNode bestFreeLocal = null;
+            long bestFreeLocalD2 = long.MaxValue;
+            ResourceNode bestEarliestLocal = null;
+            int bestEarliestLocalRem = int.MaxValue;
+            long bestEarliestLocalD2 = long.MaxValue;
+
+            // 2단계: 전역 안전 빈 자원 / 전역 최단 완료 자원 (로컬 고갈 시 멀티로 확장)
+            ResourceNode bestFreeGlobal = null;
+            long bestFreeGlobalD2 = long.MaxValue;
+            ResourceNode bestEarliestGlobal = null;
+            int bestEarliestGlobalRem = int.MaxValue;
+            long bestEarliestGlobalD2 = long.MaxValue;
+
+            // 3단계: 안전하지 않더라도 존재하는 최후 폴백
+            ResourceNode bestFallback = null;
+            long bestFallbackD2 = long.MaxValue;
 
             for (int i = 0; i < _resourceNodes.Count; i++)
             {
                 var n = _resourceNodes[i];
                 if (n.Remaining <= 0) continue;
+                if (requiredType.HasValue && n.Type != requiredType.Value) continue;
+
                 long dx = n.Xmm - fromXmm;
                 long dy = n.Ymm - fromYmm;
                 long d2 = dx * dx + dy * dy;
                 if (d2 > maxD2) continue;
 
-                if (d2 < bestAnyD2 || (d2 == bestAnyD2 && bestAny != null && n.Id < bestAny.Id))
+                if (d2 < bestFallbackD2 || (d2 == bestFallbackD2 && bestFallback != null && n.Id < bestFallback.Id))
                 {
-                    bestAnyD2 = d2;
-                    bestAny = n;
+                    bestFallbackD2 = d2;
+                    bestFallback = n;
                 }
 
                 if (ownerIdForSafety > 0 && IsNearEnemyBase(ownerIdForSafety, n.Xmm, n.Ymm))
                     continue;
 
-                if (d2 < bestSafeD2 || (d2 == bestSafeD2 && bestSafe != null && n.Id < bestSafe.Id))
+                bool isFree = n.OccupiedByUnitId < 0 || (workerId > 0 && n.OccupiedByUnitId == workerId);
+                int remTicks = isFree ? 0 : GetNodeRemainingWorkTicks(n);
+
+                if (d2 <= clusterD2)
                 {
-                    bestSafeD2 = d2;
-                    bestSafe = n;
+                    if (isFree)
+                    {
+                        if (d2 < bestFreeLocalD2 || (d2 == bestFreeLocalD2 && bestFreeLocal != null && n.Id < bestFreeLocal.Id))
+                        {
+                            bestFreeLocalD2 = d2;
+                            bestFreeLocal = n;
+                        }
+                    }
+                    else
+                    {
+                        if (remTicks < bestEarliestLocalRem ||
+                            (remTicks == bestEarliestLocalRem && (d2 < bestEarliestLocalD2 || (d2 == bestEarliestLocalD2 && bestEarliestLocal != null && n.Id < bestEarliestLocal.Id))))
+                        {
+                            bestEarliestLocalRem = remTicks;
+                            bestEarliestLocalD2 = d2;
+                            bestEarliestLocal = n;
+                        }
+                    }
+                }
+
+                if (isFree)
+                {
+                    if (d2 < bestFreeGlobalD2 || (d2 == bestFreeGlobalD2 && bestFreeGlobal != null && n.Id < bestFreeGlobal.Id))
+                    {
+                        bestFreeGlobalD2 = d2;
+                        bestFreeGlobal = n;
+                    }
+                }
+                else
+                {
+                    if (remTicks < bestEarliestGlobalRem ||
+                        (remTicks == bestEarliestGlobalRem && (d2 < bestEarliestGlobalD2 || (d2 == bestEarliestGlobalD2 && bestEarliestGlobal != null && n.Id < bestEarliestGlobal.Id))))
+                    {
+                        bestEarliestGlobalRem = remTicks;
+                        bestEarliestGlobalD2 = d2;
+                        bestEarliestGlobal = n;
+                    }
                 }
             }
-            return bestSafe ?? bestAny;
+
+            // 로컬 클러스터에 빈 자원이 있으면 즉시 채집, 모두 점유 중이면 로컬에서 가장 일찍 끝나는 자원 근처 대기!
+            if (bestFreeLocal != null) return bestFreeLocal;
+            if (bestEarliestLocal != null) return bestEarliestLocal;
+            if (bestFreeGlobal != null) return bestFreeGlobal;
+            if (bestEarliestGlobal != null) return bestEarliestGlobal;
+            return bestFallback;
+        }
+
+        public ResourceNode FindNearestResourceNode(int fromXmm, int fromYmm, int maxDistMm = 400_000, int ownerIdForSafety = 0, ResourceType? requiredType = null)
+        {
+            return FindBestResourceNode(fromXmm, fromYmm, requiredType, maxDistMm, ownerIdForSafety, workerId: -1, clusterLimitMm: 30_000);
         }
 
         private bool IsNearEnemyBase(int myPlayerId, int xMm, int yMm)
         {
-            const long dangerR2 = 22_000L * 22_000L;
+            const long dangerR2 = 28_000L * 28_000L;
             for (int i = 0; i < _units.Count; i++)
             {
                 var u = _units[i];
@@ -506,7 +798,7 @@ namespace LockstepKit.Playtest
 
         public bool CanPlaceBuilding(UnitKind kind, int xMm, int yMm)
         {
-            if (kind != UnitKind.Barracks && kind != UnitKind.Turret) return false;
+            if (!IsBuilding(kind)) return false;
             int radius = GetUnitRadiusMm(kind);
             if (xMm < 4_500 || xMm > MapWidthMm - 4_500 || yMm < 4_500 || yMm > MapHeightMm - 4_500)
                 return false;
@@ -529,7 +821,6 @@ namespace LockstepKit.Playtest
             {
                 var u = _units[i];
                 if (u.Hp <= 0 || !IsBuilding(u.Kind)) continue;
-                // 가장 큰 중장갑(지름 2.3m)도 건물 사이로 여유롭게 통과할 수 있도록 최소 2.4m 통로 확보
                 long minD = radius + u.RadiusMm + 2_400;
                 long dx = u.Xmm - xMm, dy = u.Ymm - yMm;
                 if (dx * dx + dy * dy < minD * minD) return false;
@@ -539,33 +830,45 @@ namespace LockstepKit.Playtest
             {
                 var n = _resourceNodes[i];
                 if (n.Remaining <= 0) continue;
-                long minD = radius + 1_900;
+                long minD = radius + 2_000;
                 long dx = n.Xmm - xMm, dy = n.Ymm - yMm;
                 if (dx * dx + dy * dy < minD * minD) return false;
             }
             return true;
         }
 
-        private void AssignWorkerToNearestResource(UnitState w)
+        private void AssignWorkerToBestResource(UnitState w, ResourceType preferredType, int refXmm, int refYmm)
         {
             if (w == null || w.Kind != UnitKind.Worker || w.Hp <= 0) return;
-            var myBase = FindBase(w.OwnerId);
-            int refX = myBase != null ? myBase.Xmm : w.Xmm;
-            int refY = myBase != null ? myBase.Ymm : w.Ymm;
-            var node = FindNearestResourceNode(refX, refY, 220_000, w.OwnerId);
+            ReleaseWorkerResourceLock(w);
+            w.IsWaitingForResource = false;
+
+            var node = FindBestResourceNode(refXmm, refYmm, preferredType, 400_000, w.OwnerId, w.Id)
+                    ?? FindBestResourceNode(refXmm, refYmm, null, 400_000, w.OwnerId, w.Id);
             if (node == null)
             {
                 w.Order = UnitOrder.Idle;
+                w.TargetResourceId = -1;
                 return;
             }
             w.Order = UnitOrder.Gather;
             w.TargetResourceId = node.Id;
+            w.DesiredResourceType = node.Type;
             w.TargetUnitId = -1;
             w.GatherWorkTicks = 0;
             w.StuckTicks = 0;
             Terrain.FindPath(w.Xmm, w.Ymm, node.Xmm, node.Ymm, w.Path);
             w.PathIndex = 0;
             w.NextRepathTick = 0;
+        }
+
+        private void AssignWorkerToNearestResource(UnitState w)
+        {
+            if (w == null || w.Kind != UnitKind.Worker || w.Hp <= 0) return;
+            var myBase = FindNearestBase(w.OwnerId, w.Xmm, w.Ymm, completedOnly: true) ?? FindBase(w.OwnerId);
+            int refX = myBase != null ? myBase.Xmm : w.Xmm;
+            int refY = myBase != null ? myBase.Ymm : w.Ymm;
+            AssignWorkerToBestResource(w, w.DesiredResourceType, refX, refY);
         }
 
         public UnitState FindUnit(int id)
@@ -581,6 +884,27 @@ namespace LockstepKit.Playtest
                 if (_units[i].OwnerId == ownerId && _units[i].Kind == UnitKind.Base && _units[i].Hp > 0)
                     return _units[i];
             return null;
+        }
+
+        public UnitState FindNearestBase(int ownerId, int fromXmm, int fromYmm, bool completedOnly = true)
+        {
+            UnitState best = null;
+            long bestD2 = long.MaxValue;
+            for (int i = 0; i < _units.Count; i++)
+            {
+                var u = _units[i];
+                if (u.OwnerId != ownerId || u.Kind != UnitKind.Base || u.Hp <= 0) continue;
+                if (completedOnly && u.IsUnderConstruction) continue;
+                long dx = u.Xmm - fromXmm;
+                long dy = u.Ymm - fromYmm;
+                long d2 = dx * dx + dy * dy;
+                if (d2 < bestD2 || (d2 == bestD2 && best != null && u.Id < best.Id))
+                {
+                    bestD2 = d2;
+                    best = u;
+                }
+            }
+            return best;
         }
 
         public UnitState FindNearestEnemyBase(int myPlayerId, int fromXmm, int fromYmm)
@@ -618,6 +942,9 @@ namespace LockstepKit.Playtest
             {
                 var u = FindUnit(unitIds[i]);
                 if (u == null || u.OwnerId != playerId || u.Hp <= 0 || IsBuilding(u.Kind)) continue;
+                ReleaseWorkerResourceLock(u);
+                u.IsWaitingForResource = false;
+
                 int row = i / cols;
                 int col = i % cols;
                 int ox = (col - cols / 2) * spacing;
@@ -649,6 +976,8 @@ namespace LockstepKit.Playtest
             {
                 var u = FindUnit(unitIds[i]);
                 if (u == null || u.OwnerId != playerId || u.Hp <= 0 || IsBuilding(u.Kind)) continue;
+                ReleaseWorkerResourceLock(u);
+                u.IsWaitingForResource = false;
                 u.Order = UnitOrder.AttackUnit;
                 u.TargetUnitId = targetEntityId;
                 u.GatherWorkTicks = 0;
@@ -665,6 +994,8 @@ namespace LockstepKit.Playtest
             {
                 var u = FindUnit(unitIds[i]);
                 if (u == null || u.OwnerId != playerId || u.Hp <= 0) continue;
+                ReleaseWorkerResourceLock(u);
+                u.IsWaitingForResource = false;
                 u.Order = UnitOrder.Idle;
                 u.TargetUnitId = -1;
                 u.GatherWorkTicks = 0;
@@ -676,18 +1007,55 @@ namespace LockstepKit.Playtest
         public void IssueGather(int playerId, int[] unitIds, int resourceNodeId)
         {
             if (_winnerPlayerId != 0 || unitIds == null || unitIds.Length == 0) return;
-            var node = FindResourceNode(resourceNodeId);
-            if (node == null || node.Remaining <= 0) return;
+            var primaryNode = FindResourceNode(resourceNodeId);
+            if (primaryNode == null || primaryNode.Remaining <= 0) return;
+
+            HashSet<int> batchAssigned = unitIds.Length > 1 ? new HashSet<int>() : null;
 
             for (int i = 0; i < unitIds.Length; i++)
             {
                 var u = FindUnit(unitIds[i]);
                 if (u == null || u.OwnerId != playerId || u.Hp <= 0 || u.Kind != UnitKind.Worker) continue;
+
+                ResourceNode targetNode = primaryNode;
+                if (batchAssigned != null && i > 0)
+                {
+                    // 다수 일꾼을 한 자원에 우클릭 시 동일 클러스터 내 빈 자원으로 자연 분산 (모두 점유면 최단 완료 자원 선택)
+                    ResourceNode freeInCluster = null;
+                    long bestD2 = long.MaxValue;
+                    for (int ni = 0; ni < _resourceNodes.Count; ni++)
+                    {
+                        var n = _resourceNodes[ni];
+                        if (n.Remaining <= 0 || n.Type != primaryNode.Type) continue;
+                        if (n.OccupiedByUnitId >= 0 && n.OccupiedByUnitId != u.Id) continue;
+                        if (batchAssigned.Contains(n.Id)) continue;
+                        long cdx = n.Xmm - primaryNode.Xmm, cdy = n.Ymm - primaryNode.Ymm;
+                        if (cdx * cdx + cdy * cdy > 28_000L * 28_000L) continue;
+                        long udx = n.Xmm - u.Xmm, udy = n.Ymm - u.Ymm;
+                        long d2 = udx * udx + udy * udy;
+                        if (d2 < bestD2 || (d2 == bestD2 && freeInCluster != null && n.Id < freeInCluster.Id))
+                        {
+                            bestD2 = d2;
+                            freeInCluster = n;
+                        }
+                    }
+                    if (freeInCluster != null)
+                        targetNode = freeInCluster;
+                    else
+                        targetNode = FindBestResourceNode(primaryNode.Xmm, primaryNode.Ymm, primaryNode.Type, 400_000, playerId, u.Id, 28_000) ?? primaryNode;
+                }
+
+                batchAssigned?.Add(targetNode.Id);
+
+                if (u.TargetResourceId != targetNode.Id)
+                    ReleaseWorkerResourceLock(u);
+                u.IsWaitingForResource = false;
                 u.Order = UnitOrder.Gather;
-                u.TargetResourceId = node.Id;
+                u.TargetResourceId = targetNode.Id;
+                u.DesiredResourceType = targetNode.Type;
                 u.TargetUnitId = -1;
                 u.GatherWorkTicks = 0;
-                Terrain.FindPath(u.Xmm, u.Ymm, node.Xmm, node.Ymm, u.Path);
+                Terrain.FindPath(u.Xmm, u.Ymm, targetNode.Xmm, targetNode.Ymm, u.Path);
                 u.PathIndex = 0;
                 u.NextRepathTick = 0;
             }
@@ -697,10 +1065,10 @@ namespace LockstepKit.Playtest
         {
             if (_winnerPlayerId != 0) return;
             var kind = (UnitKind)buildingTypeId;
-            if (kind != UnitKind.Barracks && kind != UnitKind.Turret) return;
+            if (!IsBuilding(kind)) return;
 
-            int cost = GetUnitCost(kind);
-            if (GetResource(playerId) < cost) return;
+            GetUnitCost(kind, out int costA, out int costB);
+            if (!CanAfford(playerId, costA, costB)) return;
             if (!CanPlaceBuilding(kind, targetXmm, targetYmm)) return;
 
             var builders = new List<UnitState>(4);
@@ -723,19 +1091,25 @@ namespace LockstepKit.Playtest
                     if (u.OwnerId != playerId || u.Hp <= 0 || u.Kind != UnitKind.Worker) continue;
                     long dx = u.Xmm - targetXmm, dy = u.Ymm - targetYmm;
                     long d2 = dx * dx + dy * dy;
-                    if (u.Order == UnitOrder.Construct) d2 += 500_000_000L;
-                    if (d2 < bestD2) { bestD2 = d2; best = u; }
+                    if (u.Order == UnitOrder.Construct) d2 += 5_000_000_000L;
+                    if (d2 < bestD2 || (d2 == bestD2 && best != null && u.Id < best.Id))
+                    {
+                        bestD2 = d2;
+                        best = u;
+                    }
                 }
                 if (best != null) builders.Add(best);
             }
             if (builders.Count == 0) return;
 
-            _resources[playerId] = GetResource(playerId) - cost;
+            SpendResources(playerId, costA, costB);
             var bldg = SpawnUnit(playerId, kind, targetXmm, targetYmm, underConstruction: true);
 
             for (int i = 0; i < builders.Count; i++)
             {
                 var w = builders[i];
+                ReleaseWorkerResourceLock(w);
+                w.IsWaitingForResource = false;
                 w.Order = UnitOrder.Construct;
                 w.TargetUnitId = bldg.Id;
                 w.GatherWorkTicks = 0;
@@ -755,6 +1129,8 @@ namespace LockstepKit.Playtest
             {
                 var u = FindUnit(unitIds[i]);
                 if (u == null || u.OwnerId != playerId || u.Hp <= 0 || u.Kind != UnitKind.Worker) continue;
+                ReleaseWorkerResourceLock(u);
+                u.IsWaitingForResource = false;
                 u.Order = UnitOrder.Construct;
                 u.TargetUnitId = bldg.Id;
                 u.GatherWorkTicks = 0;
@@ -770,31 +1146,24 @@ namespace LockstepKit.Playtest
             var kind = (UnitKind)unitTypeId;
             if (kind != UnitKind.Worker && kind != UnitKind.Infantry && kind != UnitKind.Ranger && kind != UnitKind.Heavy) return;
 
-            int cost = GetUnitCost(kind);
-            if (GetResource(playerId) < cost) return;
-            if (CountUnits(playerId) >= 32) return;
+            GetUnitCost(kind, out int costA, out int costB);
+            if (!CanAfford(playerId, costA, costB)) return;
+            if (CountUnits(playerId) >= MaxUnitsPerPlayer) return;
+            if (kind == UnitKind.Worker && CountUnitsOfKind(playerId, UnitKind.Worker) >= MaxWorkersPerPlayer) return;
 
-            UnitState spawner = null;
-            if (kind == UnitKind.Worker)
+            // 규칙 5·8: 각 유닛은 전용 완공 생산 건물(Base/Barracks/Range/Factory)에서만 생산
+            UnitKind producerKind = GetProducerBuilding(kind);
+            var producers = new List<UnitState>(8);
+            for (int i = 0; i < _units.Count; i++)
             {
-                if (CountUnitsOfKind(playerId, UnitKind.Worker) >= 10) return;
-                spawner = FindBase(playerId);
+                var u = _units[i];
+                if (u.OwnerId == playerId && u.Hp > 0 && u.Kind == producerKind && !u.IsUnderConstruction)
+                    producers.Add(u);
             }
-            else
-            {
-                var barracks = new List<UnitState>(4);
-                for (int i = 0; i < _units.Count; i++)
-                {
-                    var u = _units[i];
-                    if (u.OwnerId == playerId && u.Hp > 0 && u.Kind == UnitKind.Barracks && !u.IsUnderConstruction)
-                        barracks.Add(u);
-                }
-                if (barracks.Count == 0) return;
-                spawner = barracks[(_trainSpawnCursor++) % barracks.Count];
-            }
-            if (spawner == null) return;
+            if (producers.Count == 0) return;
 
-            _resources[playerId] = GetResource(playerId) - cost;
+            UnitState spawner = producers[(_trainSpawnCursor++) % producers.Count];
+            SpendResources(playerId, costA, costB);
 
             int dirX = spawner.Xmm < MapWidthMm / 2 ? 1 : -1;
             int dirY = spawner.Ymm < MapHeightMm / 2 ? 1 : -1;
@@ -802,7 +1171,7 @@ namespace LockstepKit.Playtest
             int spawnDist = spawner.RadiusMm + unitRad + 950;
             int sx = spawner.Xmm + dirX * spawnDist + _rng.Range(-700, 701);
             int sy = spawner.Ymm + dirY * spawnDist + _rng.Range(-700, 701);
-            // 절벽 너머·장애물·다른 건물 내부에 스폰되지 않도록 8방향 + 확장 반경 안전 지점 탐색
+
             if (!IsSafeSpawnSpot(sx, sy, unitRad, spawner.HeightLevel))
             {
                 int[,] fallbacks = { { dirX, dirY }, { dirX, 0 }, { 0, dirY }, { -dirX, dirY }, { dirX, -dirY }, { -dirX, 0 }, { 0, -dirY }, { -dirX, -dirY } };
@@ -826,13 +1195,19 @@ namespace LockstepKit.Playtest
             var spawned = SpawnUnit(playerId, kind, sx, sy);
 
             if (kind == UnitKind.Worker)
-                AssignWorkerToNearestResource(spawned);
+            {
+                // 새로 생산된 일꾼은 스폰된 본진 근처 A/B 자원 균형에 맞춰 자동 채집 투입
+                int aWorkers = CountWorkersByResourceType(playerId, ResourceType.TypeA);
+                int bWorkers = CountWorkersByResourceType(playerId, ResourceType.TypeB);
+                var wantType = (aWorkers >= 3 && bWorkers * 2 < aWorkers) ? ResourceType.TypeB : ResourceType.TypeA;
+                AssignWorkerToBestResource(spawned, wantType, spawner.Xmm, spawner.Ymm);
+            }
         }
 
         public void IssueHealAbility(int playerId, int[] unitIds)
         {
             if (_winnerPlayerId != 0 || unitIds == null || unitIds.Length == 0) return;
-            if (GetResource(playerId) < HealCost) return;
+            if (!CanAfford(playerId, HealCostA, HealCostB)) return;
 
             bool anyHealed = false;
             for (int i = 0; i < unitIds.Length; i++)
@@ -846,7 +1221,7 @@ namespace LockstepKit.Playtest
                 }
             }
             if (anyHealed)
-                _resources[playerId] = GetResource(playerId) - HealCost;
+                SpendResources(playerId, HealCostA, HealCostB);
         }
 
         #endregion
@@ -862,13 +1237,10 @@ namespace LockstepKit.Playtest
 
             if (_winnerPlayerId != 0) return;
 
-            // 1) 최소 기본 수입 (1초 = 20틱마다 +4; 주 수입원은 일꾼 광물 채집!)
-            if (tick > 0 && tick % 20 == 0)
-            {
-                int players = ActivePlayerCount >= 4 ? 4 : 2;
-                for (int p = 1; p <= players; p++)
-                    _resources[p] = GetResource(p) + 4;
-            }
+            // 규칙 6: 자동 기본 수입 없음 — 오직 일꾼 채집으로만 A/B 자원이 수급됩니다!
+
+            // 1) 자원 독점 점유 무결성 검증 (사망·명령변경·고갈된 자원 잠금 즉시 해제)
+            ValidateResourceOccupancy();
 
             // 2) 이전 위치·회전 저장 & 쿨다운 감소 & 현재 지형·고도 상태 갱신
             for (int i = 0; i < _units.Count; i++)
@@ -882,12 +1254,12 @@ namespace LockstepKit.Playtest
                 u.HeightLevel = Terrain.GetHeightAtMm(u.Xmm, u.Ymm);
             }
 
-            // 3) 유닛·건물 행동 (채집 / 반납 / 건설 / A* 경로 추종 / 고지대 팀 전투)
+            // 3) 유닛·건물 행동 (독점 채집 / 최단완료 대기 / 반납 / 건설 / A* 경로 추종 / 고지대 전투)
             for (int i = 0; i < _units.Count; i++)
             {
                 var u = _units[i];
                 if (u.Hp <= 0 || u.IsUnderConstruction) continue;
-                if (u.Kind == UnitKind.Barracks) continue;
+                if (u.Kind == UnitKind.Barracks || u.Kind == UnitKind.Range || u.Kind == UnitKind.Factory) continue;
 
                 if (u.Kind == UnitKind.Worker && u.Order == UnitOrder.Gather)
                 {
@@ -947,7 +1319,7 @@ namespace LockstepKit.Playtest
                 bool isStaticDefense = (u.Kind == UnitKind.Base || u.Kind == UnitKind.Turret);
                 int scanRange = isStaticDefense
                     ? (u.AttackRangeMm + 1_800)
-                    : (u.Kind == UnitKind.Worker ? 5_000 : Math.Max(u.AttackRangeMm + 5_500, 11_000));
+                    : (u.Kind == UnitKind.Worker ? 5_000 : Math.Max(u.AttackRangeMm + 6_500, 12_500));
                 var enemy = FindNearestEnemy(u, scanRange);
                 if (enemy != null)
                 {
@@ -974,38 +1346,47 @@ namespace LockstepKit.Playtest
                 }
             }
 
-            // 4) 지형 준수 결정론적 유닛 분리 (건물 고정 · 깊은 물/장애물/절벽 침범 방지)
+            // 4) 지형 준수 결정론적 유닛 분리
             ApplySeparation();
 
-            // 5) 사망 유닛 정리 (건물 점유 해제 포함) & 최후 생존자(1:1:1:1 FFA / 1:1) 승패 판정
+            // 5) 사망 유닛 정리 (건물 점유·자원 점유 해제 포함) & 최후 생존자 승패 판정 (멀티 본진 다수 허용!)
             for (int i = _units.Count - 1; i >= 0; i--)
             {
                 if (_units[i].Hp <= 0)
                 {
+                    ReleaseWorkerResourceLock(_units[i]);
                     if (IsBuilding(_units[i].Kind))
                         Terrain.SetBuildingBlocked(_units[i].Xmm, _units[i].Ymm, _units[i].RadiusMm, false);
                     _units.RemoveAt(i);
                 }
             }
 
-            int aliveBases = 0;
+            int aliveOwnerMask = 0;
+            int aliveOwnerCount = 0;
             int lastAliveOwner = -1;
             for (int i = 0; i < _units.Count; i++)
             {
                 var u = _units[i];
                 if (u.Kind != UnitKind.Base || u.Hp <= 0) continue;
-                aliveBases++;
-                lastAliveOwner = u.OwnerId;
+                int bit = 1 << u.OwnerId;
+                if ((aliveOwnerMask & bit) == 0)
+                {
+                    aliveOwnerMask |= bit;
+                    aliveOwnerCount++;
+                    lastAliveOwner = u.OwnerId;
+                }
             }
 
-            if (aliveBases == 1) _winnerPlayerId = lastAliveOwner;
-            else if (aliveBases == 0) _winnerPlayerId = -1;
+            if (aliveOwnerCount == 1) _winnerPlayerId = lastAliveOwner;
+            else if (aliveOwnerCount == 0) _winnerPlayerId = -1;
         }
 
         private void UpdateWorkerGather(UnitState u, int tick)
         {
             if (u.CarryAmount > 0)
             {
+                ReleaseWorkerResourceLock(u);
+                u.IsWaitingForResource = false;
                 u.Order = UnitOrder.ReturnResource;
                 return;
             }
@@ -1013,11 +1394,13 @@ namespace LockstepKit.Playtest
             var node = FindResourceNode(u.TargetResourceId);
             if (node == null || node.Remaining <= 0)
             {
-                // 본영 광물이 고갈되면 맵 전역(측면 포대 언덕 · 중앙 왕좌 고지 멀티)에서 가장 가까운 안전 광물로 자동 이동!
-                var myBase = FindBase(u.OwnerId);
+                ReleaseWorkerResourceLock(u);
+                u.IsWaitingForResource = false;
+                var myBase = FindNearestBase(u.OwnerId, u.Xmm, u.Ymm, completedOnly: true) ?? FindBase(u.OwnerId);
                 int refX = myBase != null ? myBase.Xmm : u.Xmm;
                 int refY = myBase != null ? myBase.Ymm : u.Ymm;
-                node = FindNearestResourceNode(refX, refY, 220_000, u.OwnerId);
+                node = FindBestResourceNode(refX, refY, u.DesiredResourceType, 400_000, u.OwnerId, u.Id)
+                    ?? FindBestResourceNode(refX, refY, null, 400_000, u.OwnerId, u.Id);
                 if (node == null)
                 {
                     u.Order = UnitOrder.Idle;
@@ -1025,23 +1408,75 @@ namespace LockstepKit.Playtest
                     return;
                 }
                 u.TargetResourceId = node.Id;
+                u.DesiredResourceType = node.Type;
+                u.GatherWorkTicks = 0;
                 u.StuckTicks = 0;
                 Terrain.FindPath(u.Xmm, u.Ymm, node.Xmm, node.Ymm, u.Path);
                 u.PathIndex = 0;
                 u.NextRepathTick = tick + 20;
             }
 
+            // ★ 규칙 1 & 2: 자원이 다른 유닛에 의해 점유 중이라면 → 같은 클러스터 내 빈 자원 우선, 없으면 채집이 가장 일찍 끝나는 자원 근처에서 대기!
+            if (node.OccupiedByUnitId >= 0 && node.OccupiedByUnitId != u.Id)
+            {
+                int curRem = GetNodeRemainingWorkTicks(node);
+                var alt = FindBestResourceNode(node.Xmm, node.Ymm, node.Type, 400_000, u.OwnerId, u.Id, clusterLimitMm: 28_000);
+                if (alt != null && alt.Id != node.Id)
+                {
+                    bool altIsFree = alt.OccupiedByUnitId < 0 || alt.OccupiedByUnitId == u.Id;
+                    int altRem = altIsFree ? 0 : GetNodeRemainingWorkTicks(alt);
+                    // 빈 자원이 생겼거나, 다른 자원이 현재 대상보다 유의미하게(3틱 이상) 빨리 끝날 때만 전환해 왕복 진동 방지
+                    if (altIsFree || altRem + 3 <= curRem)
+                    {
+                        node = alt;
+                        u.TargetResourceId = node.Id;
+                        u.GatherWorkTicks = 0;
+                        u.IsWaitingForResource = false;
+                        Terrain.FindPath(u.Xmm, u.Ymm, node.Xmm, node.Ymm, u.Path);
+                        u.PathIndex = 0;
+                        u.NextRepathTick = tick + 15;
+                    }
+                }
+
+                // 여전히 점유 중인 자원(모든 인근 자원이 점유되어 가장 일찍 끝나는 자원이 선택된 경우) → 근처에서 대기!
+                if (node.OccupiedByUnitId >= 0 && node.OccupiedByUnitId != u.Id)
+                {
+                    long wdx = node.Xmm - u.Xmm;
+                    long wdy = node.Ymm - u.Ymm;
+                    long waitReach = u.RadiusMm + 3_300;
+                    if (wdx * wdx + wdy * wdy <= waitReach * waitReach)
+                    {
+                        u.IsWaitingForResource = true;
+                        TurnTowards(u, wdx, wdy);
+                        u.StuckTicks = 0;
+                        u.ProgressTicks = 0;
+                        u.ProgressAnchorXmm = u.Xmm;
+                        u.ProgressAnchorYmm = u.Ymm;
+                    }
+                    else
+                    {
+                        u.IsWaitingForResource = false;
+                        ChaseWithPathfinding(u, node.Xmm, node.Ymm, tick);
+                    }
+                    return;
+                }
+            }
+
+            u.IsWaitingForResource = false;
             long dx = node.Xmm - u.Xmm;
             long dy = node.Ymm - u.Ymm;
             long reach = u.RadiusMm + 2_550;
             if (dx * dx + dy * dy <= reach * reach)
             {
+                // 1자원 1유닛 독점 점유 획득!
+                node.OccupiedByUnitId = u.Id;
                 TurnTowards(u, dx, dy);
                 u.StuckTicks = 0;
                 u.ProgressTicks = 0;
                 u.ProgressAnchorXmm = u.Xmm;
                 u.ProgressAnchorYmm = u.Ymm;
                 u.GatherWorkTicks++;
+
                 if (tick % 3 == 0)
                 {
                     _recentWorkEffects.Add(new WorkEffect
@@ -1052,24 +1487,27 @@ namespace LockstepKit.Playtest
                         ToYmm = node.Ymm,
                         IsBuild = false,
                         IsRich = node.IsRich,
+                        ResourceType = node.Type,
                         SpawnTick = tick,
                     });
                 }
 
-                if (u.GatherWorkTicks >= 20)
+                if (u.GatherWorkTicks >= GatherDurationTicks)
                 {
                     int yield = node.IsRich ? 30 : 20;
                     int taken = Math.Min(yield, node.Remaining);
                     node.Remaining -= taken;
+                    node.OccupiedByUnitId = -1; // 채집 종료 즉시 점유 해제 → 대기 일꾼 즉시 진입 가능!
                     u.CarryAmount = taken;
+                    u.CarryType = node.Type;
                     u.GatherWorkTicks = 0;
                     u.Order = UnitOrder.ReturnResource;
                     u.StuckTicks = 0;
 
-                    var myBase = FindBase(u.OwnerId);
-                    if (myBase != null)
+                    var dropBase = FindNearestBase(u.OwnerId, u.Xmm, u.Ymm, completedOnly: true) ?? FindBase(u.OwnerId);
+                    if (dropBase != null)
                     {
-                        Terrain.FindPath(u.Xmm, u.Ymm, myBase.Xmm, myBase.Ymm, u.Path);
+                        Terrain.FindPath(u.Xmm, u.Ymm, dropBase.Xmm, dropBase.Ymm, u.Path);
                         u.PathIndex = 0;
                         u.NextRepathTick = tick + 20;
                     }
@@ -1083,7 +1521,8 @@ namespace LockstepKit.Playtest
 
         private void UpdateWorkerReturn(UnitState u, int tick)
         {
-            var myBase = FindBase(u.OwnerId);
+            u.IsWaitingForResource = false;
+            var myBase = FindNearestBase(u.OwnerId, u.Xmm, u.Ymm, completedOnly: true) ?? FindBase(u.OwnerId);
             if (myBase == null || myBase.Hp <= 0)
             {
                 u.Order = UnitOrder.Idle;
@@ -1101,17 +1540,27 @@ namespace LockstepKit.Playtest
                 u.ProgressAnchorYmm = u.Ymm;
                 if (u.CarryAmount > 0)
                 {
-                    _resources[u.OwnerId] = GetResource(u.OwnerId) + u.CarryAmount;
+                    if (u.CarryType == ResourceType.TypeB)
+                        _resourceB[u.OwnerId] = GetResourceB(u.OwnerId) + u.CarryAmount;
+                    else
+                        _resourceA[u.OwnerId] = GetResourceA(u.OwnerId) + u.CarryAmount;
                     u.CarryAmount = 0;
                 }
+
                 u.Order = UnitOrder.Gather;
-                var node = FindResourceNode(u.TargetResourceId);
-                if (node == null || node.Remaining <= 0)
-                    node = FindNearestResourceNode(myBase.Xmm, myBase.Ymm, 220_000, u.OwnerId);
-                if (node != null)
+                var prevNode = FindResourceNode(u.TargetResourceId);
+                ResourceNode nextNode = null;
+                if (prevNode != null && prevNode.Remaining > 0 && (prevNode.OccupiedByUnitId < 0 || prevNode.OccupiedByUnitId == u.Id))
+                    nextNode = prevNode;
+                else
+                    nextNode = FindBestResourceNode(myBase.Xmm, myBase.Ymm, u.DesiredResourceType, 400_000, u.OwnerId, u.Id)
+                            ?? FindBestResourceNode(myBase.Xmm, myBase.Ymm, null, 400_000, u.OwnerId, u.Id);
+
+                if (nextNode != null)
                 {
-                    u.TargetResourceId = node.Id;
-                    Terrain.FindPath(u.Xmm, u.Ymm, node.Xmm, node.Ymm, u.Path);
+                    u.TargetResourceId = nextNode.Id;
+                    u.DesiredResourceType = nextNode.Type;
+                    Terrain.FindPath(u.Xmm, u.Ymm, nextNode.Xmm, nextNode.Ymm, u.Path);
                     u.PathIndex = 0;
                     u.NextRepathTick = tick + 20;
                 }
@@ -1128,6 +1577,7 @@ namespace LockstepKit.Playtest
 
         private void UpdateWorkerConstruct(UnitState u, int tick)
         {
+            u.IsWaitingForResource = false;
             var bldg = FindUnit(u.TargetUnitId);
             if (bldg == null || bldg.Hp <= 0 || !bldg.IsUnderConstruction)
             {
@@ -1159,6 +1609,7 @@ namespace LockstepKit.Playtest
                         ToYmm = bldg.Ymm,
                         IsBuild = true,
                         IsRich = false,
+                        ResourceType = ResourceType.TypeA,
                         SpawnTick = tick,
                     });
                 }
@@ -1168,7 +1619,7 @@ namespace LockstepKit.Playtest
                     bldg.IsUnderConstruction = false;
                     bldg.BuildProgress = bldg.BuildTotalTicks;
                     bldg.Hp = Math.Min(bldg.MaxHp, bldg.Hp + bldg.MaxHp / 5);
-                    AssignWorkerToNearestResource(u);
+                    AssignWorkerToBestResource(u, u.DesiredResourceType, bldg.Xmm, bldg.Ymm);
                 }
             }
             else
@@ -1179,7 +1630,6 @@ namespace LockstepKit.Playtest
 
         private void ChaseWithPathfinding(UnitState u, int targetXmm, int targetYmm, int tick)
         {
-            // 직선상에 장애물/깊은 물/절벽/건물이 없고 끼임/진전정체 상태가 아니면 직접 추격
             if (u.StuckTicks < 4 && u.ProgressTicks < 18 && HasClearLine(u.Xmm, u.Ymm, targetXmm, targetYmm, u.RadiusMm))
             {
                 MoveStepWithTerrain(u, targetXmm, targetYmm, tick);
@@ -1199,7 +1649,6 @@ namespace LockstepKit.Playtest
         {
             if (u.Path.Count > 0 && u.PathIndex < u.Path.Count)
             {
-                // 전방 웨이포인트 선행 전환(Lookahead): 타일 중심마다 꺾이지 않고 경사로를 매끄럽게 통과
                 if (u.PathIndex + 1 < u.Path.Count)
                 {
                     var curWp = u.Path[u.PathIndex];
@@ -1223,7 +1672,6 @@ namespace LockstepKit.Playtest
                     u.PathIndex++;
                     return u.PathIndex >= u.Path.Count;
                 }
-                // 웨이포인트 근처(2.1m 이내)에서 혼잡으로 오래 막히면 같은 고도일 때만 다음 웨이포인트로 진행 (절벽 건너뛰기 방지)
                 if ((u.StuckTicks >= 8 || u.ProgressTicks >= 20) && Terrain.GetHeight(wp.X, wp.Y) == u.HeightLevel)
                 {
                     long wdx = wx - u.Xmm, wdy = wy - u.Ymm;
@@ -1240,7 +1688,6 @@ namespace LockstepKit.Playtest
             if (MoveStepWithTerrain(u, finalXmm, finalYmm, tick))
                 return true;
 
-            // 목적지 부근(4.2m 이내)에 이미 밀집해 1초 이상 멈춰 있으면 도착 처리해 제자리 맴돌기 방지
             if (u.StuckTicks >= 20 && (u.Order == UnitOrder.Move || u.Order == UnitOrder.AttackMove))
             {
                 long fdx = finalXmm - u.Xmm, fdy = finalYmm - u.Ymm;
@@ -1278,7 +1725,6 @@ namespace LockstepKit.Playtest
                 long nextD2 = ndx * ndx + ndy * ndy;
                 if (nextD2 >= minD2) continue;
 
-                // 이미 건물과 겹쳐 있는 경우 바깥으로 빠져나오는 이동은 허용
                 long cdx = mover.Xmm - b.Xmm, cdy = mover.Ymm - b.Ymm;
                 long curD2 = cdx * cdx + cdy * cdy;
                 if (nextD2 < curD2) return true;
@@ -1332,11 +1778,9 @@ namespace LockstepKit.Playtest
             int vx = (int)(dx * step / dist);
             int vy = (int)(dy * step / dist);
 
-            // 1) 직진 이동 → 2) 축 슬라이딩 → 3) 건물·절벽 모서리 접선(90° 회전) 우회 슬라이딩
             bool moved = TryCommitStep(u, u.Xmm + vx, u.Ymm + vy);
             if (!moved)
             {
-                // 결정론적 시계/반시계 접선 방향 (50틱 동안 일관 유지해 좌우 왕복 진동 방지)
                 bool cw = ((u.Id + (tick / 50)) & 1) == 0;
                 int sx1 = cw ? -vy : vy;
                 int sy1 = cw ? vx : -vx;
@@ -1361,7 +1805,6 @@ namespace LockstepKit.Playtest
                 u.StuckTicks++;
                 if (u.StuckTicks >= 6)
                 {
-                    // 현재 타일 중앙으로 미세 정렬해 절벽 코너 걸림 해제 + 즉시 A* 재탐색 유도
                     int centerX = (u.Xmm / TerrainMap.TileSizeMm) * TerrainMap.TileSizeMm + 500;
                     int centerY = (u.Ymm / TerrainMap.TileSizeMm) * TerrainMap.TileSizeMm + 500;
                     int cdx = Clamp(centerX - u.Xmm, -step / 2, step / 2);
@@ -1374,7 +1817,6 @@ namespace LockstepKit.Playtest
                 }
             }
 
-            // ★ 순진전 거리 기반 진동/영구끼임 감지기 (좌우로 맴돌기만 하며 제자리에 묶인 경우 확실히 탈출!)
             int netAnchorDist = Math.Abs(u.Xmm - u.ProgressAnchorXmm) + Math.Abs(u.Ymm - u.ProgressAnchorYmm);
             if (netAnchorDist >= 1_400)
             {
@@ -1387,14 +1829,12 @@ namespace LockstepKit.Playtest
                 u.ProgressTicks++;
                 if (u.ProgressTicks == 24)
                 {
-                    // 1.2초 동안 1.4m 순진전 실패 → 직선 우회 중단 및 즉시 A* 재탐색
                     u.Path.Clear();
                     u.PathIndex = 0;
                     u.NextRepathTick = 0;
                 }
                 else if (u.ProgressTicks >= 48)
                 {
-                    // 2.4초 이상 정체 → 동일 고도의 가장 가까운 개방 타일 방향으로 1스텝 탈출 정렬 + 재탐색
                     int curTx = Clamp(u.Xmm / TerrainMap.TileSizeMm, 0, TerrainMap.Width - 1);
                     int curTy = Clamp(u.Ymm / TerrainMap.TileSizeMm, 0, TerrainMap.Height - 1);
                     int goalTx = Clamp(tx / TerrainMap.TileSizeMm, 0, TerrainMap.Width - 1);
@@ -1412,20 +1852,19 @@ namespace LockstepKit.Playtest
                     u.NextRepathTick = 0;
                     u.ProgressAnchorXmm = u.Xmm;
                     u.ProgressAnchorYmm = u.Ymm;
-                    u.ProgressTicks = 16; // 탈출 직후 아군 분리 임시 완화 유지
+                    u.ProgressTicks = 16;
                 }
             }
             return false;
         }
 
-        /// <summary>두 지점 사이를 정수 샘플링해 장애물·깊은 물·수직 절벽·건물이 없는지 빠르게 확인합니다.</summary>
         private bool HasClearLine(int x0, int y0, int x1, int y1, int moverRadiusMm = 0)
         {
             int dx = x1 - x0;
             int dy = y1 - y0;
             int steps = Math.Max(Math.Abs(dx), Math.Abs(dy)) / 600;
             if (steps <= 1) return Terrain.CanStepBetweenMm(x0, y0, x1, y1);
-            if (steps > 16) return false; // 먼 거리는 A* 위임
+            if (steps > 24) return false;
 
             int prevTx = Clamp(x0 / TerrainMap.TileSizeMm, 0, TerrainMap.Width - 1);
             int prevTy = Clamp(y0 / TerrainMap.TileSizeMm, 0, TerrainMap.Height - 1);
@@ -1436,7 +1875,6 @@ namespace LockstepKit.Playtest
                 int py = y0 + dy * i / steps;
                 if (!Terrain.IsPassableAtMm(px, py)) return false;
 
-                // 중간 경로가 건물의 충돌 원에 걸치면 직선 스킵 금지 → A* 우회
                 if (moverRadiusMm > 0 && i < steps)
                 {
                     for (int bIdx = 0; bIdx < _units.Count; bIdx++)
@@ -1471,7 +1909,6 @@ namespace LockstepKit.Playtest
             long dx = a.Xmm - b.Xmm;
             long dy = a.Ymm - b.Ymm;
             long r = a.AttackRangeMm + b.RadiusMm;
-            // 고지대 사거리 보너스 (+1.8m)
             if (a.HeightLevel > b.HeightLevel)
                 r += 1_800;
             return dx * dx + dy * dy <= r * r;
@@ -1479,7 +1916,6 @@ namespace LockstepKit.Playtest
 
         private void TryAttack(UnitState attacker, UnitState target, int tick)
         {
-            // 사격 대기 중에도 적을 향해 차체/포신 회전
             TurnTowards(attacker, (long)target.Xmm - attacker.Xmm, (long)target.Ymm - attacker.Ymm);
             attacker.ProgressTicks = 0;
             attacker.ProgressAnchorXmm = attacker.Xmm;
@@ -1491,7 +1927,6 @@ namespace LockstepKit.Playtest
             int variance = _rng.Range(-2, 3);
             int dmg = Math.Max(1, attacker.AttackDamage + variance);
 
-            // 고도 전투 보정 (100% 정수 결정론): 고지대 +30%, 저지대→고지대 -25%
             bool highGround = attacker.HeightLevel > target.HeightLevel;
             if (highGround)
                 dmg = dmg * 130 / 100;
@@ -1499,9 +1934,7 @@ namespace LockstepKit.Playtest
                 dmg = Math.Max(1, dmg * 75 / 100);
 
             target.Hp = Math.Max(0, target.Hp - dmg);
-
-            if (target.Hp == 0 && target.Kind != UnitKind.Base)
-                _resources[attacker.OwnerId] = GetResource(attacker.OwnerId) + 25;
+            // 규칙 6: 처치 보상 자원 없음 (오직 채집으로만 자원 수급)
 
             _recentEffects.Add(new AttackEffect
             {
@@ -1555,17 +1988,14 @@ namespace LockstepKit.Playtest
                     bool bBldg = IsBuilding(b.Kind);
                     if (aBldg && bBldg) continue;
 
-                    // 채집·반납 중인 일꾼은 다른 유닛과 충돌하지 않음 (미네랄 워킹)
                     if (!aBldg && !bBldg && (aNoCol || IsWorkerIgnoringUnitCollision(b)))
                         continue;
 
-                    // 아군끼리 좁은 통로에서 정체(ProgressTicks >= 16) 중이면 일시 통과 허용해 교착 방지
                     if (!aBldg && !bBldg && !IsEnemy(a.OwnerId, b.OwnerId) && (a.ProgressTicks >= 16 || b.ProgressTicks >= 16))
                         continue;
 
                     int minDist = a.RadiusMm + b.RadiusMm;
                     int maxPush = 180;
-                    // 아군 이동 부대끼리는 경사로·통로 병목 완화를 위해 부드러운 간격 적용
                     if (!aBldg && !bBldg && !IsEnemy(a.OwnerId, b.OwnerId) && a.Order != UnitOrder.Idle && b.Order != UnitOrder.Idle)
                     {
                         minDist = minDist * 70 / 100;
@@ -1619,12 +2049,15 @@ namespace LockstepKit.Playtest
             hash ^= unchecked((uint)_winnerPlayerId * SimulationConst.HashPrime2);
             hash ^= unchecked((uint)_trainSpawnCursor * SimulationConst.HashPrime3);
             for (int p = 1; p <= 4; p++)
-                hash ^= unchecked((uint)GetResource(p) * (p % 2 == 0 ? SimulationConst.HashPrime1 : SimulationConst.HashPrime3));
+            {
+                hash ^= unchecked((uint)GetResourceA(p) * (p % 2 == 0 ? SimulationConst.HashPrime1 : SimulationConst.HashPrime3));
+                hash ^= unchecked((uint)GetResourceB(p) * (p % 2 == 0 ? SimulationConst.HashPrime2 : SimulationConst.HashPrime1));
+            }
 
             for (int i = 0; i < _resourceNodes.Count; i++)
             {
                 var rn = _resourceNodes[i];
-                hash ^= unchecked((uint)(rn.Id * 37 + rn.Remaining) * SimulationConst.HashPrime2);
+                hash ^= unchecked((uint)(rn.Id * 37 + rn.Remaining * 3 + (int)rn.Type * 13 + rn.OccupiedByUnitId * 7) * SimulationConst.HashPrime2);
             }
 
             for (int i = 0; i < _units.Count; i++)
@@ -1637,7 +2070,7 @@ namespace LockstepKit.Playtest
                 hash ^= unchecked((uint)u.Hp * SimulationConst.HashPrime2);
                 hash ^= unchecked((uint)u.CooldownLeft * SimulationConst.HashPrime3);
                 hash ^= unchecked((uint)u.FacingDeg * SimulationConst.HashPrime2);
-                hash ^= unchecked((uint)(u.CarryAmount * 53 + u.BuildProgress * 19 + (u.IsUnderConstruction ? 1 : 0)) * SimulationConst.HashPrime3);
+                hash ^= unchecked((uint)(u.CarryAmount * 53 + (int)u.CarryType * 7 + (int)u.DesiredResourceType * 11 + (u.IsWaitingForResource ? 29 : 0) + u.BuildProgress * 19 + (u.IsUnderConstruction ? 1 : 0)) * SimulationConst.HashPrime3);
                 hash ^= unchecked((uint)((int)u.Order * 31 + (u.InShallowWater ? 1 : 0) + u.HeightLevel * 7) * SimulationConst.HashPrime1);
                 hash = (hash << 5) | (hash >> 27);
             }
@@ -1646,7 +2079,7 @@ namespace LockstepKit.Playtest
 
         public string DescribeState()
         {
-            return $"winnerTeam={_winnerPlayerId} res=[P1:{GetResource(1)},P2:{GetResource(2)},P3:{GetResource(3)},P4:{GetResource(4)}] units={_units.Count}";
+            return $"winner={_winnerPlayerId} resA=[{GetResourceA(1)},{GetResourceA(2)},{GetResourceA(3)},{GetResourceA(4)}] resB=[{GetResourceB(1)},{GetResourceB(2)},{GetResourceB(3)},{GetResourceB(4)}] units={_units.Count}";
         }
 
         public void WriteSnapshot(SnapshotWriter w)
@@ -1656,7 +2089,8 @@ namespace LockstepKit.Playtest
             w.Int(nameof(_nextResourceId), _nextResourceId);
             w.Int(nameof(_trainSpawnCursor), _trainSpawnCursor);
             w.Int(nameof(_winnerPlayerId), _winnerPlayerId);
-            w.DictIntInt(nameof(_resources), _resources);
+            w.DictIntInt(nameof(_resourceA), _resourceA);
+            w.DictIntInt(nameof(_resourceB), _resourceB);
 
             w.Int("NodeCount", _resourceNodes.Count);
             for (int i = 0; i < _resourceNodes.Count; i++)
@@ -1668,6 +2102,8 @@ namespace LockstepKit.Playtest
                 w.Int("NRem", rn.Remaining);
                 w.Int("NMax", rn.MaxAmount);
                 w.Bool("NRich", rn.IsRich);
+                w.Int("NType", (int)rn.Type);
+                w.Int("NOcc", rn.OccupiedByUnitId);
             }
 
             w.Int("UnitCount", _units.Count);
@@ -1687,8 +2123,11 @@ namespace LockstepKit.Playtest
                 w.Int("TY", u.TargetYmm);
                 w.Int("Tgt", u.TargetUnitId);
                 w.Int("Carry", u.CarryAmount);
+                w.Int("CarryType", (int)u.CarryType);
+                w.Int("DesiredType", (int)u.DesiredResourceType);
                 w.Int("TgtRes", u.TargetResourceId);
                 w.Int("GatherT", u.GatherWorkTicks);
+                w.Bool("WaitRes", u.IsWaitingForResource);
                 w.Bool("UnderBuild", u.IsUnderConstruction);
                 w.Int("BuildProg", u.BuildProgress);
                 w.Int("BuildTot", u.BuildTotalTicks);
@@ -1711,7 +2150,8 @@ namespace LockstepKit.Playtest
             _nextResourceId = r.Int();
             _trainSpawnCursor = r.Int();
             _winnerPlayerId = r.Int();
-            r.DictIntIntInto(_resources);
+            r.DictIntIntInto(_resourceA);
+            r.DictIntIntInto(_resourceB);
 
             int nodeCount = r.Int();
             _resourceNodes.Clear();
@@ -1725,6 +2165,8 @@ namespace LockstepKit.Playtest
                     Remaining = r.Int(),
                     MaxAmount = r.Int(),
                     IsRich = r.Bool(),
+                    Type = (ResourceType)r.Int(),
+                    OccupiedByUnitId = r.Int(),
                 });
             }
 
@@ -1751,8 +2193,11 @@ namespace LockstepKit.Playtest
                 u.TargetYmm = r.Int();
                 u.TargetUnitId = r.Int();
                 u.CarryAmount = r.Int();
+                u.CarryType = (ResourceType)r.Int();
+                u.DesiredResourceType = (ResourceType)r.Int();
                 u.TargetResourceId = r.Int();
                 u.GatherWorkTicks = r.Int();
+                u.IsWaitingForResource = r.Bool();
                 u.IsUnderConstruction = r.Bool();
                 u.BuildProgress = r.Int();
                 u.BuildTotalTicks = r.Int();
@@ -1781,28 +2226,18 @@ namespace LockstepKit.Playtest
             u.FacingDeg = (u.FacingDeg + step + 360) % 360;
         }
 
-        // 0..16 구간 atan(k/16) * 180 / pi * 10 (0.1도 단위 정수 테이블 — 100% 플랫폼 독립 결정론)
         private static readonly int[] AtanLutDeciDeg =
         {
             0, 36, 71, 106, 140, 174, 206, 236, 266, 294, 320, 345, 369, 391, 412, 432, 450
         };
 
-        /// <summary>100% 정수 결정론적 atan2(dx, dz) → 0..359도 (0=+Z, 90=+X, 180=-Z, 270=-X).</summary>
         private static int IntAtan2Deg(long dx, long dz)
         {
             if (dx == 0 && dz == 0) return 0;
             long ax = dx < 0 ? -dx : dx;
             long az = dz < 0 ? -dz : dz;
 
-            int octantDeg;
-            if (ax <= az)
-            {
-                octantDeg = AtanRatioDeg(ax, az);
-            }
-            else
-            {
-                octantDeg = 90 - AtanRatioDeg(az, ax);
-            }
+            int octantDeg = ax <= az ? AtanRatioDeg(ax, az) : 90 - AtanRatioDeg(az, ax);
 
             int deg;
             if (dx >= 0 && dz >= 0) deg = octantDeg;

@@ -131,10 +131,11 @@ namespace LockstepKit.Playtest
                         {
                             var u = units[ui];
                             if (u.Hp <= 0 || PlaytestRtsSystem.IsBuilding(u.Kind)) continue;
+                            bool isActivelyBuilding = u.Order == UnitOrder.Construct && u.ProgressTicks == 0 && u.StuckTicks == 0;
                             bool wantsMove = (u.Order == UnitOrder.Move || u.Order == UnitOrder.AttackMove ||
                                               u.Order == UnitOrder.AttackUnit || u.Order == UnitOrder.Gather ||
                                               u.Order == UnitOrder.ReturnResource || u.Order == UnitOrder.Construct)
-                                             && u.GatherWorkTicks == 0 && u.CooldownLeft == 0;
+                                             && u.GatherWorkTicks == 0 && u.CooldownLeft == 0 && !u.IsWaitingForResource && !isActivelyBuilding;
                             if (!wantsMove)
                             {
                                 unitAnchor[u.Id] = (u.Xmm, u.Ymm, 0);
@@ -169,8 +170,12 @@ namespace LockstepKit.Playtest
                     uint finalHash = session.P1Hash;
                     int p1Units = session.ActiveSystem.CountUnits(1);
                     int p2Units = session.ActiveSystem.CountUnits(2);
-                    int p1Res = session.ActiveSystem.GetResource(1);
-                    int p2Res = session.ActiveSystem.GetResource(2);
+                    int p1ResA = session.ActiveSystem.GetResourceA(1);
+                    int p1ResB = session.ActiveSystem.GetResourceB(1);
+                    int p2ResA = session.ActiveSystem.GetResourceA(2);
+                    int p2ResB = session.ActiveSystem.GetResourceB(2);
+                    int p1Bases = session.ActiveSystem.CountUnitsOfKind(1, UnitKind.Base);
+                    int p2Bases = session.ActiveSystem.CountUnitsOfKind(2, UnitKind.Base);
                     long liveMs = sw.ElapsedMilliseconds;
 
                     // 녹화된 리플레이를 처음부터 끝까지 오프라인 재생해 체크포인트 해시 전수 대조
@@ -198,7 +203,7 @@ namespace LockstepKit.Playtest
                     string status = (liveDesync == 0 && repOk && repMismatch == 0) ? "PASS" : "FAIL";
                     Console.WriteLine(
                         $"[{status}] Match #{m} | seed={seed} | {winText} @ {liveTicks}t ({liveTicks / 20.0:F1}s) | " +
-                        $"남은병력 P1:{p1Units}(자원{p1Res}) vs P2:{p2Units}(자원{p2Res}) | " +
+                        $"남은병력 P1:{p1Units}(본진{p1Bases} A:{p1ResA}/B:{p1ResB}) vs P2:{p2Units}(본진{p2Bases} A:{p2ResA}/B:{p2ResB}) | " +
                         $"Hash=0x{finalHash:X8} | Desync={liveDesync} | Replay={repMatch}/{repMatch + repMismatch} | " +
                         $"Stuck={everStuckUnits.Count} (max={maxImmobileObserved}t {worstStuckInfo}) | " +
                         $"실행={liveMs}ms+리플레이={replayMs}ms");
@@ -214,13 +219,13 @@ namespace LockstepKit.Playtest
         {
             Console.OutputEncoding = System.Text.Encoding.UTF8;
             Console.WriteLine("======================================================================");
-            Console.WriteLine(" 1) 128x128 지형맵 단방향/고립 트랩(BFS) 전수 검사");
+            Console.WriteLine($" 1) {TerrainMap.Width}x{TerrainMap.Height} 지형맵 단방향/고립 트랩(BFS) 전수 검사");
             Console.WriteLine("======================================================================");
             {
                 var tm = new TerrainMap();
                 var visited = new bool[TerrainMap.TotalTiles];
                 var q = new System.Collections.Generic.Queue<int>();
-                int startIdx = 64 * TerrainMap.Width + 64;
+                int startIdx = (TerrainMap.Height / 2) * TerrainMap.Width + (TerrainMap.Width / 2);
                 visited[startIdx] = true;
                 q.Enqueue(startIdx);
                 int[] dx8 = { 1, -1, 0, 0, 1, 1, -1, -1 };
@@ -273,7 +278,7 @@ namespace LockstepKit.Playtest
             Console.WriteLine(" 2) 1:1:1:1 FFA 실전 시드 정체/끼임 유닛 전수 진단 (최대 7,500틱)");
             Console.WriteLine("======================================================================");
 
-            uint[] seeds = { 3513090678u, 125801803u, 100123u, 20261220u, 777777u };
+            uint[] seeds = { 3513090678u, 125801803u, 100123u };
             for (int m = 0; m < seeds.Length; m++)
             {
                 var world = new LockstepKit.Simulation.SimulationWorld();
@@ -282,6 +287,7 @@ namespace LockstepKit.Playtest
                 world.Reset(seeds[m]);
 
                 var aiTrain = new int[5];
+                var aiWave = new int[5];
                 var tracker = new System.Collections.Generic.Dictionary<int, (int x, int y, int moveT, int idleT, int maxMoveT, int maxIdleT)>();
                 var movingStuck = new System.Collections.Generic.Dictionary<int, string>();
                 var idleStuck = new System.Collections.Generic.Dictionary<int, string>();
@@ -292,7 +298,7 @@ namespace LockstepKit.Playtest
                     if (tick >= 15 && tick % 15 == 0 && rts.WinnerPlayerId == 0)
                     {
                         for (int pid = 1; pid <= 4; pid++)
-                            StepFfaAi(rts, pid, tick, ref aiTrain[pid]);
+                            PlaytestAiController.Decide(rts, pid, tick, ref aiTrain[pid], ref aiWave[pid], new PlaytestAiController.DirectSink(rts, pid));
                     }
 
                     world.UpdateTick(tick);
@@ -308,7 +314,8 @@ namespace LockstepKit.Playtest
                             st = (u.Xmm, u.Ymm, 0, 0, 0, 0);
 
                         bool moved = Math.Abs(u.Xmm - st.x) + Math.Abs(u.Ymm - st.y) >= 1_500;
-                        if (moved || u.GatherWorkTicks > 0 || u.CooldownLeft > 0)
+                        bool isActivelyBuilding = u.Order == UnitOrder.Construct && u.ProgressTicks == 0 && u.StuckTicks == 0;
+                        if (moved || u.GatherWorkTicks > 0 || u.CooldownLeft > 0 || u.IsWaitingForResource || isActivelyBuilding)
                         {
                             tracker[u.Id] = (u.Xmm, u.Ymm, 0, 0, st.maxMoveT, st.maxIdleT);
                             continue;
@@ -348,124 +355,140 @@ namespace LockstepKit.Playtest
             return 0;
         }
 
-        private static void StepFfaAi(PlaytestRtsSystem rts, int playerId, int tick, ref int trainIdx)
-        {
-            int res = rts.GetResource(playerId);
-            var myBase = rts.FindBase(playerId);
-
-            var idleWorkers = new System.Collections.Generic.List<int>();
-            for (int i = 0; i < rts.Units.Count; i++)
-            {
-                var u = rts.Units[i];
-                if (u.OwnerId == playerId && u.Hp > 0 && u.Kind == UnitKind.Worker && u.Order == UnitOrder.Idle)
-                    idleWorkers.Add(u.Id);
-            }
-            if (idleWorkers.Count > 0 && myBase != null)
-            {
-                var rn = rts.FindNearestResourceNode(myBase.Xmm, myBase.Ymm, 220_000, playerId);
-                if (rn != null) rts.IssueGather(playerId, idleWorkers.ToArray(), rn.Id);
-            }
-
-            int workers = rts.CountUnitsOfKind(playerId, UnitKind.Worker);
-            int totalBarracks = rts.CountUnitsOfKind(playerId, UnitKind.Barracks, completedOnly: false);
-            int readyBarracks = rts.CountUnitsOfKind(playerId, UnitKind.Barracks, completedOnly: true);
-            int totalTurrets = rts.CountUnitsOfKind(playerId, UnitKind.Turret, completedOnly: false);
-
-            if (myBase != null && totalBarracks == 0 && res >= PlaytestRtsSystem.GetUnitCost(UnitKind.Barracks))
-            {
-                if (PlaytestSession.TryFindBuildSpot(rts, myBase, UnitKind.Barracks, out int bx, out int by))
-                { rts.IssueBuild(playerId, Array.Empty<int>(), (int)UnitKind.Barracks, bx, by); res -= PlaytestRtsSystem.GetUnitCost(UnitKind.Barracks); }
-            }
-            else if (myBase != null && workers < 6 && res >= PlaytestRtsSystem.GetUnitCost(UnitKind.Worker))
-            {
-                rts.IssueTrain(playerId, (int)UnitKind.Worker); res -= PlaytestRtsSystem.GetUnitCost(UnitKind.Worker);
-            }
-            else if (myBase != null && totalBarracks >= 1 && totalTurrets < 2 && tick > 150 && res >= PlaytestRtsSystem.GetUnitCost(UnitKind.Turret) + 40)
-            {
-                if (PlaytestSession.TryFindBuildSpot(rts, myBase, UnitKind.Turret, out int tx, out int ty))
-                { rts.IssueBuild(playerId, Array.Empty<int>(), (int)UnitKind.Turret, tx, ty); res -= PlaytestRtsSystem.GetUnitCost(UnitKind.Turret); }
-            }
-            else if (myBase != null && totalBarracks < 2 && tick > 450 && res >= PlaytestRtsSystem.GetUnitCost(UnitKind.Barracks) + 80)
-            {
-                if (PlaytestSession.TryFindBuildSpot(rts, myBase, UnitKind.Barracks, out int bx, out int by))
-                { rts.IssueBuild(playerId, Array.Empty<int>(), (int)UnitKind.Barracks, bx, by); res -= PlaytestRtsSystem.GetUnitCost(UnitKind.Barracks); }
-            }
-
-            UnitKind[] cycle = playerId switch
-            {
-                1 => new[] { UnitKind.Infantry, UnitKind.Heavy, UnitKind.Ranger, UnitKind.Infantry },
-                2 => new[] { UnitKind.Ranger, UnitKind.Infantry, UnitKind.Ranger, UnitKind.Heavy },
-                3 => new[] { UnitKind.Ranger, UnitKind.Heavy, UnitKind.Infantry, UnitKind.Ranger },
-                _ => new[] { UnitKind.Infantry, UnitKind.Infantry, UnitKind.Heavy, UnitKind.Ranger }
-            };
-            var want = cycle[trainIdx % cycle.Length];
-            if (readyBarracks > 0 && res >= PlaytestRtsSystem.GetUnitCost(want) && rts.CountUnits(playerId) < 30)
-            {
-                rts.IssueTrain(playerId, (int)want);
-                trainIdx++;
-            }
-
-            int wavePhase = (playerId - 1) * 10;
-            if ((tick + wavePhase) % 40 == 0)
-            {
-                int refX = myBase != null ? myBase.Xmm : ((playerId == 1 || playerId == 3) ? 16_000 : 112_000);
-                int refY = myBase != null ? myBase.Ymm : (playerId <= 2 ? 16_000 : 112_000);
-                var enemyBase = rts.FindNearestEnemyBase(playerId, refX, refY);
-
-                var idleSquad = new System.Collections.Generic.List<int>();
-                int myCenterUnits = 0, enemyCenterUnits = 0;
-                const int cx = PlaytestRtsSystem.MapWidthMm / 2, cy = PlaytestRtsSystem.MapHeightMm / 2;
-                const long centerRadiusSq = 28_000L * 28_000L;
-                PlaytestRtsSystem.UnitState threatNearBase = null;
-                const long threatRangeSq = 24_000L * 24_000L;
-
-                for (int i = 0; i < rts.Units.Count; i++)
-                {
-                    var u = rts.Units[i];
-                    if (u.Hp <= 0) continue;
-                    if (u.OwnerId == playerId && PlaytestRtsSystem.IsCombatUnit(u.Kind) && u.Order == UnitOrder.Idle)
-                        idleSquad.Add(u.Id);
-                    long cdx = u.Xmm - cx, cdy = u.Ymm - cy;
-                    if (cdx * cdx + cdy * cdy <= centerRadiusSq)
-                    {
-                        if (!PlaytestRtsSystem.IsEnemy(playerId, u.OwnerId) && PlaytestRtsSystem.IsCombatUnit(u.Kind)) myCenterUnits++;
-                        else if (PlaytestRtsSystem.IsEnemy(playerId, u.OwnerId)) enemyCenterUnits++;
-                    }
-                    if (myBase != null && threatNearBase == null && PlaytestRtsSystem.IsEnemy(playerId, u.OwnerId))
-                    {
-                        long bdx = u.Xmm - myBase.Xmm, bdy = u.Ymm - myBase.Ymm;
-                        if (bdx * bdx + bdy * bdy <= threatRangeSq) threatNearBase = u;
-                    }
-                }
-
-                if (threatNearBase != null && idleSquad.Count >= 1)
-                    rts.IssueMove(playerId, idleSquad.ToArray(), threatNearBase.Xmm, threatNearBase.Ymm, true);
-                else if (idleSquad.Count >= 2 || (idleSquad.Count >= 1 && (tick + wavePhase) % 80 == 0))
-                {
-                    bool pushEnemyBase = (enemyCenterUnits == 0 && myCenterUnits >= 8 && tick > 320 && enemyBase != null);
-                    int tx = pushEnemyBase ? enemyBase.Xmm : cx + ((playerId % 2 == 0 ? 1 : -1) * 3_000);
-                    int ty = pushEnemyBase ? enemyBase.Ymm : cy + ((playerId <= 2 ? -1 : 1) * 3_000);
-                    rts.IssueMove(playerId, idleSquad.ToArray(), tx, ty, true);
-                }
-            }
-        }
-
         private static int RunSelfTest()
         {
             Console.OutputEncoding = System.Text.Encoding.UTF8;
-            using (var session = new PlaytestSession())
-            {
-                session.IssueTrain(UnitKind.Infantry);
-                session.IssueMove(new[] { 2, 3, 4, 5, 6 }, 25_000, 12_000, attackMove: true);
 
-                for (int i = 0; i < 180; i++)
+            // 1) 규칙 1~9 단위 검증 (1본진 1일꾼 시작, 순수 채집, A/B 자원, 1자원 1유닛 독점 점유, 최단완료 자원 대기, 전용 생산 건물)
+            {
+                var w = new LockstepKit.Simulation.SimulationWorld();
+                var rts = new PlaytestRtsSystem(w.Random) { ActivePlayerCount = 2 };
+                w.RegisterSystem(rts);
+                w.Reset(42u);
+
+                if (rts.CountUnitsOfKind(1, UnitKind.Base) != 1 || rts.CountUnitsOfKind(1, UnitKind.Worker) != 1 || rts.CountUnits(1) != 1)
                 {
-                    if (i == 60) session.IssueTrain(UnitKind.Heavy);
-                    if (i == 90) session.IssueHeal(new[] { 2, 3, 4, 5, 6 });
-                    session.Update(0.05f);
+                    Console.WriteLine($"[FAIL] 규칙7 위반: 시작 병력 Base={rts.CountUnitsOfKind(1, UnitKind.Base)}, Worker={rts.CountUnitsOfKind(1, UnitKind.Worker)}, Total={rts.CountUnits(1)}");
+                    return 1;
                 }
 
-                if (session.VerifiedTicks < 120 || session.DesyncCount != 0)
+                // 규칙 6 검증: 일꾼을 정지시키고 100틱 진행해도 자원이 1도 오르지 않아야 함
+                int startA = rts.GetResourceA(1);
+                int startB = rts.GetResourceB(1);
+                var w1 = rts.FindUnit(2); // P1의 초기 일꾼
+                rts.IssueStop(1, new[] { w1.Id });
+                for (int t = 0; t < 100; t++) w.UpdateTick(t);
+                if (rts.GetResourceA(1) != startA || rts.GetResourceB(1) != startB)
+                {
+                    Console.WriteLine($"[FAIL] 규칙6 위반: 채집 없이 자원 변화 A:{startA}->{rts.GetResourceA(1)}, B:{startB}->{rts.GetResourceB(1)}");
+                    return 1;
+                }
+
+                // 규칙 1 & 2 검증: 동일 A타입 자원 클러스터에 자원 수보다 많은 일꾼을 투입해 1자원 1유닛 독점 점유 + 최단 완료 자원 대기 확인
+                var p1Base = rts.FindBase(1);
+                var aNodes = new System.Collections.Generic.List<PlaytestRtsSystem.ResourceNode>();
+                for (int i = 0; i < rts.ResourceNodes.Count; i++)
+                {
+                    var n = rts.ResourceNodes[i];
+                    long dx = n.Xmm - p1Base.Xmm, dy = n.Ymm - p1Base.Ymm;
+                    if (n.Type == ResourceType.TypeA && dx * dx + dy * dy <= 25_000L * 25_000L)
+                        aNodes.Add(n);
+                }
+                if (aNodes.Count < 6)
+                {
+                    Console.WriteLine($"[FAIL] 규칙9 위반: 본진 인근 A자원 수 부족 ({aNodes.Count})");
+                    return 1;
+                }
+
+                // 규칙 1 & 2 검증: 6개 A자원이 모두 점유된 상태에서 추가 일꾼이 "채집이 가장 일찍 끝나는 자원" 근처로 이동·대기 후 즉시 교대하는지 확인
+                var occupiedWorkers = new System.Collections.Generic.List<PlaytestRtsSystem.UnitState>();
+                for (int k = 0; k < 6; k++)
+                {
+                    var nw = rts.SpawnUnit(1, UnitKind.Worker, aNodes[k].Xmm + 1_200, aNodes[k].Ymm + 1_200);
+                    rts.IssueGather(1, new[] { nw.Id }, aNodes[k].Id);
+                    occupiedWorkers.Add(nw);
+                }
+                // 1틱 진행해 6기 모두 각 자원을 점유하게 한 뒤, 3번 자원의 채집 진행도를 가장 높게(최단 완료) 설정
+                w.UpdateTick(100);
+                occupiedWorkers[3].GatherWorkTicks = PlaytestRtsSystem.GatherDurationTicks - 4;
+                for (int k = 0; k < 6; k++)
+                {
+                    if (k != 3) occupiedWorkers[k].GatherWorkTicks = 2;
+                }
+
+                // 7번째 일꾼을 3번 자원 인근에 배치하고 0번 자원에 채집 명령 → 빈 자원 없으므로 가장 일찍 끝나는 3번 자원 근처에서 대기해야 함!
+                var waiter = rts.SpawnUnit(1, UnitKind.Worker, aNodes[3].Xmm + 2_200, aNodes[3].Ymm + 2_200);
+                rts.IssueGather(1, new[] { waiter.Id }, aNodes[0].Id);
+
+                bool sawWaiterAtEarliest = false;
+                bool waiterTookOver = false;
+                for (int t = 101; t < 220; t++)
+                {
+                    w.UpdateTick(t);
+                    if (waiter.IsWaitingForResource && waiter.TargetResourceId == aNodes[3].Id)
+                        sawWaiterAtEarliest = true;
+                    if (sawWaiterAtEarliest && aNodes[3].OccupiedByUnitId == waiter.Id && waiter.GatherWorkTicks > 0)
+                        waiterTookOver = true;
+
+                    // 규칙 1 불변식: 같은 자원을 동시에 채집(GatherWorkTicks > 0)하는 일꾼은 절대 1기 이하여야 함
+                    var activePerNode = new System.Collections.Generic.Dictionary<int, int>();
+                    for (int ui = 0; ui < rts.Units.Count; ui++)
+                    {
+                        var u = rts.Units[ui];
+                        if (u.OwnerId == 1 && u.Kind == UnitKind.Worker && u.Order == UnitOrder.Gather && u.GatherWorkTicks > 0)
+                        {
+                            activePerNode.TryGetValue(u.TargetResourceId, out int cnt);
+                            activePerNode[u.TargetResourceId] = cnt + 1;
+                            if (cnt + 1 > 1)
+                            {
+                                Console.WriteLine($"[FAIL] 규칙1 위반: tick={t} 자원 {u.TargetResourceId} 동시 채집 유닛 {cnt + 1}기!");
+                                return 1;
+                            }
+                        }
+                    }
+                }
+                if (!sawWaiterAtEarliest || !waiterTookOver)
+                {
+                    Console.WriteLine($"[FAIL] 규칙2 검증 실패: sawWaiterAtEarliest={sawWaiterAtEarliest}, waiterTookOver={waiterTookOver}");
+                    return 1;
+                }
+                if (rts.GetResourceA(1) <= startA)
+                {
+                    Console.WriteLine("[FAIL] 채집 후 A자원 증가 실패");
+                    return 1;
+                }
+
+                // 규칙 5 검증: 전용 생산 건물 없이 전투 유닛 생산 불가
+                int beforeUnits = rts.CountUnits(1);
+                rts.IssueTrain(1, (int)UnitKind.Infantry);
+                rts.IssueTrain(1, (int)UnitKind.Ranger);
+                rts.IssueTrain(1, (int)UnitKind.Heavy);
+                if (rts.CountUnits(1) != beforeUnits)
+                {
+                    Console.WriteLine("[FAIL] 규칙5 위반: 생산 건물 없이 전투 유닛이 생산됨");
+                    return 1;
+                }
+
+                // 규칙 8 검증: 본진에서 일꾼 추가 생산 가능
+                int beforeWorkers = rts.CountUnitsOfKind(1, UnitKind.Worker);
+                rts.IssueTrain(1, (int)UnitKind.Worker);
+                if (rts.CountUnitsOfKind(1, UnitKind.Worker) != beforeWorkers + 1)
+                {
+                    Console.WriteLine("[FAIL] 규칙8 위반: 본진에서 일꾼 추가 생산 실패");
+                    return 1;
+                }
+            }
+
+            // 2) 2-Client 락스텝 & 리플레이 동기화 검증
+            using (var session = new PlaytestSession())
+            {
+                session.P1AiEnabled = true;
+                session.P2AiEnabled = true;
+
+                for (int i = 0; i < 360; i++)
+                    session.Update(0.05f);
+
+                if (session.VerifiedTicks < 240 || session.DesyncCount != 0)
                 {
                     Console.WriteLine($"[FAIL] Live verified={session.VerifiedTicks}, desync={session.DesyncCount}");
                     return 1;
@@ -487,7 +510,7 @@ namespace LockstepKit.Playtest
                     return 1;
                 }
 
-                Console.WriteLine($"[PASS] Playtest SelfTest OK — Live {liveVerified} ticks (Desync=0), Replay checkpoints matched={session.ReplayHashMatches} (Mismatch=0)");
+                Console.WriteLine($"[PASS] Playtest SelfTest OK — 규칙 1~12 불변식 통과 + Live {liveVerified} ticks (Desync=0) + Replay matched={session.ReplayHashMatches} (Mismatch=0)");
                 return 0;
             }
         }

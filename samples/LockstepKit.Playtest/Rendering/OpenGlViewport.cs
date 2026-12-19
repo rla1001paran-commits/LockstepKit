@@ -38,13 +38,13 @@ namespace LockstepKit.Playtest.Rendering
         private uint _terrainMeshList;
         private uint _terrainGridList;
 
-        // 3D 쿼터뷰 카메라 상태 (128x128 월드: 1.0 = 1000mm = 1m)
+        // 3D 쿼터뷰 카메라 상태 (256x256 월드: 1.0 = 1000mm = 1m)
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
         public float CamX { get; set; } = PlaytestRtsSystem.MapWidthMm / 2000f;
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
         public float CamZ { get; set; } = PlaytestRtsSystem.MapHeightMm / 2000f;
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-        public float CamDist { get; set; } = 132f;
+        public float CamDist { get; set; } = 215f;
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
         public float CamPitchDeg { get; set; } = 54f;
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -165,7 +165,7 @@ namespace LockstepKit.Playtest.Rendering
         {
             CamX = PlaytestRtsSystem.MapWidthMm / 2000f;
             CamZ = PlaytestRtsSystem.MapHeightMm / 2000f;
-            CamDist = 132f;
+            CamDist = 215f;
             CamPitchDeg = 54f;
             CamYawDeg = 0f;
             UpdateCameraMatrices();
@@ -187,7 +187,7 @@ namespace LockstepKit.Playtest.Rendering
 
         public void Zoom(float delta)
         {
-            CamDist = Clamp(CamDist + delta, 18f, 210f);
+            CamDist = Clamp(CamDist + delta, 18f, 380f);
             UpdateCameraMatrices();
         }
 
@@ -210,7 +210,7 @@ namespace LockstepKit.Playtest.Rendering
             float eyeY = CamDist * (float)Math.Sin(pitchRad);
             float eyeZ = CamZ + horiz * (float)Math.Cos(yawRad);
 
-            _proj = GlMat4.Perspective(44f, (float)w / h, 1.0f, 480f);
+            _proj = GlMat4.Perspective(44f, (float)w / h, 1.0f, 920f);
             _view = GlMat4.LookAt(eyeX, eyeY, eyeZ, CamX, 0f, CamZ, 0f, 1f, 0f);
             _viewProj = GlMat4.Multiply(_proj, _view);
             _matricesValid = _viewProj.TryInvert(out _invViewProj);
@@ -247,7 +247,7 @@ namespace LockstepKit.Playtest.Rendering
                 float tBot = Math.Max(tTop, (TerrainMap.DeepWaterY - 0.2f - ny) / dy);
                 bool found = false;
                 float prevT = tTop;
-                const int steps = 48;
+                const int steps = 64;
                 for (int i = 0; i <= steps; i++)
                 {
                     float t = tTop + (tBot - tTop) * (i / (float)steps);
@@ -482,14 +482,14 @@ namespace LockstepKit.Playtest.Rendering
             GlNative.glEnd();
             GlNative.glEndList();
 
-            // 3) 지형 밀착 8m 전술 섹터 격자 + 타일 타입/고도 경계선 Display List
+            // 3) 지형 밀착 16m 전술 섹터 격자 + 타일 타입/고도 경계선 Display List
             _terrainGridList = GlNative.glGenLists(1);
             GlNative.glNewList(_terrainGridList, GlNative.GL_COMPILE);
 
             GlNative.glLineWidth(1f);
-            GlNative.glColor4f(0.32f, 0.46f, 0.58f, 0.28f);
+            GlNative.glColor4f(0.32f, 0.46f, 0.58f, 0.24f);
             GlNative.glBegin(GlNative.GL_LINES);
-            for (int x = 8; x < TerrainMap.Width; x += 8)
+            for (int x = 16; x < TerrainMap.Width; x += 16)
             {
                 for (int z = 0; z < TerrainMap.Height; z++)
                 {
@@ -499,7 +499,7 @@ namespace LockstepKit.Playtest.Rendering
                     GlNative.glVertex3f(x, y1, z + 1);
                 }
             }
-            for (int z = 8; z < TerrainMap.Height; z += 8)
+            for (int z = 16; z < TerrainMap.Height; z += 16)
             {
                 for (int x = 0; x < TerrainMap.Width; x++)
                 {
@@ -733,23 +733,46 @@ namespace LockstepKit.Playtest.Rendering
                 float gy = terrain.GetVisualHeightM(x, z);
                 float ratio = Clamp((float)n.Remaining / Math.Max(1, n.MaxAmount), 0.15f, 1f);
                 float s = 0.55f + 0.55f * ratio;
+                bool occupied = n.OccupiedByUnitId >= 0;
 
-                float r = n.IsRich ? Math.Min(1f, 0.96f + pulse) : Math.Min(1f, 0.16f + pulse);
-                float g = n.IsRich ? Math.Min(1f, 0.74f + pulse) : Math.Min(1f, 0.80f + pulse);
-                float b = n.IsRich ? 0.16f : 1.0f;
+                if (n.Type == ResourceType.TypeB)
+                {
+                    // B타입(기계/에너지 코어): 산업용 간헐천 기단 + 부유하는 에메랄드/보라 에너지 코어!
+                    float r = n.IsRich ? Math.Min(1f, 0.78f + pulse) : Math.Min(1f, 0.14f + pulse * 0.5f);
+                    float g = n.IsRich ? Math.Min(1f, 0.34f + pulse) : Math.Min(1f, 0.94f + pulse);
+                    float b = n.IsRich ? 0.98f : Math.Min(1f, 0.42f + pulse * 0.5f);
 
-                // 지면 발광 링
-                GlNative.glDisable(GlNative.GL_LIGHTING);
-                DrawRing(x, gy + 0.05f, z, 1.45f * s, 1.5f, r, g, b, 0.45f);
-                GlNative.glEnable(GlNative.GL_LIGHTING);
+                    GlNative.glDisable(GlNative.GL_LIGHTING);
+                    DrawRing(x, gy + 0.06f, z, 1.65f * s, occupied ? 2.4f : 1.5f, r, g, b, occupied ? 0.92f : 0.48f);
+                    GlNative.glEnable(GlNative.GL_LIGHTING);
 
-                // 다중 수정 기둥 클러스터
-                GlNative.glPushMatrix();
-                GlNative.glTranslatef(x, gy, z);
-                DrawPyramid(0f, 0f, 0f, 1.35f * s, 2.55f * s, r, g, b);
-                DrawPyramid(-0.68f * s, 0f, 0.45f * s, 0.88f * s, 1.65f * s, r * 0.85f, g * 0.92f, Math.Min(1f, b + 0.1f));
-                DrawPyramid(0.65f * s, 0f, -0.40f * s, 0.92f * s, 1.85f * s, Math.Min(1f, r + 0.12f), Math.Min(1f, g + 0.12f), b);
-                GlNative.glPopMatrix();
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(x, gy, z);
+                    DrawBox(0f, 0.32f * s, 0f, 2.25f * s, 0.64f * s, 2.25f * s, 0.20f, 0.24f, 0.28f);
+                    DrawBox(0f, 0.78f * s, 0f, 1.45f * s, 0.40f * s, 1.45f * s, r * 0.55f, g * 0.55f, b * 0.55f);
+                    GlNative.glTranslatef(0f, 1.95f * s + (float)Math.Sin(_animTime * 3.5f + n.Id) * 0.18f, 0f);
+                    GlNative.glRotatef(_animTime * 65f + n.Id * 25f, 0f, 1f, 0f);
+                    DrawOctahedron(0.85f * s, r, g, b);
+                    GlNative.glPopMatrix();
+                }
+                else
+                {
+                    // A타입(생체/미네랄): 시안/황금 수정 기둥 클러스터
+                    float r = n.IsRich ? Math.Min(1f, 0.96f + pulse) : Math.Min(1f, 0.16f + pulse);
+                    float g = n.IsRich ? Math.Min(1f, 0.74f + pulse) : Math.Min(1f, 0.80f + pulse);
+                    float b = n.IsRich ? 0.16f : 1.0f;
+
+                    GlNative.glDisable(GlNative.GL_LIGHTING);
+                    DrawRing(x, gy + 0.05f, z, 1.50f * s, occupied ? 2.4f : 1.5f, r, g, b, occupied ? 0.92f : 0.45f);
+                    GlNative.glEnable(GlNative.GL_LIGHTING);
+
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(x, gy, z);
+                    DrawPyramid(0f, 0f, 0f, 1.35f * s, 2.55f * s, r, g, b);
+                    DrawPyramid(-0.68f * s, 0f, 0.45f * s, 0.88f * s, 1.65f * s, r * 0.85f, g * 0.92f, Math.Min(1f, b + 0.1f));
+                    DrawPyramid(0.65f * s, 0f, -0.40f * s, 0.92f * s, 1.85f * s, Math.Min(1f, r + 0.12f), Math.Min(1f, g + 0.12f), b);
+                    GlNative.glPopMatrix();
+                }
             }
         }
 
@@ -780,8 +803,13 @@ namespace LockstepKit.Playtest.Rendering
             // 건설 중 건물: 하늘색 와이어프레임 비계(Scaffold) 표시
             if (u.IsUnderConstruction)
             {
-                float fullH = u.Kind == UnitKind.Barracks ? 3.2f : 2.9f;
+                float fullH = u.Kind == UnitKind.Base ? 4.4f : (u.Kind == UnitKind.Factory ? 3.5f : 3.1f);
                 DrawWireBox(x, groundY + fullH * 0.5f, z, r * 2.0f, fullH, r * 2.0f, 0.30f, 0.88f, 1.0f, 0.85f);
+            }
+            // 자원 대기 중 일꾼: 은은한 흰/시안 대기 링 표시
+            if (u.Kind == UnitKind.Worker && u.IsWaitingForResource)
+            {
+                DrawRing(x, groundY + 0.055f, z, r * 1.25f, 1.5f, 0.90f, 0.96f, 1.0f, 0.60f);
             }
             GlNative.glEnable(GlNative.GL_LIGHTING);
 
@@ -796,7 +824,7 @@ namespace LockstepKit.Playtest.Rendering
                 GlNative.glScalef(1f, prog, 1f);
             }
 
-            if (u.Kind != UnitKind.Base && u.Kind != UnitKind.Barracks && u.Kind != UnitKind.Turret)
+            if (!PlaytestRtsSystem.IsBuilding(u.Kind))
             {
                 float facingDeg = LerpAngleDeg(u.PrevFacingDeg, u.FacingDeg, alpha);
                 GlNative.glRotatef(facingDeg, 0f, 1f, 0f);
@@ -815,11 +843,30 @@ namespace LockstepKit.Playtest.Rendering
                     break;
 
                 case UnitKind.Barracks:
-                    // 병영: 넓은 군수 기단 + 팀 컬러 본관 + 지붕 능선 + 출격 게이트
+                    // 병영(보병 생산): 넓은 군수 기단 + 팀 컬러 본관 + 지붕 능선 + 출격 게이트
                     DrawBox(0f, 0.35f, 0f, r * 1.95f, 0.70f, r * 1.85f, 0.22f, 0.26f, 0.32f);
                     DrawBox(0f, 1.45f, 0f, r * 1.68f, 1.60f, r * 1.48f, cr * 0.78f, cg * 0.78f, cb * 0.78f);
                     DrawBox(0f, 2.48f, 0f, r * 1.25f, 0.55f, r * 1.08f, cr, cg, cb);
                     DrawBox(0f, 1.05f, r * 0.78f, r * 0.75f, 0.95f, 0.22f, 0.95f, 0.86f, 0.42f);
+                    break;
+
+                case UnitKind.Range:
+                    // 사격장(원거리 생산): 정밀 관측탑 + 레이더 안테나 + 청록 조준 링
+                    DrawBox(0f, 0.35f, 0f, r * 1.85f, 0.70f, r * 1.85f, 0.20f, 0.28f, 0.34f);
+                    DrawBox(0f, 1.35f, 0f, r * 1.45f, 1.35f, r * 1.45f, cr * 0.72f, cg * 0.82f, cb * 0.88f);
+                    DrawPyramid(0f, 2.02f, 0f, r * 1.15f, 1.15f, cr, cg, cb);
+                    DrawBox(0f, 3.35f, 0f, 0.22f, 0.90f, 0.22f, 0.45f, 0.96f, 1.0f);
+                    DrawBox(0f, 1.15f, r * 0.74f, r * 0.65f, 0.55f, 0.22f, 0.35f, 0.95f, 1.0f);
+                    break;
+
+                case UnitKind.Factory:
+                    // 군수공장(기계 전차 생산): 대형 강철 격납고 + 쌍굴뚝 + 에메랄드 에너지 램프
+                    DrawBox(0f, 0.40f, 0f, r * 2.05f, 0.80f, r * 1.95f, 0.24f, 0.26f, 0.30f);
+                    DrawBox(0f, 1.65f, 0f, r * 1.80f, 1.75f, r * 1.60f, cr * 0.66f, cg * 0.68f, cb * 0.72f);
+                    DrawBox(-r * 0.58f, 3.05f, -r * 0.42f, 0.48f, 1.45f, 0.48f, 0.35f, 0.38f, 0.44f);
+                    DrawBox(r * 0.58f, 3.05f, -r * 0.42f, 0.48f, 1.45f, 0.48f, 0.35f, 0.38f, 0.44f);
+                    DrawBox(0f, 2.65f, r * 0.15f, r * 1.15f, 0.42f, r * 0.85f, cr, cg, cb);
+                    DrawBox(0f, 1.10f, r * 0.82f, r * 0.95f, 1.10f, 0.24f, 0.22f, 0.95f, 0.52f);
                     break;
 
                 case UnitKind.Turret:
@@ -844,10 +891,14 @@ namespace LockstepKit.Playtest.Rendering
                     if (u.CarryAmount > 0)
                     {
                         bool richCargo = u.CarryAmount > 20;
+                        bool isB = u.CarryType == ResourceType.TypeB;
                         GlNative.glPushMatrix();
                         GlNative.glTranslatef(0f, 1.42f, -r * 0.28f);
                         GlNative.glRotatef(_animTime * 90f, 0f, 1f, 0f);
-                        DrawOctahedron(0.42f, richCargo ? 1.0f : 0.25f, richCargo ? 0.82f : 0.92f, richCargo ? 0.20f : 1.0f);
+                        if (isB)
+                            DrawOctahedron(0.44f, richCargo ? 0.82f : 0.18f, richCargo ? 0.38f : 0.96f, richCargo ? 1.0f : 0.45f);
+                        else
+                            DrawOctahedron(0.42f, richCargo ? 1.0f : 0.25f, richCargo ? 0.82f : 0.92f, richCargo ? 0.20f : 1.0f);
                         GlNative.glPopMatrix();
                     }
                     break;
@@ -959,10 +1010,12 @@ namespace LockstepKit.Playtest.Rendering
 
                 if (fx.IsBuild)
                     GlNative.glColor4f(1.0f, 0.75f, 0.22f, 0.95f); // 건설 용접 스파크
+                else if (fx.ResourceType == ResourceType.TypeB)
+                    GlNative.glColor4f(fx.IsRich ? 0.85f : 0.22f, fx.IsRich ? 0.40f : 0.98f, fx.IsRich ? 1.0f : 0.48f, 0.92f); // B자원(기계) 채굴 빔
                 else if (fx.IsRich)
-                    GlNative.glColor4f(1.0f, 0.88f, 0.30f, 0.90f); // 황금 광물 채굴 빔
+                    GlNative.glColor4f(1.0f, 0.88f, 0.30f, 0.90f); // 풍부한 A자원 채굴 빔
                 else
-                    GlNative.glColor4f(0.30f, 0.92f, 1.0f, 0.90f); // 일반 광물 채굴 빔
+                    GlNative.glColor4f(0.30f, 0.92f, 1.0f, 0.90f); // 일반 A자원 채굴 빔
 
                 GlNative.glVertex3f(sx, sy, sz);
                 GlNative.glVertex3f(tx, ty, tz);
@@ -976,7 +1029,7 @@ namespace LockstepKit.Playtest.Rendering
             float z = ghost.Ymm / 1000f;
             float gy = terrain != null ? terrain.GetVisualHeightM(x, z) : 0f;
             float r = PlaytestRtsSystem.GetUnitRadiusMm(ghost.Kind) / 1000f;
-            float h = ghost.Kind == UnitKind.Barracks ? 3.0f : 2.6f;
+            float h = ghost.Kind == UnitKind.Base ? 4.2f : (ghost.Kind == UnitKind.Factory ? 3.4f : (ghost.Kind == UnitKind.Turret ? 2.6f : 3.0f));
 
             float cr = ghost.CanPlace ? 0.22f : 0.98f;
             float cg = ghost.CanPlace ? 0.95f : 0.28f;

@@ -44,8 +44,10 @@ namespace LockstepKit.Playtest
         // AI 상태 (Client1/Client2 각각 독립적으로 Lockstep 커맨드 발행)
         private int _p1AiLastDecisionTick = -1;
         private int _p1AiTrainIndex;
+        private int _p1AiWaveCounter;
         private int _p2AiLastDecisionTick = -1;
         private int _p2AiTrainIndex;
+        private int _p2AiWaveCounter;
 
         public SessionMode Mode { get; private set; } = SessionMode.Live;
         public int ViewedPlayerId { get; set; } = 1;
@@ -101,8 +103,10 @@ namespace LockstepKit.Playtest
             DesyncCount = 0;
             _p1AiLastDecisionTick = -1;
             _p1AiTrainIndex = 0;
+            _p1AiWaveCounter = 0;
             _p2AiLastDecisionTick = -1;
             _p2AiTrainIndex = 0;
+            _p2AiWaveCounter = 0;
             IsPaused = false;
 
             _hub = new InMemoryTransportHub();
@@ -260,9 +264,9 @@ namespace LockstepKit.Playtest
 
             // 양측 AI 의사결정 (각 클라이언트가 실제 Lockstep 커맨드로 발행 → ServerRoom 중계 → 양 클라 동일 실행)
             if (P1AiEnabled && _client1.GameStarted && _client1.Rts.WinnerPlayerId == 0)
-                RunSimpleAi(_client1, 1, ref _p1AiLastDecisionTick, ref _p1AiTrainIndex);
+                RunSimpleAi(_client1, 1, ref _p1AiLastDecisionTick, ref _p1AiTrainIndex, ref _p1AiWaveCounter);
             if (P2AiEnabled && _client2.GameStarted && _client2.Rts.WinnerPlayerId == 0)
-                RunSimpleAi(_client2, 2, ref _p2AiLastDecisionTick, ref _p2AiTrainIndex);
+                RunSimpleAi(_client2, 2, ref _p2AiLastDecisionTick, ref _p2AiTrainIndex, ref _p2AiWaveCounter);
 
             _client1.Step(scaledDt);
             _client2.Step(scaledDt);
@@ -301,168 +305,24 @@ namespace LockstepKit.Playtest
             }
         }
 
-        private void RunSimpleAi(LockstepClientNode aiNode, int playerId, ref int lastDecisionTick, ref int trainIndex)
+        private void RunSimpleAi(LockstepClientNode aiNode, int playerId, ref int lastDecisionTick, ref int trainIndex, ref int waveCounter)
         {
             int tick = aiNode.LastExecutedTick;
             if (tick <= lastDecisionTick || tick < 15) return;
             if (tick % 15 != 0) return;
             lastDecisionTick = tick;
 
-            var rts = aiNode.Rts;
-            int enemyId = playerId == 1 ? 2 : 1;
-            int res = rts.GetResource(playerId);
-            var myBase = rts.FindBase(playerId);
-
-            // 0) 유휴 일꾼 자동 채집 투입
-            var idleWorkers = new List<int>();
-            for (int i = 0; i < rts.Units.Count; i++)
-            {
-                var u = rts.Units[i];
-                if (u.OwnerId == playerId && u.Hp > 0 && u.Kind == UnitKind.Worker && u.Order == UnitOrder.Idle)
-                    idleWorkers.Add(u.Id);
-            }
-            if (idleWorkers.Count > 0 && myBase != null)
-            {
-                var rn = rts.FindNearestResourceNode(myBase.Xmm, myBase.Ymm, 220_000, playerId);
-                if (rn != null)
-                {
-                    aiNode.Collector.SetSelectedUnits(idleWorkers.ToArray());
-                    aiNode.Collector.AddCommand(new GatherCommand { ResourceNodeId = rn.Id });
-                }
-            }
-
-            // 1) 경제·건설: 일꾼 확보 → 병영(Barracks) → 방어 포탑(Turret)
-            int workers = rts.CountUnitsOfKind(playerId, UnitKind.Worker);
-            int totalBarracks = rts.CountUnitsOfKind(playerId, UnitKind.Barracks, completedOnly: false);
-            int readyBarracks = rts.CountUnitsOfKind(playerId, UnitKind.Barracks, completedOnly: true);
-            int totalTurrets = rts.CountUnitsOfKind(playerId, UnitKind.Turret, completedOnly: false);
-
-            if (myBase != null && totalBarracks == 0 && res >= PlaytestRtsSystem.GetUnitCost(UnitKind.Barracks))
-            {
-                if (TryFindBuildSpot(rts, myBase, UnitKind.Barracks, out int bx, out int by))
-                {
-                    aiNode.Collector.SetSelectedUnits(Array.Empty<int>());
-                    aiNode.Collector.AddCommand(new BuildCommand { BuildingTypeId = (int)UnitKind.Barracks, GridX = bx, GridY = by });
-                    res -= PlaytestRtsSystem.GetUnitCost(UnitKind.Barracks);
-                }
-            }
-            else if (myBase != null && workers < 6 && res >= PlaytestRtsSystem.GetUnitCost(UnitKind.Worker))
-            {
-                aiNode.Collector.AddCommand(new TrainCommand { BuildingId = 0, UnitTypeId = (int)UnitKind.Worker });
-                res -= PlaytestRtsSystem.GetUnitCost(UnitKind.Worker);
-            }
-            else if (myBase != null && totalBarracks >= 1 && totalTurrets < 2 && tick > 160 && res >= PlaytestRtsSystem.GetUnitCost(UnitKind.Turret) + 40)
-            {
-                if (TryFindBuildSpot(rts, myBase, UnitKind.Turret, out int tx, out int ty))
-                {
-                    aiNode.Collector.SetSelectedUnits(Array.Empty<int>());
-                    aiNode.Collector.AddCommand(new BuildCommand { BuildingTypeId = (int)UnitKind.Turret, GridX = tx, GridY = ty });
-                    res -= PlaytestRtsSystem.GetUnitCost(UnitKind.Turret);
-                }
-            }
-            else if (myBase != null && totalBarracks < 2 && tick > 420 && res >= PlaytestRtsSystem.GetUnitCost(UnitKind.Barracks) + 60)
-            {
-                if (TryFindBuildSpot(rts, myBase, UnitKind.Barracks, out int bx, out int by))
-                {
-                    aiNode.Collector.SetSelectedUnits(Array.Empty<int>());
-                    aiNode.Collector.AddCommand(new BuildCommand { BuildingTypeId = (int)UnitKind.Barracks, GridX = bx, GridY = by });
-                    res -= PlaytestRtsSystem.GetUnitCost(UnitKind.Barracks);
-                }
-            }
-
-            // 2) 병영 완공 시 병종 생산
-            UnitKind[] cycle = playerId == 1
-                ? new[] { UnitKind.Infantry, UnitKind.Heavy, UnitKind.Ranger, UnitKind.Infantry, UnitKind.Heavy }
-                : new[] { UnitKind.Ranger, UnitKind.Infantry, UnitKind.Ranger, UnitKind.Heavy, UnitKind.Infantry };
-
-            var want = cycle[trainIndex % cycle.Length];
-            if (readyBarracks > 0 && res >= PlaytestRtsSystem.GetUnitCost(want) && rts.CountUnits(playerId) < 30)
-            {
-                aiNode.Collector.AddCommand(new TrainCommand { BuildingId = 0, UnitTypeId = (int)want });
-                trainIndex++;
-                res -= PlaytestRtsSystem.GetUnitCost(want);
-            }
-
-            // 3) 손상된 전투 아군 3기 이상이면 회복 스킬 사용 (CustomCommand)
-            if (res >= PlaytestRtsSystem.HealCost && tick % 45 == 0)
-            {
-                var injured = new List<int>();
-                for (int i = 0; i < rts.Units.Count; i++)
-                {
-                    var u = rts.Units[i];
-                    if (u.OwnerId == playerId && u.Hp > 0 && PlaytestRtsSystem.IsCombatUnit(u.Kind) && u.Hp < u.MaxHp * 7 / 10)
-                        injured.Add(u.Id);
-                }
-                if (injured.Count >= 3)
-                {
-                    aiNode.Collector.SetSelectedUnits(injured.ToArray());
-                    aiNode.Collector.AddCustomCommand(1, Array.Empty<byte>());
-                }
-            }
-
-            // 4) 본영 방어 또는 적 본영/주력 부대로 공격 이동 (전투 유닛만 출동, 일꾼 제외!)
-            int wavePhase = playerId == 1 ? 0 : 15;
-            if ((tick + wavePhase) % 45 == 0)
-            {
-                var enemyBase = rts.FindBase(enemyId);
-                var squad = new List<int>();
-                for (int i = 0; i < rts.Units.Count; i++)
-                {
-                    var u = rts.Units[i];
-                    if (u.OwnerId == playerId && u.Hp > 0 && PlaytestRtsSystem.IsCombatUnit(u.Kind) && u.Order == UnitOrder.Idle)
-                        squad.Add(u.Id);
-                }
-
-                PlaytestRtsSystem.UnitState threatNearBase = null;
-                if (myBase != null)
-                {
-                    long threatRangeSq = 20_000L * 20_000L;
-                    for (int i = 0; i < rts.Units.Count; i++)
-                    {
-                        var e = rts.Units[i];
-                        if (e.OwnerId != enemyId || e.Hp <= 0) continue;
-                        long dx = e.Xmm - myBase.Xmm;
-                        long dy = e.Ymm - myBase.Ymm;
-                        if (dx * dx + dy * dy <= threatRangeSq) { threatNearBase = e; break; }
-                    }
-                }
-
-                if (threatNearBase != null && squad.Count >= 1)
-                {
-                    aiNode.Collector.SetSelectedUnits(squad.ToArray());
-                    aiNode.Collector.AddAttackMoveCommand(threatNearBase.Xmm, threatNearBase.Ymm);
-                }
-                else if ((squad.Count >= 3 || (squad.Count >= 1 && (tick + wavePhase) % 90 == 0)) && enemyBase != null)
-                {
-                    aiNode.Collector.SetSelectedUnits(squad.ToArray());
-                    aiNode.Collector.AddAttackMoveCommand(enemyBase.Xmm, enemyBase.Ymm);
-                }
-            }
+            PlaytestAiController.Decide(
+                aiNode.Rts,
+                playerId,
+                tick,
+                ref trainIndex,
+                ref waveCounter,
+                new PlaytestAiController.CollectorSink(aiNode.Collector));
         }
 
         internal static bool TryFindBuildSpot(PlaytestRtsSystem rts, PlaytestRtsSystem.UnitState myBase, UnitKind kind, out int outX, out int outY)
-        {
-            outX = 0; outY = 0;
-            int dirX = myBase.Xmm < PlaytestRtsSystem.MapWidthMm / 2 ? 1 : -1;
-            int dirY = myBase.Ymm < PlaytestRtsSystem.MapHeightMm / 2 ? 1 : -1;
-
-            int[,] offsets = kind == UnitKind.Turret
-                ? new[,] { { 9_200, 3_800 }, { 3_800, 9_200 }, { 10_200, -4_500 }, { -4_500, 10_200 }, { 9_800, 1_500 }, { 1_500, 9_800 } }
-                : new[,] { { 7_500, -2_200 }, { -2_200, 7_500 }, { 7_500, -7_200 }, { -7_200, 7_500 }, { 8_500, 2_000 }, { 2_000, 8_500 } };
-
-            for (int i = 0; i < offsets.GetLength(0); i++)
-            {
-                int cx = myBase.Xmm + dirX * offsets[i, 0];
-                int cy = myBase.Ymm + dirY * offsets[i, 1];
-                if (rts.CanPlaceBuilding(kind, cx, cy))
-                {
-                    outX = cx;
-                    outY = cy;
-                    return true;
-                }
-            }
-            return false;
-        }
+            => PlaytestAiController.TryFindBuildSpot(rts, myBase, kind, out outX, out outY);
 
         private void CompareClientHashes()
         {

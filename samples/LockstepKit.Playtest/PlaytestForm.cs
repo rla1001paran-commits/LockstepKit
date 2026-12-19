@@ -83,12 +83,12 @@ namespace LockstepKit.Playtest
             var topPanel = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 84,
+                Height = 106,
                 BackColor = Color.FromArgb(24, 32, 46),
-                Padding = new Padding(8, 6, 8, 6)
+                Padding = new Padding(8, 5, 8, 5)
             };
 
-            var infoRow = new Panel { Dock = DockStyle.Top, Height = 30 };
+            var infoRow = new Panel { Dock = DockStyle.Top, Height = 26 };
             _lblStatus = new Label
             {
                 Dock = DockStyle.Left,
@@ -110,20 +110,22 @@ namespace LockstepKit.Playtest
 
             var btnRow = new FlowLayoutPanel
             {
-                Dock = DockStyle.Bottom,
-                Height = 36,
+                Dock = DockStyle.Fill,
                 FlowDirection = FlowDirection.LeftToRight,
-                WrapContents = false,
+                WrapContents = true,
                 Padding = new Padding(0, 3, 0, 0)
             };
 
-            var btnWorker = MakeButton("4:일꾼(40)", Color.FromArgb(202, 138, 4), () => IssueTrain(UnitKind.Worker));
-            var btnBks = MakeButton("B:병영(120)", Color.FromArgb(15, 118, 110), () => EnterBuildMode(UnitKind.Barracks));
-            var btnTur = MakeButton("T:포탑(90)", Color.FromArgb(180, 83, 9), () => EnterBuildMode(UnitKind.Turret));
-            var btnInf = MakeButton("1:보병(50)", Color.FromArgb(37, 99, 235), () => IssueTrain(UnitKind.Infantry));
-            var btnRng = MakeButton("2:원거리(80)", Color.FromArgb(14, 116, 144), () => IssueTrain(UnitKind.Ranger));
-            var btnHvy = MakeButton("3:중장갑(140)", Color.FromArgb(124, 58, 237), () => IssueTrain(UnitKind.Heavy));
-            var btnHeal = MakeButton("H:회복(40)", Color.FromArgb(22, 163, 74), IssueHealSelected);
+            var btnWorker = MakeButton("4:일꾼(40A)", Color.FromArgb(202, 138, 4), () => IssueTrain(UnitKind.Worker));
+            var btnBase = MakeButton("N:멀티본진(280A)", Color.FromArgb(30, 64, 175), () => EnterBuildMode(UnitKind.Base));
+            var btnBks = MakeButton("B:병영(100A)", Color.FromArgb(15, 118, 110), () => EnterBuildMode(UnitKind.Barracks));
+            var btnRngB = MakeButton("R:사격장(110A/20B)", Color.FromArgb(14, 116, 144), () => EnterBuildMode(UnitKind.Range));
+            var btnFac = MakeButton("G:공장(110A/60B)", Color.FromArgb(109, 40, 217), () => EnterBuildMode(UnitKind.Factory));
+            var btnTur = MakeButton("T:포탑(70A/30B)", Color.FromArgb(180, 83, 9), () => EnterBuildMode(UnitKind.Turret));
+            var btnInf = MakeButton("1:보병(50A)", Color.FromArgb(37, 99, 235), () => IssueTrain(UnitKind.Infantry));
+            var btnRng = MakeButton("2:원거리(65A/20B)", Color.FromArgb(8, 145, 178), () => IssueTrain(UnitKind.Ranger));
+            var btnHvy = MakeButton("3:전차(50A/100B)", Color.FromArgb(124, 58, 237), () => IssueTrain(UnitKind.Heavy));
+            var btnHeal = MakeButton("H:회복(40A)", Color.FromArgb(22, 163, 74), IssueHealSelected);
             var btnCamReset = MakeButton("C:카메라", Color.FromArgb(71, 85, 105), () => _glView.ResetCamera());
 
             int curSpeed = _opt.IsNetworkMode ? _netSession.SpeedMultiplier : _localSession.SpeedMultiplier;
@@ -134,7 +136,7 @@ namespace LockstepKit.Playtest
             if (_opt.IsNetworkMode)
             {
                 _btnP1Ai = MakeButton(_netSession.AiEnabled ? "내 AI:ON" : "내 AI:OFF", Color.FromArgb(14, 165, 233), ToggleNetAi);
-                btnRow.Controls.AddRange(new Control[] { btnWorker, btnBks, btnTur, btnInf, btnRng, btnHvy, btnHeal, btnCamReset, _btnSpeed, _btnP1Ai, _btnReplay });
+                btnRow.Controls.AddRange(new Control[] { btnWorker, btnBase, btnBks, btnRngB, btnFac, btnTur, btnInf, btnRng, btnHvy, btnHeal, btnCamReset, _btnSpeed, _btnP1Ai, _btnReplay });
             }
             else
             {
@@ -143,7 +145,7 @@ namespace LockstepKit.Playtest
                 _btnP2Ai = MakeButton("P2 AI:ON", Color.FromArgb(51, 65, 85), ToggleP2Ai);
                 var btnAiVsAi = MakeButton("AI vs AI", Color.FromArgb(14, 165, 233), StartAiVsAiMatch);
                 var btnNew = MakeButton("새 판", Color.FromArgb(185, 28, 28), StartNewMatch);
-                btnRow.Controls.AddRange(new Control[] { btnWorker, btnBks, btnTur, btnInf, btnRng, btnHvy, btnHeal, btnCamReset, _btnSpeed, _btnPause, _btnView, _btnP1Ai, _btnP2Ai, btnAiVsAi, _btnReplay, btnNew });
+                btnRow.Controls.AddRange(new Control[] { btnWorker, btnBase, btnBks, btnRngB, btnFac, btnTur, btnInf, btnRng, btnHvy, btnHeal, btnCamReset, _btnSpeed, _btnPause, _btnView, _btnP1Ai, _btnP2Ai, btnAiVsAi, _btnReplay, btnNew });
             }
 
             topPanel.Controls.Add(btnRow);
@@ -158,7 +160,7 @@ namespace LockstepKit.Playtest
                 ForeColor = Color.FromArgb(148, 163, 184),
                 Font = new Font("Malgun Gothic", 8.5f),
                 TextAlign = ContentAlignment.MiddleCenter,
-                Text = "경제/건설: 4 일꾼 · B 병영(전투유닛 생산) · T 방어포탑 · 일꾼→광물/미완건물 우클릭 채집·건설  |  고지대 화력+30% · WASD/휠/QE 카메라"
+                Text = "256x256 순수채집 RTS: A(시안/생체)·B(에메랄드/기계) 1자원1유닛 점유 | N 멀티본진 · B 병영(1보병) · R 사격장(2원거리) · G 공장(3전차) · T 포탑 · 4 일꾼 | WASD/휠/QE 카메라"
             };
 
             // ── 중앙 3D OpenGL 뷰포트 ──
@@ -463,7 +465,10 @@ namespace LockstepKit.Playtest
                 case Keys.D2: IssueTrain(UnitKind.Ranger); break;
                 case Keys.D3: IssueTrain(UnitKind.Heavy); break;
                 case Keys.D4: IssueTrain(UnitKind.Worker); break;
+                case Keys.N: EnterBuildMode(UnitKind.Base); break;
                 case Keys.B: EnterBuildMode(UnitKind.Barracks); break;
+                case Keys.R: EnterBuildMode(UnitKind.Range); break;
+                case Keys.G: EnterBuildMode(UnitKind.Factory); break;
                 case Keys.T: EnterBuildMode(UnitKind.Turret); break;
                 case Keys.H: IssueHealSelected(); break;
                 case Keys.C:
@@ -818,7 +823,7 @@ namespace LockstepKit.Playtest
                     Xmm = gx,
                     Ymm = gy,
                     CanPlace = rts.CanPlaceBuilding(_buildPlacementKind.Value, gx, gy) &&
-                               rts.GetResource(ControlledPlayerId) >= PlaytestRtsSystem.GetUnitCost(_buildPlacementKind.Value)
+                               rts.CanAfford(ControlledPlayerId, _buildPlacementKind.Value)
                 };
             }
 
@@ -895,9 +900,10 @@ namespace LockstepKit.Playtest
                     ? $"[REPLAY {_netSession.CurrentTick}/{_netSession.ReplayFinalTick}]"
                     : $"[FFA·P{_netSession.LocalPlayerId}·T{_netSession.CurrentTick}]";
                 string buildTag = _buildPlacementKind.HasValue ? $" ★건설:{_buildPlacementKind.Value}" : "";
+                int lp = _netSession.LocalPlayerId;
                 _lblStatus.Text = rts.ActivePlayerCount >= 4
-                    ? $"{tag} P1:{rts.CountUnits(1)} P2:{rts.CountUnits(2)} P3:{rts.CountUnits(3)} P4:{rts.CountUnits(4)} | 자원:{rts.GetResource(_netSession.LocalPlayerId)} 일꾼:{rts.CountUnitsOfKind(_netSession.LocalPlayerId, UnitKind.Worker)} 병영:{rts.CountUnitsOfKind(_netSession.LocalPlayerId, UnitKind.Barracks, true)}{buildTag}"
-                    : $"{tag} P1:{rts.GetResource(1)}/{rts.CountUnits(1)}기 | P2:{rts.GetResource(2)}/{rts.CountUnits(2)}기{buildTag}";
+                    ? $"{tag} P1:{rts.CountUnits(1)} P2:{rts.CountUnits(2)} P3:{rts.CountUnits(3)} P4:{rts.CountUnits(4)} | A:{rts.GetResourceA(lp)} B:{rts.GetResourceB(lp)} | 본진:{rts.CountUnitsOfKind(lp, UnitKind.Base)} 일꾼:{rts.CountUnitsOfKind(lp, UnitKind.Worker)} 병/사/공:{rts.CountUnitsOfKind(lp, UnitKind.Barracks, true)}/{rts.CountUnitsOfKind(lp, UnitKind.Range, true)}/{rts.CountUnitsOfKind(lp, UnitKind.Factory, true)}{buildTag}"
+                    : $"{tag} P1(A:{rts.GetResourceA(1)} B:{rts.GetResourceB(1)}/{rts.CountUnits(1)}기) | P2(A:{rts.GetResourceA(2)} B:{rts.GetResourceB(2)}/{rts.CountUnits(2)}기){buildTag}";
 
                 if (_netSession.Mode == SessionMode.Replay)
                 {
@@ -921,9 +927,9 @@ namespace LockstepKit.Playtest
             string modeTag = _localSession.Mode == SessionMode.Replay
                 ? $"[REPLAY {_localSession.CurrentTick}/{_localSession.ReplayFinalTick}]"
                 : $"[GL3D · Tick {_localSession.CurrentTick}]";
-            string atkTag = _attackMoveMode ? " ★어택땅" : "";
+            string atkTag = _attackMoveMode ? " ★어택땅" : (_buildPlacementKind.HasValue ? $" ★건설:{_buildPlacementKind.Value}" : "");
             _lblStatus.Text =
-                $"{modeTag}  P1(파랑):{rts.GetResource(1)}/{rts.CountUnits(1)}기  |  P2(빨강):{rts.GetResource(2)}/{rts.CountUnits(2)}기{atkTag}";
+                $"{modeTag}  P1(파랑):A{rts.GetResourceA(1)}/B{rts.GetResourceB(1)}/{rts.CountUnits(1)}기(본{rts.CountUnitsOfKind(1, UnitKind.Base)})  |  P2(빨강):A{rts.GetResourceA(2)}/B{rts.GetResourceB(2)}/{rts.CountUnits(2)}기(본{rts.CountUnitsOfKind(2, UnitKind.Base)}){atkTag}";
 
             if (_localSession.Mode == SessionMode.Replay)
             {

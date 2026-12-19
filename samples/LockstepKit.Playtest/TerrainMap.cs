@@ -14,14 +14,15 @@ namespace LockstepKit.Playtest
     }
 
     /// <summary>
-    /// 128x128 (16,384타일) 고도(Elevation)·절벽·경사로 지원 결정론적 RTS 지형맵 + 이진 최소 힙 A*.
-    /// - 높이 레벨: 0(수면/분지), 1(기본 평지 0m), 2(고지대 언덕 +1.8m), 3(절벽/암벽 산봉우리)
+    /// 256x256 (65,536타일) 고도(Elevation)·절벽·경사로·다중 공격 채널·멀티 확장 지형맵 + 이진 최소 힙 A*.
+    /// - 높이 레벨: 0(수면/분지), 1(기본 평지 0m), 2(고지대 언덕 +2.15m), 3(절벽/암벽 산봉우리)
     /// - 높이 차이가 나는 인접 타일은 경사로(Ramp)가 연결된 경우에만 통과할 수 있습니다 (절벽 우회 강제).
+    /// - 북/남/서/동 외곽 우회 채널 + 대각선 중앙 돌파 채널 + 4앞마당/4외곽멀티/중앙 왕좌 고지 구조.
     /// </summary>
     public sealed class TerrainMap
     {
-        public const int Width = 128;
-        public const int Height = 128;
+        public const int Width = 256;
+        public const int Height = 256;
         public const int VertexWidth = Width + 1;
         public const int VertexHeight = Height + 1;
         public const int TileSizeMm = 1000;
@@ -308,10 +309,12 @@ namespace LockstepKit.Playtest
         }
 
         /// <summary>
-        /// 128x128 입체 고지대 중앙 난전 아레나:
-        /// - 4개 모서리 본영: Level 2 고지대 요새(+1.9m) + 중앙 방향 넓은 경사로(Ramp)
-        /// - 정중앙 (64,64): 얕은 물 분지(-0.15m) 한가운데 솟아오른 Level 2 "왕좌의 고지"(+1.9m) + 4방향 대각선 경사로!
-        /// - 외곽 4방: 깊은 물 해자(-0.55m) + 측면 고지대 포대 언덕 + 3D 산악 절벽(Obstacle)
+        /// 256x256 다중 공격 채널 + 13개 본진/멀티 거점 입체 RTS 아레나:
+        /// - 4개 모서리 본영(Level 2 고지대 44x44) + 각 3개 광폭 경사로 (중앙 대각선 / 가로 외곽 채널 / 세로 외곽 채널)
+        /// - 4개 앞마당 멀티 평지 (본진 외곽 채널 바로 옆)
+        /// - 4개 외곽 방면(북·남·서·동) 전략 멀티 고지대 (각 3방향 경사로, 외곽 우회 공격로의 핵심 거점)
+        /// - 정중앙 (128,128): 얕은 물 분지 한가운데 솟아오른 Level 2 "왕좌의 고지"(반경 22) + 4방향 광폭 경사로
+        /// - 산맥 능선(Obstacle) + 깊은 물 호수로 중앙과 외곽 4방 채널을 자연 분리
         /// </summary>
         public void BuildDefault2v2RiverMap()
         {
@@ -322,82 +325,103 @@ namespace LockstepKit.Playtest
                 _heights[i] = 1;
             }
 
-            // 1) 외곽 북·남·서·동 깊은 물 해자 (높이 0, 통행 불가)
-            FillRect(46, 0, 81, 24, TileTerrain.DeepWater, 0);
-            FillRect(46, 103, 81, 127, TileTerrain.DeepWater, 0);
-            FillRect(0, 48, 21, 79, TileTerrain.DeepWater, 0);
-            FillRect(106, 48, 127, 79, TileTerrain.DeepWater, 0);
+            // 1) 중앙 대규모 얕은 물 분지 (반경 38, 높이 0, 이속 55%) + 4방 깊은 물 호수 포인트
+            FillCircle(128, 128, 38, TileTerrain.ShallowWater, 0);
+            FillCircle(128, 94, 5, TileTerrain.DeepWater, 0);
+            FillCircle(128, 162, 5, TileTerrain.DeepWater, 0);
+            FillCircle(94, 128, 5, TileTerrain.DeepWater, 0);
+            FillCircle(162, 128, 5, TileTerrain.DeepWater, 0);
 
-            // 해자 끝단 얕은 물 모래톱 (높이 0, 이속 55%)
-            FillRect(52, 25, 75, 29, TileTerrain.ShallowWater, 0);
-            FillRect(52, 98, 75, 102, TileTerrain.ShallowWater, 0);
-            FillRect(22, 54, 27, 73, TileTerrain.ShallowWater, 0);
-            FillRect(100, 54, 105, 73, TileTerrain.ShallowWater, 0);
+            // 2) ★ 정중앙 "왕좌의 고지" (반경 22, Level 2 고지대 — 중앙 멀티 및 대규모 고지대 난전 거점)
+            FillCircle(128, 128, 22, TileTerrain.Ground, 2);
+            // 4방향 대각선 광폭 경사로 (폭 ~12타일) + 바깥 착지 평지(Level 1)
+            FillRampBand(104, 104, 115, 115); // 북서
+            FillRampBand(140, 104, 151, 115); // 북동
+            FillRampBand(104, 140, 115, 151); // 남서
+            FillRampBand(140, 140, 151, 151); // 남동
+            FillRect(99, 99, 105, 105, TileTerrain.Ground, 1);
+            FillRect(150, 99, 156, 105, TileTerrain.Ground, 1);
+            FillRect(99, 150, 105, 156, TileTerrain.Ground, 1);
+            FillRect(150, 150, 156, 156, TileTerrain.Ground, 1);
 
-            // 2) 중앙 대규모 얕은 물 분지 (반경 25, 높이 0, 이속 55% 감속)
-            FillCircle(64, 64, 25, TileTerrain.ShallowWater, 0);
+            // 3) ★ 4개 모서리 본영 고지대 요새 (44x44 Level 2 + 중앙/가로채널/세로채널 3방향 광폭 출구!)
+            // 북서 P1 요새 (Base: 24,24)
+            FillRect(6, 6, 49, 49, TileTerrain.Ground, 2);
+            FillRect(41, 41, 52, 52, TileTerrain.Ramp, 1);   // 중앙 대각선 출구
+            FillRect(50, 50, 56, 56, TileTerrain.Ground, 1);
+            FillRect(47, 22, 52, 34, TileTerrain.Ramp, 1);   // 동쪽 출구 → 앞마당 & 북부 공격 채널
+            FillRect(22, 47, 34, 52, TileTerrain.Ramp, 1);   // 남쪽 출구 → 서부 공격 채널 & 서부 멀티
 
-            // 분지 내 4방 작은 깊은 물 웅덩이 (국지적 우회)
-            FillCircle(64, 42, 4, TileTerrain.DeepWater, 0);
-            FillCircle(64, 86, 4, TileTerrain.DeepWater, 0);
-            FillCircle(42, 64, 4, TileTerrain.DeepWater, 0);
-            FillCircle(86, 64, 4, TileTerrain.DeepWater, 0);
+            // 북동 P2 요새 (Base: 232,24)
+            FillRect(206, 6, 249, 49, TileTerrain.Ground, 2);
+            FillRect(203, 41, 214, 52, TileTerrain.Ramp, 1);
+            FillRect(199, 50, 205, 56, TileTerrain.Ground, 1);
+            FillRect(203, 22, 208, 34, TileTerrain.Ramp, 1); // 서쪽 출구 → 앞마당 & 북부 공격 채널
+            FillRect(221, 47, 233, 52, TileTerrain.Ramp, 1); // 남쪽 출구 → 동부 공격 채널 & 동부 멀티
 
-            // 3) ★ 정중앙 "왕좌의 고지" (반경 14, Level 2 고지대 +1.9m — 넓은 고지대 난전 아레나!)
-            FillCircle(64, 64, 14, TileTerrain.Ground, 2);
-            // 중앙 고지로 올라가는 4방향 대각선 광폭 경사로 (폭 ~9타일 — 병목 없이 대부대 진입!)
-            FillRampBand(49, 49, 57, 57); // 북서 광폭 경사로 (P1 진입)
-            FillRampBand(70, 49, 78, 57); // 북동 광폭 경사로 (P2 진입)
-            FillRampBand(49, 70, 57, 78); // 남서 광폭 경사로 (P3 진입)
-            FillRampBand(70, 70, 78, 78); // 남동 광폭 경사로 (P4 진입)
-            // 경사로 바깥 착지 평지(Level 1) 확보
-            FillRect(46, 46, 51, 51, TileTerrain.Ground, 1);
-            FillRect(76, 46, 81, 51, TileTerrain.Ground, 1);
-            FillRect(46, 76, 51, 81, TileTerrain.Ground, 1);
-            FillRect(76, 76, 81, 81, TileTerrain.Ground, 1);
+            // 남서 P3 요새 (Base: 24,232)
+            FillRect(6, 206, 49, 249, TileTerrain.Ground, 2);
+            FillRect(41, 203, 52, 214, TileTerrain.Ramp, 1);
+            FillRect(50, 199, 56, 205, TileTerrain.Ground, 1);
+            FillRect(47, 221, 52, 233, TileTerrain.Ramp, 1); // 동쪽 출구 → 앞마당 & 남부 공격 채널
+            FillRect(22, 203, 34, 208, TileTerrain.Ramp, 1); // 북쪽 출구 → 서부 공격 채널 & 서부 멀티
 
-            // 4) ★ 4개 모서리 본영 고지대 요새 (Level 2 고지대 + 중앙 광폭 경사로 + 멀티 방향 보조 경사로 2출구!)
-            // 북서 P1 요새
-            FillRect(4, 4, 29, 29, TileTerrain.Ground, 2);
-            FillRect(22, 22, 32, 32, TileTerrain.Ramp, 1);
-            FillRect(29, 29, 36, 36, TileTerrain.Ground, 1);
-            FillRect(12, 28, 20, 31, TileTerrain.Ramp, 1); // 남쪽 서부 멀티 직통 경사로
-            // 북동 P2 요새
-            FillRect(98, 4, 123, 29, TileTerrain.Ground, 2);
-            FillRect(95, 22, 105, 32, TileTerrain.Ramp, 1);
-            FillRect(91, 29, 98, 36, TileTerrain.Ground, 1);
-            FillRect(107, 28, 115, 31, TileTerrain.Ramp, 1); // 남쪽 동부 멀티 직통 경사로
-            // 남서 P3 요새
-            FillRect(4, 98, 29, 123, TileTerrain.Ground, 2);
-            FillRect(22, 95, 32, 105, TileTerrain.Ramp, 1);
-            FillRect(29, 91, 36, 98, TileTerrain.Ground, 1);
-            FillRect(12, 96, 20, 99, TileTerrain.Ramp, 1); // 북쪽 서부 멀티 직통 경사로
-            // 남동 P4 요새
-            FillRect(98, 98, 123, 123, TileTerrain.Ground, 2);
-            FillRect(95, 95, 105, 105, TileTerrain.Ramp, 1);
-            FillRect(91, 91, 98, 98, TileTerrain.Ground, 1);
-            FillRect(107, 96, 115, 99, TileTerrain.Ramp, 1); // 북쪽 동부 멀티 직통 경사로
+            // 남동 P4 요새 (Base: 232,232)
+            FillRect(206, 206, 249, 249, TileTerrain.Ground, 2);
+            FillRect(203, 203, 214, 214, TileTerrain.Ramp, 1);
+            FillRect(199, 199, 205, 205, TileTerrain.Ground, 1);
+            FillRect(203, 221, 208, 233, TileTerrain.Ramp, 1); // 서쪽 출구 → 앞마당 & 남부 공격 채널
+            FillRect(221, 203, 233, 208, TileTerrain.Ramp, 1); // 북쪽 출구 → 동부 공격 채널 & 동부 멀티
 
-            // 5) 서·동 중부 전략 포대/멀티 언덕 (Level 2 고지대 + 북·남·중앙 3방향 넓은 경사로!)
-            FillRect(29, 55, 37, 72, TileTerrain.Ground, 2);
-            FillRect(36, 59, 39, 68, TileTerrain.Ramp, 1); // 중앙 방향
-            FillRect(30, 53, 36, 56, TileTerrain.Ramp, 1); // 북쪽 P1 직통
-            FillRect(30, 71, 36, 74, TileTerrain.Ramp, 1); // 남쪽 P3 직통
+            // 4) ★ 외곽 4방 전략 멀티 고지대 (북/남/서/동 외곽 공격 채널의 요충지, 각 3방향 광폭 경사로!)
+            // 북부 중앙 멀티 (128, 26)
+            FillRect(114, 11, 141, 38, TileTerrain.Ground, 2);
+            FillRect(111, 20, 116, 32, TileTerrain.Ramp, 1); // 서쪽 (P1 앞마당 방향)
+            FillRect(139, 20, 144, 32, TileTerrain.Ramp, 1); // 동쪽 (P2 앞마당 방향)
+            FillRect(122, 36, 133, 41, TileTerrain.Ramp, 1); // 남쪽 (중앙 방향)
 
-            FillRect(90, 55, 98, 72, TileTerrain.Ground, 2);
-            FillRect(88, 59, 91, 68, TileTerrain.Ramp, 1); // 중앙 방향
-            FillRect(91, 53, 97, 56, TileTerrain.Ramp, 1); // 북쪽 P2 직통
-            FillRect(91, 71, 97, 74, TileTerrain.Ramp, 1); // 남쪽 P4 직통
+            // 남부 중앙 멀티 (128, 230)
+            FillRect(114, 217, 141, 244, TileTerrain.Ground, 2);
+            FillRect(111, 223, 116, 235, TileTerrain.Ramp, 1);
+            FillRect(139, 223, 144, 235, TileTerrain.Ramp, 1);
+            FillRect(122, 214, 133, 219, TileTerrain.Ramp, 1);
 
-            // 6) 외곽 산악 절벽 바위 (Level 3, 통행 불가 — 메인 진군로·멀티 통로를 막지 않는 3D 랜드마크 배치)
-            FillRect(40, 14, 44, 21, TileTerrain.Obstacle, 3);
-            FillRect(6, 40, 11, 44, TileTerrain.Obstacle, 3);
-            FillRect(83, 14, 87, 21, TileTerrain.Obstacle, 3);
-            FillRect(116, 40, 121, 44, TileTerrain.Obstacle, 3);
-            FillRect(40, 106, 44, 113, TileTerrain.Obstacle, 3);
-            FillRect(6, 83, 11, 87, TileTerrain.Obstacle, 3);
-            FillRect(83, 106, 87, 113, TileTerrain.Obstacle, 3);
-            FillRect(116, 83, 121, 87, TileTerrain.Obstacle, 3);
+            // 서부 중앙 멀티 (26, 128)
+            FillRect(11, 114, 38, 141, TileTerrain.Ground, 2);
+            FillRect(20, 111, 32, 116, TileTerrain.Ramp, 1); // 북쪽 (P1 서부 채널)
+            FillRect(20, 139, 32, 144, TileTerrain.Ramp, 1); // 남쪽 (P3 서부 채널)
+            FillRect(36, 122, 41, 133, TileTerrain.Ramp, 1); // 동쪽 (중앙 방향)
+
+            // 동부 중앙 멀티 (230, 128)
+            FillRect(217, 114, 244, 141, TileTerrain.Ground, 2);
+            FillRect(223, 111, 235, 116, TileTerrain.Ramp, 1);
+            FillRect(223, 139, 235, 144, TileTerrain.Ramp, 1);
+            FillRect(214, 122, 219, 133, TileTerrain.Ramp, 1);
+
+            // 5) 외곽 채널 ↔ 중앙 분리용 자연 산맥 능선(Level 3) + 호수 (외곽 우회로와 중앙 돌파로를 입체적으로 구분)
+            // 북서 사분면
+            FillRect(82, 54, 102, 65, TileTerrain.Obstacle, 3);
+            FillCircle(106, 70, 6, TileTerrain.DeepWater, 0);
+            FillRect(54, 82, 65, 102, TileTerrain.Obstacle, 3);
+            FillCircle(70, 106, 6, TileTerrain.DeepWater, 0);
+
+            // 북동 사분면
+            FillRect(153, 54, 173, 65, TileTerrain.Obstacle, 3);
+            FillCircle(149, 70, 6, TileTerrain.DeepWater, 0);
+            FillRect(190, 82, 201, 102, TileTerrain.Obstacle, 3);
+            FillCircle(185, 106, 6, TileTerrain.DeepWater, 0);
+
+            // 남서 사분면
+            FillRect(82, 190, 102, 201, TileTerrain.Obstacle, 3);
+            FillCircle(106, 185, 6, TileTerrain.DeepWater, 0);
+            FillRect(54, 153, 65, 173, TileTerrain.Obstacle, 3);
+            FillCircle(70, 149, 6, TileTerrain.DeepWater, 0);
+
+            // 남동 사분면
+            FillRect(153, 190, 173, 201, TileTerrain.Obstacle, 3);
+            FillCircle(149, 185, 6, TileTerrain.DeepWater, 0);
+            FillRect(190, 153, 201, 173, TileTerrain.Obstacle, 3);
+            FillCircle(185, 149, 6, TileTerrain.DeepWater, 0);
 
             ComputeRampVisualHeights();
             BuildSmoothVertexHeights();
