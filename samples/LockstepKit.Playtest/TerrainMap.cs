@@ -55,9 +55,19 @@ namespace LockstepKit.Playtest
         private int _currentStamp;
 
         public int Revision { get; private set; }
+        /// <summary>지형 또는 건물 점유가 바뀔 때마다 증가하는 길찾기/플로우필드 무효화 버전.</summary>
+        public int NavRevision { get; private set; }
+        /// <summary>진단 전용: A* 탐색 호출 횟수 (시뮬레이션 로직에 사용 금지).</summary>
+        public int AStarCallCount { get; private set; }
 
-        private static readonly int[] DirX = { 1, -1, 0, 0, 1, 1, -1, -1 };
-        private static readonly int[] DirY = { 0, 0, 1, -1, 1, -1, 1, -1 };
+        internal static readonly int[] DirX = { 1, -1, 0, 0, 1, 1, -1, -1 };
+        internal static readonly int[] DirY = { 0, 0, 1, -1, 1, -1, 1, -1 };
+        // 역방향 인덱스: v = u + Dir[d] 일 때 v → u 방향은 Dir[OppDir[d]]
+        internal static readonly byte[] OppDir = { 1, 0, 3, 2, 7, 6, 5, 4 };
+
+        internal TileTerrain[] RawTiles => _tiles;
+        internal byte[] RawHeights => _heights;
+        internal byte[] RawBuildingBlocked => _buildingBlocked;
 
         public TerrainMap()
         {
@@ -163,6 +173,12 @@ namespace LockstepKit.Playtest
         public void ClearBuildingBlocks()
         {
             Array.Clear(_buildingBlocked, 0, _buildingBlocked.Length);
+            NavRevision++;
+        }
+
+        public void ResetDiagnostics()
+        {
+            AStarCallCount = 0;
         }
 
         /// <summary>건물 점유 타일을 A* 및 직선 경로에서 우회하도록 참조 카운트로 등록/해제합니다.</summary>
@@ -175,6 +191,7 @@ namespace LockstepKit.Playtest
             int minTy = Clamp((centerYmm - effR) / TileSizeMm, 0, Height - 1);
             int maxTy = Clamp((centerYmm + effR) / TileSizeMm, 0, Height - 1);
 
+            bool changed = false;
             for (int ty = minTy; ty <= maxTy; ty++)
             {
                 long cy = ty * TileSizeMm + 500;
@@ -188,14 +205,17 @@ namespace LockstepKit.Playtest
                     int idx = ty * Width + tx;
                     if (blocked)
                     {
+                        if (_buildingBlocked[idx] == 0) changed = true;
                         if (_buildingBlocked[idx] < 255) _buildingBlocked[idx]++;
                     }
                     else
                     {
+                        if (_buildingBlocked[idx] == 1) changed = true;
                         if (_buildingBlocked[idx] > 0) _buildingBlocked[idx]--;
                     }
                 }
             }
+            if (changed) NavRevision++;
         }
 
         public bool IsBuildingBlocked(int tx, int ty)
@@ -251,6 +271,19 @@ namespace LockstepKit.Playtest
         {
             if (!IsPassable(bx, by)) return false;
             return CanStepTerrainBetween(ax, ay, bx, by);
+        }
+
+        /// <summary>8방향 이동(대각선 코너 끼임 방지 포함) 가능 여부.</summary>
+        public bool CanStep8(int ax, int ay, int bx, int by)
+        {
+            if (!CanStepBetween(ax, ay, bx, by)) return false;
+            if (ax != bx && ay != by)
+            {
+                if (!CanStepBetween(ax, ay, bx, ay) || !CanStepBetween(bx, ay, bx, by) ||
+                    !CanStepBetween(ax, ay, ax, by) || !CanStepBetween(ax, by, bx, by))
+                    return false;
+            }
+            return true;
         }
 
         /// <summary>밀리미터 좌표 기준 이동 가능 여부 (절벽·건물 차단 + 이미 겹친 유닛의 탈출 허용).</summary>
@@ -426,6 +459,7 @@ namespace LockstepKit.Playtest
             ComputeRampVisualHeights();
             BuildSmoothVertexHeights();
             Revision++;
+            NavRevision++;
         }
 
         private float GetRawTileVisualHeight(int tx, int ty)
@@ -668,6 +702,7 @@ namespace LockstepKit.Playtest
         /// </summary>
         public bool FindPath(int startXmm, int startYmm, int goalXmm, int goalYmm, List<Int2> outWaypoints)
         {
+            AStarCallCount++;
             outWaypoints.Clear();
 
             int rawSx = Clamp(startXmm / TileSizeMm, 0, Width - 1);

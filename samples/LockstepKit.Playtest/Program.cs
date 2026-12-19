@@ -176,6 +176,9 @@ namespace LockstepKit.Playtest
                     int p2ResB = session.ActiveSystem.GetResourceB(2);
                     int p1Bases = session.ActiveSystem.CountUnitsOfKind(1, UnitKind.Base);
                     int p2Bases = session.ActiveSystem.CountUnitsOfKind(2, UnitKind.Base);
+                    int ffBuilds = session.ActiveSystem.FlowFields.BuildCount;
+                    int ffHits = session.ActiveSystem.FlowFields.CacheHits;
+                    int aStarCalls = session.ActiveSystem.Terrain.AStarCallCount;
                     long liveMs = sw.ElapsedMilliseconds;
 
                     // 녹화된 리플레이를 처음부터 끝까지 오프라인 재생해 체크포인트 해시 전수 대조
@@ -205,6 +208,7 @@ namespace LockstepKit.Playtest
                         $"[{status}] Match #{m} | seed={seed} | {winText} @ {liveTicks}t ({liveTicks / 20.0:F1}s) | " +
                         $"남은병력 P1:{p1Units}(본진{p1Bases} A:{p1ResA}/B:{p1ResB}) vs P2:{p2Units}(본진{p2Bases} A:{p2ResA}/B:{p2ResB}) | " +
                         $"Hash=0x{finalHash:X8} | Desync={liveDesync} | Replay={repMatch}/{repMatch + repMismatch} | " +
+                        $"FF(b={ffBuilds},h={ffHits}) A*={aStarCalls} | " +
                         $"Stuck={everStuckUnits.Count} (max={maxImmobileObserved}t {worstStuckInfo}) | " +
                         $"실행={liveMs}ms+리플레이={replayMs}ms");
                 }
@@ -475,6 +479,45 @@ namespace LockstepKit.Playtest
                 if (rts.CountUnitsOfKind(1, UnitKind.Worker) != beforeWorkers + 1)
                 {
                     Console.WriteLine("[FAIL] 규칙8 위반: 본진에서 일꾼 추가 생산 실패");
+                    return 1;
+                }
+
+                // FlowField 결정론 · 절벽/건물 우회 · 비생성 Peek 검증
+                var tmA = new TerrainMap();
+                var tmB = new TerrainMap();
+                var ffA = new FlowFieldCache(tmA);
+                var ffB = new FlowFieldCache(tmB);
+                if (ffA.Peek(128, 128) != null || ffA.BuildCount != 0)
+                {
+                    Console.WriteLine("[FAIL] FlowField Peek가 캐시를 변경함");
+                    return 1;
+                }
+                var slotA = ffA.GetOrBuild(128, 128, simTick: 10);
+                var slotB = ffB.GetOrBuild(128, 128, simTick: 10);
+                for (int idx = 0; idx < TerrainMap.TotalTiles; idx++)
+                {
+                    if (slotA.Directions[idx] != slotB.Directions[idx])
+                    {
+                        Console.WriteLine($"[FAIL] FlowField 비결정론 감지 idx={idx}: {slotA.Directions[idx]} != {slotB.Directions[idx]}");
+                        return 1;
+                    }
+                    byte d = slotA.Directions[idx];
+                    if (d < 8)
+                    {
+                        int x = idx % TerrainMap.Width, y = idx / TerrainMap.Width;
+                        if (!tmA.CanStep8(x, y, x + TerrainMap.DirX[d], y + TerrainMap.DirY[d]))
+                        {
+                            Console.WriteLine($"[FAIL] FlowField가 불법 이동 방향 가리킴 ({x},{y}) dir={d}");
+                            return 1;
+                        }
+                    }
+                }
+                // 건물 설치 시 NavRevision 증가 및 캐시 자동 무효화 확인
+                int prevRev = tmA.NavRevision;
+                tmA.SetBuildingBlocked(128_000, 128_000, 2_400, true);
+                if (tmA.NavRevision == prevRev || ffA.Peek(128, 128) != null)
+                {
+                    Console.WriteLine("[FAIL] 건물 설치 시 FlowField 캐시 무효화 실패");
                     return 1;
                 }
             }

@@ -122,9 +122,12 @@ namespace LockstepKit.Playtest
             public int BuildProgress;
             public int BuildTotalTicks;
 
-            // 지형·고도·길찾기 상태 (결정론)
+            // 지형·고도·길찾기(하이브리드 FlowField + A*) 상태 (결정론)
             public bool InShallowWater;
             public int HeightLevel; // 0=물, 1=평지/경사로, 2=고지대
+            public bool UseFlowField;
+            public int FlowGoalX;
+            public int FlowGoalY;
             public List<Int2> Path = new List<Int2>(32);
             public int PathIndex;
             public int NextRepathTick;
@@ -155,6 +158,7 @@ namespace LockstepKit.Playtest
         public int Order => 10;
 
         public TerrainMap Terrain { get; } = new TerrainMap();
+        public FlowFieldCache FlowFields { get; }
 
         /// <summary>활성 플레이어 수 (2 = 1v1, 4 = 1:1:1:1 FFA). 게임 시작 시 명부 길이에 맞춰 설정됩니다.</summary>
         public int ActivePlayerCount { get; set; } = 4;
@@ -183,6 +187,7 @@ namespace LockstepKit.Playtest
         public PlaytestRtsSystem(DeterministicRandom rng)
         {
             _rng = rng;
+            FlowFields = new FlowFieldCache(Terrain);
         }
 
         public static bool IsBuilding(UnitKind kind)
@@ -342,6 +347,8 @@ namespace LockstepKit.Playtest
         public void ResetForSimulation()
         {
             Terrain.BuildDefault2v2RiverMap();
+            Terrain.ResetDiagnostics();
+            FlowFields.Clear(resetStats: true);
             _units.Clear();
             _resourceNodes.Clear();
             _expansionSites.Clear();
@@ -852,6 +859,7 @@ namespace LockstepKit.Playtest
                 return;
             }
             w.Order = UnitOrder.Gather;
+            w.UseFlowField = false;
             w.TargetResourceId = node.Id;
             w.DesiredResourceType = node.Type;
             w.TargetUnitId = -1;
@@ -935,6 +943,28 @@ namespace LockstepKit.Playtest
             targetX = Clamp(targetX, 1_000, MapWidthMm - 1_000);
             targetY = Clamp(targetY, 1_000, MapHeightMm - 1_000);
 
+            // 하이브리드 분기: 중·장거리 이동(분대 >=22m, 단독 >=36m)은 공유 Flow Field, 근거리 전술 기동은 직선/국소 A*
+            long sumX = 0, sumY = 0;
+            int validCount = 0;
+            for (int i = 0; i < unitIds.Length; i++)
+            {
+                var u = FindUnit(unitIds[i]);
+                if (u == null || u.OwnerId != playerId || u.Hp <= 0 || IsBuilding(u.Kind)) continue;
+                sumX += u.Xmm;
+                sumY += u.Ymm;
+                validCount++;
+            }
+            if (validCount == 0) return;
+
+            long avgDx = targetX - (sumX / validCount);
+            long avgDy = targetY - (sumY / validCount);
+            long avgDistSq = avgDx * avgDx + avgDy * avgDy;
+            bool useFlowField = (validCount >= 2 && avgDistSq >= 22_000L * 22_000L) || avgDistSq >= 36_000L * 36_000L;
+
+            var sharedGoalTile = useFlowField
+                ? Terrain.FindNearestPassableTile(targetX / TerrainMap.TileSizeMm, targetY / TerrainMap.TileSizeMm)
+                : default;
+
             int cols = Math.Max(1, IntSqrt(unitIds.Length));
             const int spacing = 2_100;
 
@@ -960,9 +990,22 @@ namespace LockstepKit.Playtest
                 u.TargetUnitId = -1;
                 u.GatherWorkTicks = 0;
 
-                Terrain.FindPath(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.Path);
-                u.PathIndex = 0;
-                u.NextRepathTick = 0;
+                if (useFlowField)
+                {
+                    u.UseFlowField = true;
+                    u.FlowGoalX = sharedGoalTile.X;
+                    u.FlowGoalY = sharedGoalTile.Y;
+                    u.Path.Clear();
+                    u.PathIndex = 0;
+                    u.NextRepathTick = 0;
+                }
+                else
+                {
+                    u.UseFlowField = false;
+                    Terrain.FindPath(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.Path);
+                    u.PathIndex = 0;
+                    u.NextRepathTick = 0;
+                }
             }
         }
 
@@ -978,6 +1021,7 @@ namespace LockstepKit.Playtest
                 if (u == null || u.OwnerId != playerId || u.Hp <= 0 || IsBuilding(u.Kind)) continue;
                 ReleaseWorkerResourceLock(u);
                 u.IsWaitingForResource = false;
+                u.UseFlowField = false;
                 u.Order = UnitOrder.AttackUnit;
                 u.TargetUnitId = targetEntityId;
                 u.GatherWorkTicks = 0;
@@ -996,6 +1040,7 @@ namespace LockstepKit.Playtest
                 if (u == null || u.OwnerId != playerId || u.Hp <= 0) continue;
                 ReleaseWorkerResourceLock(u);
                 u.IsWaitingForResource = false;
+                u.UseFlowField = false;
                 u.Order = UnitOrder.Idle;
                 u.TargetUnitId = -1;
                 u.GatherWorkTicks = 0;
@@ -1050,6 +1095,7 @@ namespace LockstepKit.Playtest
                 if (u.TargetResourceId != targetNode.Id)
                     ReleaseWorkerResourceLock(u);
                 u.IsWaitingForResource = false;
+                u.UseFlowField = false;
                 u.Order = UnitOrder.Gather;
                 u.TargetResourceId = targetNode.Id;
                 u.DesiredResourceType = targetNode.Type;
@@ -1110,6 +1156,7 @@ namespace LockstepKit.Playtest
                 var w = builders[i];
                 ReleaseWorkerResourceLock(w);
                 w.IsWaitingForResource = false;
+                w.UseFlowField = false;
                 w.Order = UnitOrder.Construct;
                 w.TargetUnitId = bldg.Id;
                 w.GatherWorkTicks = 0;
@@ -1131,6 +1178,7 @@ namespace LockstepKit.Playtest
                 if (u == null || u.OwnerId != playerId || u.Hp <= 0 || u.Kind != UnitKind.Worker) continue;
                 ReleaseWorkerResourceLock(u);
                 u.IsWaitingForResource = false;
+                u.UseFlowField = false;
                 u.Order = UnitOrder.Construct;
                 u.TargetUnitId = bldg.Id;
                 u.GatherWorkTicks = 0;
@@ -1299,15 +1347,25 @@ namespace LockstepKit.Playtest
 
                 if (u.Order == UnitOrder.Move)
                 {
-                    if (u.PathIndex >= u.Path.Count && tick >= u.NextRepathTick && !HasClearLine(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.RadiusMm))
+                    bool arrived;
+                    if (u.UseFlowField)
                     {
-                        Terrain.FindPath(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.Path);
-                        u.PathIndex = 0;
-                        u.NextRepathTick = tick + 20;
+                        arrived = FollowFlowFieldOrDirect(u, tick);
                     }
-                    if (FollowPathOrDirect(u, u.TargetXmm, u.TargetYmm, tick))
+                    else
+                    {
+                        if (u.PathIndex >= u.Path.Count && tick >= u.NextRepathTick && !HasClearLine(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.RadiusMm))
+                        {
+                            Terrain.FindPath(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.Path);
+                            u.PathIndex = 0;
+                            u.NextRepathTick = tick + 20;
+                        }
+                        arrived = FollowPathOrDirect(u, u.TargetXmm, u.TargetYmm, tick);
+                    }
+                    if (arrived)
                     {
                         u.Order = UnitOrder.Idle;
+                        u.UseFlowField = false;
                         u.Path.Clear();
                         u.StuckTicks = 0;
                         u.ProgressTicks = 0;
@@ -1330,15 +1388,25 @@ namespace LockstepKit.Playtest
                 }
                 else if (u.Order == UnitOrder.AttackMove)
                 {
-                    if (u.PathIndex >= u.Path.Count && tick >= u.NextRepathTick)
+                    bool arrived;
+                    if (u.UseFlowField)
                     {
-                        Terrain.FindPath(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.Path);
-                        u.PathIndex = 0;
-                        u.NextRepathTick = tick + 20;
+                        arrived = FollowFlowFieldOrDirect(u, tick);
                     }
-                    if (FollowPathOrDirect(u, u.TargetXmm, u.TargetYmm, tick))
+                    else
+                    {
+                        if (u.PathIndex >= u.Path.Count && tick >= u.NextRepathTick)
+                        {
+                            Terrain.FindPath(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.Path);
+                            u.PathIndex = 0;
+                            u.NextRepathTick = tick + 20;
+                        }
+                        arrived = FollowPathOrDirect(u, u.TargetXmm, u.TargetYmm, tick);
+                    }
+                    if (arrived)
                     {
                         u.Order = UnitOrder.Idle;
+                        u.UseFlowField = false;
                         u.Path.Clear();
                         u.StuckTicks = 0;
                         u.ProgressTicks = 0;
@@ -1626,6 +1694,76 @@ namespace LockstepKit.Playtest
             {
                 ChaseWithPathfinding(u, bldg.Xmm, bldg.Ymm, tick);
             }
+        }
+
+        /// <summary>
+        /// 하이브리드 Flow Field 주행:
+        /// - 목적지 5.5m 이내 근접 시 개별 포메이션 좌표로 정밀 착지
+        /// - 그 외 전역 구간은 공유 Flow Field에서 O(1) 방향 조회 + 무비용 동일방향 2스텝 선행 조향으로 고속 이동
+        /// - 목표 타일(DirGoal) 도달 또는 목표 반경 내 혼잡 시 깔끔히 도착 완료
+        /// - 건물 경계 등 DirNone 타일에 임시로 놓이면 국소 A*로 안전 탈출
+        /// </summary>
+        private bool FollowFlowFieldOrDirect(UnitState u, int tick)
+        {
+            long fdx = u.TargetXmm - u.Xmm;
+            long fdy = u.TargetYmm - u.Ymm;
+            long fd2 = fdx * fdx + fdy * fdy;
+
+            var ff = FlowFields.GetOrBuild(u.FlowGoalX, u.FlowGoalY, tick);
+            long gdx = (ff.GoalX * TerrainMap.TileSizeMm + 500) - u.Xmm;
+            long gdy = (ff.GoalY * TerrainMap.TileSizeMm + 500) - u.Ymm;
+            long gd2 = gdx * gdx + gdy * gdy;
+
+            // 개별 포메이션 도착 지점 5.5m 이내면 직선 정밀 착지
+            if (fd2 <= 5_500L * 5_500L && u.StuckTicks < 4 && HasClearLine(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.RadiusMm))
+            {
+                if (MoveStepWithTerrain(u, u.TargetXmm, u.TargetYmm, tick))
+                    return true;
+                if ((u.StuckTicks >= 12 || u.ProgressTicks >= 20) && (fd2 <= 4_500L * 4_500L || gd2 <= 7_500L * 7_500L))
+                    return true;
+                return false;
+            }
+
+            int curTx = Clamp(u.Xmm / TerrainMap.TileSizeMm, 0, TerrainMap.Width - 1);
+            int curTy = Clamp(u.Ymm / TerrainMap.TileSizeMm, 0, TerrainMap.Height - 1);
+            byte dir = ff.GetDirection(curTx, curTy);
+
+            if (dir == FlowFieldSlot.DirGoal)
+            {
+                if (MoveStepWithTerrain(u, u.TargetXmm, u.TargetYmm, tick))
+                    return true;
+                // 이미 공유 목적지 타일에 도달했으므로 포메이션 지점이 막혔거나 붐비면 즉시 도착 완료
+                if (u.StuckTicks >= 8 || u.ProgressTicks >= 16)
+                    return true;
+                return false;
+            }
+
+            if (dir < 8)
+            {
+                int nx = curTx + TerrainMap.DirX[dir];
+                int ny = curTy + TerrainMap.DirY[dir];
+                int steerX = nx * TerrainMap.TileSizeMm + 500;
+                int steerY = ny * TerrainMap.TileSizeMm + 500;
+
+                // O(1) 무비용 선행 조향: 다음 타일도 같은 방향이면 한 칸 더 앞을 향해 자연스럽게 가속 (HasClearLine 호출 0회!)
+                byte dir2 = ff.GetDirection(nx, ny);
+                if (dir2 == dir)
+                {
+                    steerX = (nx + TerrainMap.DirX[dir2]) * TerrainMap.TileSizeMm + 500;
+                    steerY = (ny + TerrainMap.DirY[dir2]) * TerrainMap.TileSizeMm + 500;
+                }
+
+                MoveStepWithTerrain(u, steerX, steerY, tick);
+                if ((u.StuckTicks >= 16 || u.ProgressTicks >= 28) && (fd2 <= 6_500L * 6_500L || gd2 <= 8_500L * 8_500L))
+                    return true;
+                return false;
+            }
+
+            // DirNone (예: 건물 점유 경계 타일에 임시 겹침): A* 국소 탈출 폴백
+            ChaseWithPathfinding(u, u.TargetXmm, u.TargetYmm, tick);
+            if ((u.StuckTicks >= 16 || u.ProgressTicks >= 28) && (fd2 <= 6_500L * 6_500L || gd2 <= 8_500L * 8_500L))
+                return true;
+            return false;
         }
 
         private void ChaseWithPathfinding(UnitState u, int targetXmm, int targetYmm, int tick)
@@ -2071,7 +2209,7 @@ namespace LockstepKit.Playtest
                 hash ^= unchecked((uint)u.CooldownLeft * SimulationConst.HashPrime3);
                 hash ^= unchecked((uint)u.FacingDeg * SimulationConst.HashPrime2);
                 hash ^= unchecked((uint)(u.CarryAmount * 53 + (int)u.CarryType * 7 + (int)u.DesiredResourceType * 11 + (u.IsWaitingForResource ? 29 : 0) + u.BuildProgress * 19 + (u.IsUnderConstruction ? 1 : 0)) * SimulationConst.HashPrime3);
-                hash ^= unchecked((uint)((int)u.Order * 31 + (u.InShallowWater ? 1 : 0) + u.HeightLevel * 7) * SimulationConst.HashPrime1);
+                hash ^= unchecked((uint)((int)u.Order * 31 + (u.InShallowWater ? 1 : 0) + u.HeightLevel * 7 + (u.UseFlowField ? 127 : 0) + u.FlowGoalX * 13 + u.FlowGoalY * 29) * SimulationConst.HashPrime1);
                 hash = (hash << 5) | (hash >> 27);
             }
             return hash;
@@ -2133,6 +2271,9 @@ namespace LockstepKit.Playtest
                 w.Int("BuildTot", u.BuildTotalTicks);
                 w.Bool("Shallow", u.InShallowWater);
                 w.Int("Height", u.HeightLevel);
+                w.Bool("UseFF", u.UseFlowField);
+                w.Int("FFX", u.FlowGoalX);
+                w.Int("FFY", u.FlowGoalY);
                 w.ListVec2I("Path", u.Path);
                 w.Int("PathIdx", u.PathIndex);
                 w.Int("Repath", u.NextRepathTick);
@@ -2203,6 +2344,9 @@ namespace LockstepKit.Playtest
                 u.BuildTotalTicks = r.Int();
                 u.InShallowWater = r.Bool();
                 u.HeightLevel = r.Int();
+                u.UseFlowField = r.Bool();
+                u.FlowGoalX = r.Int();
+                u.FlowGoalY = r.Int();
                 r.ListVec2IInto(u.Path);
                 u.PathIndex = r.Int();
                 u.NextRepathTick = r.Int();
@@ -2211,6 +2355,7 @@ namespace LockstepKit.Playtest
                 u.ProgressAnchorYmm = r.Int();
                 u.ProgressTicks = r.Int();
             }
+            FlowFields.Clear(resetStats: false);
             _recentEffects.Clear();
             _recentWorkEffects.Clear();
         }

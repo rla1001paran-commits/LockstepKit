@@ -42,6 +42,7 @@ namespace LockstepKit.Playtest
         private readonly Button _btnP2Ai;
         private readonly Button _btnReplay;
         private readonly Button _btnPause;
+        private readonly Button _btnFlowDebug;
 
         // 입력 / 카메라 상태
         private readonly HashSet<int> _selectedIds = new HashSet<int>();
@@ -127,6 +128,7 @@ namespace LockstepKit.Playtest
             var btnHvy = MakeButton("3:전차(50A/100B)", Color.FromArgb(124, 58, 237), () => IssueTrain(UnitKind.Heavy));
             var btnHeal = MakeButton("H:회복(40A)", Color.FromArgb(22, 163, 74), IssueHealSelected);
             var btnCamReset = MakeButton("C:카메라", Color.FromArgb(71, 85, 105), () => _glView.ResetCamera());
+            _btnFlowDebug = MakeButton("V:FF표시:OFF", Color.FromArgb(51, 65, 85), ToggleFlowFieldDebug);
 
             int curSpeed = _opt.IsNetworkMode ? _netSession.SpeedMultiplier : _localSession.SpeedMultiplier;
             _btnSpeed = MakeButton($"배속:{curSpeed}x", Color.FromArgb(51, 65, 85), ToggleSpeed);
@@ -136,7 +138,7 @@ namespace LockstepKit.Playtest
             if (_opt.IsNetworkMode)
             {
                 _btnP1Ai = MakeButton(_netSession.AiEnabled ? "내 AI:ON" : "내 AI:OFF", Color.FromArgb(14, 165, 233), ToggleNetAi);
-                btnRow.Controls.AddRange(new Control[] { btnWorker, btnBase, btnBks, btnRngB, btnFac, btnTur, btnInf, btnRng, btnHvy, btnHeal, btnCamReset, _btnSpeed, _btnP1Ai, _btnReplay });
+                btnRow.Controls.AddRange(new Control[] { btnWorker, btnBase, btnBks, btnRngB, btnFac, btnTur, btnInf, btnRng, btnHvy, btnHeal, btnCamReset, _btnFlowDebug, _btnSpeed, _btnP1Ai, _btnReplay });
             }
             else
             {
@@ -145,7 +147,7 @@ namespace LockstepKit.Playtest
                 _btnP2Ai = MakeButton("P2 AI:ON", Color.FromArgb(51, 65, 85), ToggleP2Ai);
                 var btnAiVsAi = MakeButton("AI vs AI", Color.FromArgb(14, 165, 233), StartAiVsAiMatch);
                 var btnNew = MakeButton("새 판", Color.FromArgb(185, 28, 28), StartNewMatch);
-                btnRow.Controls.AddRange(new Control[] { btnWorker, btnBase, btnBks, btnRngB, btnFac, btnTur, btnInf, btnRng, btnHvy, btnHeal, btnCamReset, _btnSpeed, _btnPause, _btnView, _btnP1Ai, _btnP2Ai, btnAiVsAi, _btnReplay, btnNew });
+                btnRow.Controls.AddRange(new Control[] { btnWorker, btnBase, btnBks, btnRngB, btnFac, btnTur, btnInf, btnRng, btnHvy, btnHeal, btnCamReset, _btnFlowDebug, _btnSpeed, _btnPause, _btnView, _btnP1Ai, _btnP2Ai, btnAiVsAi, _btnReplay, btnNew });
             }
 
             topPanel.Controls.Add(btnRow);
@@ -342,6 +344,13 @@ namespace LockstepKit.Playtest
 
         #region 버튼 / 단축키
 
+        private void ToggleFlowFieldDebug()
+        {
+            _glView.ShowFlowFieldDebug = !_glView.ShowFlowFieldDebug;
+            _btnFlowDebug.Text = _glView.ShowFlowFieldDebug ? "V:FF표시:ON" : "V:FF표시:OFF";
+            _btnFlowDebug.BackColor = _glView.ShowFlowFieldDebug ? Color.FromArgb(14, 116, 144) : Color.FromArgb(51, 65, 85);
+        }
+
         private void ToggleSpeed()
         {
             int cur = _opt.IsNetworkMode ? _netSession.SpeedMultiplier : _localSession.SpeedMultiplier;
@@ -471,6 +480,7 @@ namespace LockstepKit.Playtest
                 case Keys.G: EnterBuildMode(UnitKind.Factory); break;
                 case Keys.T: EnterBuildMode(UnitKind.Turret); break;
                 case Keys.H: IssueHealSelected(); break;
+                case Keys.V: ToggleFlowFieldDebug(); break;
                 case Keys.C:
                 case Keys.Home:
                     _glView.ResetCamera();

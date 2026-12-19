@@ -60,6 +60,9 @@ namespace LockstepKit.Playtest.Rendering
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
         public Color BorderAccent { get; set; } = Color.FromArgb(71, 85, 105);
 
+        [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+        public bool ShowFlowFieldDebug { get; set; }
+
         public OpenGlViewport()
         {
             SetStyle(ControlStyles.Opaque | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
@@ -364,8 +367,10 @@ namespace LockstepKit.Playtest.Rendering
                 for (int i = 0; i < rts.Units.Count; i++)
                     DrawUnit3D(rts.Units[i], rts.Terrain, alpha, selectedIds != null && selectedIds.Contains(rts.Units[i].Id));
 
-                // 3) 비조명 3D 전술 오버레이 (건설 고스트 · A* 경로선 · 채굴/용접 빔 · 공격 빔 · 클릭 펄스)
+                // 3) 비조명 3D 전술 오버레이 (플로우필드 디버그 · 건설 고스트 · 경로선 · 채굴/용접 빔 · 공격 빔 · 클릭 펄스)
                 GlNative.glDisable(GlNative.GL_LIGHTING);
+                if (ShowFlowFieldDebug)
+                    DrawFlowFieldDebug3D(rts, selectedIds);
                 if (buildGhost.HasValue)
                     DrawBuildGhost3D(buildGhost.Value, rts.Terrain);
                 DrawOrderLines3D(rts, alpha, selectedIds);
@@ -967,8 +972,39 @@ namespace LockstepKit.Playtest.Rendering
                     if (u.Order == UnitOrder.AttackMove) GlNative.glColor4f(0.98f, 0.57f, 0.24f, 0.70f);
                     else GlNative.glColor4f(0.29f, 0.87f, 0.50f, 0.65f);
 
-                    // 고도 추종 A* 경로 웨이포인트 선 표시
-                    if (u.Path != null && u.PathIndex < u.Path.Count)
+                    // 하이브리드 FlowField 경로 또는 A* 웨이포인트 선 표시 (렌더링 전용 비생성 Peek 사용)
+                    if (u.UseFlowField)
+                    {
+                        var ff = rts.FlowFields.Peek(u.FlowGoalX, u.FlowGoalY);
+                        if (ff != null)
+                        {
+                            int tx = Math.Max(0, Math.Min(TerrainMap.Width - 1, u.Xmm / TerrainMap.TileSizeMm));
+                            int ty = Math.Max(0, Math.Min(TerrainMap.Height - 1, u.Ymm / TerrainMap.TileSizeMm));
+                            float px = x, py = y0, pz = z;
+                            for (int step = 0; step < 96; step++)
+                            {
+                                byte dir = ff.GetDirection(tx, ty);
+                                if (dir >= 8) break;
+                                tx += TerrainMap.DirX[dir];
+                                ty += TerrainMap.DirY[dir];
+                                float nx = tx + 0.5f;
+                                float nz = ty + 0.5f;
+                                float ny = terrain.GetVisualHeightM(nx, nz) + 0.24f;
+                                GlNative.glVertex3f(px, py, pz);
+                                GlNative.glVertex3f(nx, ny, nz);
+                                px = nx; py = ny; pz = nz;
+                            }
+                        }
+                        else
+                        {
+                            float tx = u.TargetXmm / 1000f;
+                            float tz = u.TargetYmm / 1000f;
+                            float ty = terrain.GetVisualHeightM(tx, tz) + 0.22f;
+                            GlNative.glVertex3f(x, y0, z);
+                            GlNative.glVertex3f(tx, ty, tz);
+                        }
+                    }
+                    else if (u.Path != null && u.PathIndex < u.Path.Count)
                     {
                         float px = x, py = y0, pz = z;
                         for (int k = u.PathIndex; k < u.Path.Count; k++)
@@ -992,6 +1028,75 @@ namespace LockstepKit.Playtest.Rendering
                 }
             }
             GlNative.glEnd();
+        }
+
+        /// <summary>디버그 전용: 선택 유닛(또는 최근 생성)의 Flow Field 방향 벡터를 3D 지형 위에 시각화합니다 (읽기 전용 Peek).</summary>
+        private void DrawFlowFieldDebug3D(PlaytestRtsSystem rts, HashSet<int> selectedIds)
+        {
+            FlowFieldSlot ff = null;
+            if (selectedIds != null && selectedIds.Count > 0)
+            {
+                for (int i = 0; i < rts.Units.Count; i++)
+                {
+                    var u = rts.Units[i];
+                    if (selectedIds.Contains(u.Id) && u.UseFlowField)
+                    {
+                        ff = rts.FlowFields.Peek(u.FlowGoalX, u.FlowGoalY);
+                        if (ff != null) break;
+                    }
+                }
+            }
+            if (ff == null)
+                ff = rts.FlowFields.PeekMostRecent();
+            if (ff == null) return;
+
+            var terrain = rts.Terrain;
+            int minX = Math.Max(0, ((int)CamX - 72) & ~3);
+            int maxX = Math.Min(TerrainMap.Width - 1, (int)CamX + 72);
+            int minZ = Math.Max(0, ((int)CamZ - 72) & ~3);
+            int maxZ = Math.Min(TerrainMap.Height - 1, (int)CamZ + 72);
+
+            GlNative.glLineWidth(1.5f);
+            GlNative.glBegin(GlNative.GL_LINES);
+            for (int z = minZ; z <= maxZ; z += 4)
+            {
+                for (int x = minX; x <= maxX; x += 4)
+                {
+                    byte dir = ff.GetDirection(x, z);
+                    if (dir >= 8) continue;
+                    float dx = TerrainMap.DirX[dir];
+                    float dz = TerrainMap.DirY[dir];
+                    float len = (dx != 0f && dz != 0f) ? 1.45f : 1.95f;
+                    float sx = x + 0.5f;
+                    float sz = z + 0.5f;
+                    float ex = sx + dx * len;
+                    float ez = sz + dz * len;
+                    float sy = terrain.GetVisualHeightM(sx, sz) + 0.16f;
+                    float ey = terrain.GetVisualHeightM(ex, ez) + 0.16f;
+
+                    GlNative.glColor4f(0.20f, 0.90f, 1.0f, 0.62f);
+                    GlNative.glVertex3f(sx, sy, sz);
+                    GlNative.glVertex3f(ex, ey, ez);
+
+                    // 화살촉 팁
+                    float px = -dz * 0.35f;
+                    float pz = dx * 0.35f;
+                    float bx = ex - dx * 0.45f;
+                    float bz = ez - dz * 0.45f;
+                    GlNative.glColor4f(0.65f, 1.0f, 1.0f, 0.78f);
+                    GlNative.glVertex3f(ex, ey, ez);
+                    GlNative.glVertex3f(bx + px, ey, bz + pz);
+                    GlNative.glVertex3f(ex, ey, ez);
+                    GlNative.glVertex3f(bx - px, ey, bz - pz);
+                }
+            }
+            GlNative.glEnd();
+
+            // 목표 타일 강조 링
+            float gx = ff.GoalX + 0.5f;
+            float gz = ff.GoalY + 0.5f;
+            float gy = terrain.GetVisualHeightM(gx, gz) + 0.18f;
+            DrawRing(gx, gy, gz, 2.2f, 2.6f, 1.0f, 0.85f, 0.20f, 0.95f);
         }
 
         private void DrawWorkEffects3D(PlaytestRtsSystem rts)
