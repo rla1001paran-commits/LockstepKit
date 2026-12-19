@@ -128,6 +128,7 @@ namespace LockstepKit.Playtest
             public bool UseFlowField;
             public int FlowGoalX;
             public int FlowGoalY;
+            public sbyte FormationLane; // 행군 시 좌/우 추월·대형 선호 레인 (-2..+2)
             public List<Int2> Path = new List<Int2>(32);
             public int PathIndex;
             public int NextRepathTick;
@@ -545,7 +546,7 @@ namespace LockstepKit.Playtest
                 case UnitKind.Ranger:
                     hp = 80; speed = 380; range = 11_000; dmg = 13; cd = 14; radius = GetUnitRadiusMm(kind); turnRate = 20; break;
                 case UnitKind.Heavy:
-                    hp = 330; speed = 310; range = 6_400; dmg = 34; cd = 18; radius = GetUnitRadiusMm(kind); turnRate = 12; break;
+                    hp = 330; speed = 250; range = 6_400; dmg = 34; cd = 18; radius = GetUnitRadiusMm(kind); turnRate = 11; break;
                 default: // Infantry (생체 돌격병)
                     hp = 120; speed = 430; range = 3_800; dmg = 13; cd = 11; radius = GetUnitRadiusMm(kind); turnRate = 24; break;
             }
@@ -995,6 +996,8 @@ namespace LockstepKit.Playtest
                     u.UseFlowField = true;
                     u.FlowGoalX = sharedGoalTile.X;
                     u.FlowGoalY = sharedGoalTile.Y;
+                    int lane = col - cols / 2;
+                    u.FormationLane = (sbyte)Clamp(lane, -2, 2);
                     u.Path.Clear();
                     u.PathIndex = 0;
                     u.NextRepathTick = 0;
@@ -1740,17 +1743,21 @@ namespace LockstepKit.Playtest
 
             if (dir < 8)
             {
-                int nx = curTx + TerrainMap.DirX[dir];
-                int ny = curTy + TerrainMap.DirY[dir];
-                int steerX = nx * TerrainMap.TileSizeMm + 500;
-                int steerY = ny * TerrainMap.TileSizeMm + 500;
-
-                // O(1) 무비용 선행 조향: 다음 타일도 같은 방향이면 한 칸 더 앞을 향해 자연스럽게 가속 (HasClearLine 호출 0회!)
-                byte dir2 = ff.GetDirection(nx, ny);
-                if (dir2 == dir)
+                // 1) 타일 중심 흡인을 제거한 2x2 정수 이중선형 보간 Flow 벡터 + 전방 아군 추월/측면 회피 조향!
+                int steerX, steerY;
+                if (u.StuckTicks < 2 && ff.SampleBlendedVector(Terrain, u.Xmm, u.Ymm, out int fvx, out int fvy))
                 {
-                    steerX = (nx + TerrainMap.DirX[dir2]) * TerrainMap.TileSizeMm + 500;
-                    steerY = (ny + TerrainMap.DirY[dir2]) * TerrainMap.TileSizeMm + 500;
+                    ApplyLocalAvoidanceToFlow(u, fvx, fvy, out int finalVx, out int finalVy);
+                    steerX = Clamp(u.Xmm + finalVx * 2, 600, MapWidthMm - 600);
+                    steerY = Clamp(u.Ymm + finalVy * 2, 600, MapHeightMm - 600);
+                }
+                else
+                {
+                    // 경사로 모서리·건물 틈 등 막힘 시 정확한 다음 타일 중심으로 안전 통과
+                    int nx = curTx + TerrainMap.DirX[dir];
+                    int ny = curTy + TerrainMap.DirY[dir];
+                    steerX = nx * TerrainMap.TileSizeMm + 500;
+                    steerY = ny * TerrainMap.TileSizeMm + 500;
                 }
 
                 MoveStepWithTerrain(u, steerX, steerY, tick);
@@ -1764,6 +1771,90 @@ namespace LockstepKit.Playtest
             if ((u.StuckTicks >= 16 || u.ProgressTicks >= 28) && (fd2 <= 6_500L * 6_500L || gd2 <= 8_500L * 8_500L))
                 return true;
             return false;
+        }
+
+        /// <summary>
+        /// 100% 정수 결정론 로컬 회피/추월 조향 (Boids 분리 + 전방 저속/대형 유닛 측면 추월):
+        /// 빠른 소형 유닛(보병/원거리)이 느린 대형 유닛(전차)이나 선행 아군과 1열로 겹치지 않고 자연스럽게 횡대로 펼쳐져 행군합니다.
+        /// </summary>
+        private void ApplyLocalAvoidanceToFlow(UnitState u, int flowVx, int flowVy, out int outVx, out int outVy)
+        {
+            long sepX = 0, sepY = 0;
+            long overtakeX = 0, overtakeY = 0;
+
+            int myR = u.RadiusMm;
+            // 수직(우측) 벡터 (-flowVy, flowVx)
+            int perpX = -flowVy;
+            int perpY = flowVx;
+
+            for (int i = 0; i < _units.Count; i++)
+            {
+                var other = _units[i];
+                if (other.Id == u.Id || other.Hp <= 0 || IsBuilding(other.Kind)) continue;
+                if (IsWorkerIgnoringUnitCollision(other)) continue;
+
+                long dx = u.Xmm - other.Xmm; // other → u
+                long dy = u.Ymm - other.Ymm;
+                int lookAhead = myR + other.RadiusMm + 2_400;
+                if (Math.Abs(dx) > lookAhead || Math.Abs(dy) > lookAhead) continue;
+
+                long d2 = dx * dx + dy * dy;
+                if (d2 >= (long)lookAhead * lookAhead) continue;
+
+                int d = d2 == 0 ? 1 : IntSqrt(d2);
+                int minSpace = myR + other.RadiusMm + 850;
+
+                // 1) 근접 아군/유닛 반발 조향 (겹침 사전 방지 — 횡대 간격 유지)
+                if (d < minSpace)
+                {
+                    int strength = (minSpace - d) * 900 / minSpace;
+                    if (d2 == 0)
+                    {
+                        int side = u.FormationLane != 0 ? (u.FormationLane > 0 ? 1 : -1) : (((u.Id & 1) == 0) ? 1 : -1);
+                        sepX += (long)perpX * side * strength / 1000;
+                        sepY += (long)perpY * side * strength / 1000;
+                    }
+                    else
+                    {
+                        sepX += dx * strength / d;
+                        sepY += dy * strength / d;
+                    }
+                }
+
+                // 2) 전방 아군/저속 대형 유닛 측면 추월 조향 (앞을 막고 있으면 좌/우 접선으로 비켜 추월!)
+                long toOtherX = -dx;
+                long toOtherY = -dy;
+                long fwdDot = toOtherX * flowVx + toOtherY * flowVy;
+                if (fwdDot > 0)
+                {
+                    bool otherSlowerOrIdle = other.SpeedPerTickMm < u.SpeedPerTickMm || other.Order == UnitOrder.Idle || other.RadiusMm > myR;
+                    int overtakeDist = otherSlowerOrIdle ? lookAhead : (minSpace + 700);
+                    if (d < overtakeDist)
+                    {
+                        long cross = toOtherX * flowVy - toOtherY * flowVx;
+                        int side;
+                        if (cross > 180_000) side = -1;
+                        else if (cross < -180_000) side = 1;
+                        else side = u.FormationLane != 0 ? (u.FormationLane > 0 ? 1 : -1) : (((u.Id & 1) == 0) ? 1 : -1);
+
+                        int weight = (overtakeDist - d) * (otherSlowerOrIdle ? 750 : 480) / overtakeDist;
+                        overtakeX += (long)perpX * side * weight / 1000;
+                        overtakeY += (long)perpY * side * weight / 1000;
+                    }
+                }
+            }
+
+            int ax = Clamp((int)(sepX + overtakeX), -820, 820);
+            int ay = Clamp((int)(sepY + overtakeY), -820, 820);
+            outVx = flowVx + ax;
+            outVy = flowVy + ay;
+
+            if ((long)outVx * flowVx + (long)outVy * flowVy < 120_000)
+            {
+                int side = u.FormationLane != 0 ? (u.FormationLane > 0 ? 1 : -1) : (((u.Id & 1) == 0) ? 1 : -1);
+                outVx = flowVx * 6 / 10 + perpX * side * 6 / 10;
+                outVy = flowVy * 6 / 10 + perpY * side * 6 / 10;
+            }
         }
 
         private void ChaseWithPathfinding(UnitState u, int targetXmm, int targetYmm, int tick)
@@ -2129,15 +2220,16 @@ namespace LockstepKit.Playtest
                     if (!aBldg && !bBldg && (aNoCol || IsWorkerIgnoringUnitCollision(b)))
                         continue;
 
-                    if (!aBldg && !bBldg && !IsEnemy(a.OwnerId, b.OwnerId) && (a.ProgressTicks >= 16 || b.ProgressTicks >= 16))
+                    if (!aBldg && !bBldg && !IsEnemy(a.OwnerId, b.OwnerId) && (a.ProgressTicks >= 22 || b.ProgressTicks >= 22))
                         continue;
 
                     int minDist = a.RadiusMm + b.RadiusMm;
-                    int maxPush = 180;
+                    int maxPush = 190;
+                    // 이동 중인 아군끼리도 1열 겹침 방지를 위해 96% 반경과 충분한 분리력 유지
                     if (!aBldg && !bBldg && !IsEnemy(a.OwnerId, b.OwnerId) && a.Order != UnitOrder.Idle && b.Order != UnitOrder.Idle)
                     {
-                        minDist = minDist * 70 / 100;
-                        maxPush = 85;
+                        minDist = minDist * 96 / 100;
+                        maxPush = 155;
                     }
 
                     long dx = a.Xmm - b.Xmm;
@@ -2209,7 +2301,7 @@ namespace LockstepKit.Playtest
                 hash ^= unchecked((uint)u.CooldownLeft * SimulationConst.HashPrime3);
                 hash ^= unchecked((uint)u.FacingDeg * SimulationConst.HashPrime2);
                 hash ^= unchecked((uint)(u.CarryAmount * 53 + (int)u.CarryType * 7 + (int)u.DesiredResourceType * 11 + (u.IsWaitingForResource ? 29 : 0) + u.BuildProgress * 19 + (u.IsUnderConstruction ? 1 : 0)) * SimulationConst.HashPrime3);
-                hash ^= unchecked((uint)((int)u.Order * 31 + (u.InShallowWater ? 1 : 0) + u.HeightLevel * 7 + (u.UseFlowField ? 127 : 0) + u.FlowGoalX * 13 + u.FlowGoalY * 29) * SimulationConst.HashPrime1);
+                hash ^= unchecked((uint)((int)u.Order * 31 + (u.InShallowWater ? 1 : 0) + u.HeightLevel * 7 + (u.UseFlowField ? 127 : 0) + u.FlowGoalX * 13 + u.FlowGoalY * 29 + (u.FormationLane + 4) * 5) * SimulationConst.HashPrime1);
                 hash = (hash << 5) | (hash >> 27);
             }
             return hash;
@@ -2274,6 +2366,7 @@ namespace LockstepKit.Playtest
                 w.Bool("UseFF", u.UseFlowField);
                 w.Int("FFX", u.FlowGoalX);
                 w.Int("FFY", u.FlowGoalY);
+                w.Int("Lane", u.FormationLane);
                 w.ListVec2I("Path", u.Path);
                 w.Int("PathIdx", u.PathIndex);
                 w.Int("Repath", u.NextRepathTick);
@@ -2347,6 +2440,7 @@ namespace LockstepKit.Playtest
                 u.UseFlowField = r.Bool();
                 u.FlowGoalX = r.Int();
                 u.FlowGoalY = r.Int();
+                u.FormationLane = (sbyte)r.Int();
                 r.ListVec2IInto(u.Path);
                 u.PathIndex = r.Int();
                 u.NextRepathTick = r.Int();

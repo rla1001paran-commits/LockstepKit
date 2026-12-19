@@ -14,6 +14,10 @@ namespace LockstepKit.Playtest
         public const byte DirGoal = 254;
         public const byte DirNone = 255;
 
+        // 8방향 정수 단위 벡터 (길이 1000 기준: 직선 ±1000, 대각선 ±707)
+        private static readonly int[] VecX = { 1000, -1000, 0, 0, 707, 707, -707, -707 };
+        private static readonly int[] VecY = { 0, 0, 1000, -1000, 707, -707, 707, -707 };
+
         public readonly byte[] Directions = new byte[TerrainMap.TotalTiles];
         public int GoalX;
         public int GoalY;
@@ -26,6 +30,97 @@ namespace LockstepKit.Playtest
             if ((uint)tx >= (uint)TerrainMap.Width || (uint)ty >= (uint)TerrainMap.Height)
                 return DirNone;
             return Directions[ty * TerrainMap.Width + tx];
+        }
+
+        /// <summary>
+        /// 타일 중심 흡인(+500)을 없애고 주변 2x2 타일의 방향 벡터를 100% 정수 이중선형 보간합니다.
+        /// 절벽 경계나 건물 점유 타일은 보간에서 제외해 안전한 연속 방향 벡터(길이 ~1000)를 반환합니다.
+        /// </summary>
+        public bool SampleBlendedVector(TerrainMap terrain, int xMm, int yMm, out int outVx, out int outVy)
+        {
+            const int W = TerrainMap.Width;
+            const int H = TerrainMap.Height;
+
+            int curTx = xMm / TerrainMap.TileSizeMm;
+            int curTy = yMm / TerrainMap.TileSizeMm;
+            if (curTx < 0) curTx = 0; else if (curTx >= W) curTx = W - 1;
+            if (curTy < 0) curTy = 0; else if (curTy >= H) curTy = H - 1;
+
+            byte curDir = Directions[curTy * W + curTx];
+            if (curDir >= 8)
+            {
+                outVx = 0;
+                outVy = 0;
+                return false;
+            }
+
+            int cx = xMm - 500;
+            int cy = yMm - 500;
+            if (cx < 0) cx = 0;
+            if (cy < 0) cy = 0;
+
+            int tx0 = cx / TerrainMap.TileSizeMm;
+            int ty0 = cy / TerrainMap.TileSizeMm;
+            if (tx0 >= W - 1) tx0 = W - 2;
+            if (ty0 >= H - 1) ty0 = H - 2;
+
+            int fx = cx - tx0 * TerrainMap.TileSizeMm;
+            int fy = cy - ty0 * TerrainMap.TileSizeMm;
+            if (fx < 0) fx = 0; else if (fx > 1000) fx = 1000;
+            if (fy < 0) fy = 0; else if (fy > 1000) fy = 1000;
+
+            int w00 = (1000 - fx) * (1000 - fy) / 1000;
+            int w10 = fx * (1000 - fy) / 1000;
+            int w01 = (1000 - fx) * fy / 1000;
+            int w11 = fx * fy / 1000;
+
+            int curH = terrain.GetHeight(curTx, curTy);
+            bool curRamp = terrain.GetTile(curTx, curTy) == TileTerrain.Ramp;
+
+            long sumX = 0, sumY = 0, sumW = 0;
+            AccumSample(terrain, tx0, ty0, w00, curH, curRamp, ref sumX, ref sumY, ref sumW);
+            AccumSample(terrain, tx0 + 1, ty0, w10, curH, curRamp, ref sumX, ref sumY, ref sumW);
+            AccumSample(terrain, tx0, ty0 + 1, w01, curH, curRamp, ref sumX, ref sumY, ref sumW);
+            AccumSample(terrain, tx0 + 1, ty0 + 1, w11, curH, curRamp, ref sumX, ref sumY, ref sumW);
+
+            if (sumW <= 0)
+            {
+                outVx = VecX[curDir];
+                outVy = VecY[curDir];
+                return true;
+            }
+
+            int vx = (int)(sumX / sumW);
+            int vy = (int)(sumY / sumW);
+            // 상쇄로 너무 작아졌으면 현재 타일 방향을 안전 폴백
+            if (vx * vx + vy * vy < 90_000)
+            {
+                outVx = VecX[curDir];
+                outVy = VecY[curDir];
+                return true;
+            }
+
+            outVx = vx;
+            outVy = vy;
+            return true;
+        }
+
+        private void AccumSample(
+            TerrainMap terrain, int tx, int ty, int weight,
+            int curH, bool curRamp,
+            ref long sumX, ref long sumY, ref long sumW)
+        {
+            if (weight <= 0) return;
+            byte d = Directions[ty * TerrainMap.Width + tx];
+            if (d >= 8) return;
+            // 절벽 너머 타일은 보간 제외 (경사로나 동일 고도/수면-평지 경계만 블렌딩)
+            int h = terrain.GetHeight(tx, ty);
+            if (h != curH && !(h <= 1 && curH <= 1) && !curRamp && terrain.GetTile(tx, ty) != TileTerrain.Ramp)
+                return;
+
+            sumX += (long)VecX[d] * weight;
+            sumY += (long)VecY[d] * weight;
+            sumW += weight;
         }
     }
 
