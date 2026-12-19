@@ -31,11 +31,11 @@ namespace LockstepKit.Playtest
     }
 
     /// <summary>
-    /// 2:2(4인) 및 1:1(2인) 지원 결정론적 RTS 시뮬레이션 시스템 (<see cref="ISimSystem"/>).
+    /// 1:1:1:1(4인 개인전 FFA) 및 1:1(2인) 지원 결정론적 RTS 시뮬레이션 시스템 (<see cref="ISimSystem"/>).
     /// - 경제/건설: 일꾼(Worker) 광물 채집 → 본영 반납 → 병영(Barracks)/방어 포탑(Turret) 건설 → 병력 생산
     /// - 지형: 평지(Lv1) / 고지대(Lv2, 사거리+1.8m·공격력+30%) / 경사로(오르막 80%·내리막 115%) / 얕은 물(이속 55%) / 깊은 물·절벽 산(통행 불가)
     /// - 길찾기: 정수 기반 고도·절벽 인식 결정론적 8방향 A* (<see cref="TerrainMap"/>)
-    /// - 팀 구성: Team 0 = P1(파랑), P3(시안) vs Team 1 = P2(빨강), P4(주황)
+    /// - 진영 구성: 1:1:1:1 개인전 (P1 파랑 vs P2 빨강 vs P3 시안 vs P4 주황)
     /// </summary>
     public sealed class PlaytestRtsSystem : ISimSystem
     {
@@ -96,6 +96,9 @@ namespace LockstepKit.Playtest
             public int PathIndex;
             public int NextRepathTick;
             public int StuckTicks;
+            public int ProgressAnchorXmm;
+            public int ProgressAnchorYmm;
+            public int ProgressTicks;
         }
 
         public struct AttackEffect
@@ -131,13 +134,13 @@ namespace LockstepKit.Playtest
         private int _nextUnitId = 1;
         private int _nextResourceId = 1;
         private int _trainSpawnCursor;
-        private int _winnerPlayerId; // 0=진행중, 1=Team0(P1·P3) 승, 2=Team1(P2·P4) 승, -1=무승부
+        private int _winnerPlayerId; // 0=진행중, 1~4=최후 생존 플레이어 승, -1=무승부
 
         public IReadOnlyList<UnitState> Units => _units;
         public IReadOnlyList<ResourceNode> ResourceNodes => _resourceNodes;
         public IReadOnlyList<AttackEffect> RecentEffects => _recentEffects;
         public IReadOnlyList<WorkEffect> RecentWorkEffects => _recentWorkEffects;
-        /// <summary>0=진행 중, 1=Team 0(P1·P3) 승리, 2=Team 1(P2·P4) 승리, -1=무승부.</summary>
+        /// <summary>0=진행 중, 1~4=해당 플레이어 승리(1:1:1:1 FFA / 1:1), -1=무승부.</summary>
         public int WinnerPlayerId => _winnerPlayerId;
 
         public PlaytestRtsSystem(DeterministicRandom rng)
@@ -148,8 +151,8 @@ namespace LockstepKit.Playtest
         public static bool IsBuilding(UnitKind kind) => kind == UnitKind.Base || kind == UnitKind.Barracks || kind == UnitKind.Turret;
         public static bool IsCombatUnit(UnitKind kind) => kind == UnitKind.Infantry || kind == UnitKind.Ranger || kind == UnitKind.Heavy;
 
-        public static int GetTeamId(int playerId) => (playerId == 1 || playerId == 3) ? 0 : 1;
-        public static bool IsEnemy(int pA, int pB) => GetTeamId(pA) != GetTeamId(pB);
+        public static int GetTeamId(int playerId) => playerId;
+        public static bool IsEnemy(int pA, int pB) => pA != pB;
 
         public int GetResource(int playerId) => _resources.TryGetValue(playerId, out int v) ? v : 0;
 
@@ -331,10 +334,17 @@ namespace LockstepKit.Playtest
             SpawnUnit(playerId, UnitKind.Ranger, baseX + dirX * 4_400, baseY + dirY * 4_400);
         }
 
-        public UnitState SpawnUnit(int ownerId, UnitKind kind, int xMm, int yMm, bool underConstruction = false)
+        public UnitState SpawnUnit(int ownerId, UnitKind kind, int xMm, int yMm, bool underConstruction = false, bool ejectOverlapping = true)
         {
-            // 장애물/깊은 물 위에 스폰되지 않도록 가장 가까운 통행 가능 타일로 보정
-            if (!Terrain.IsPassableAtMm(xMm, yMm))
+            bool isBldg = IsBuilding(kind);
+            // 장애물/깊은 물(유닛은 건물 점유 포함) 위에 스폰되지 않도록 가장 가까운 통행 가능 타일로 보정
+            if (!isBldg && !Terrain.IsPassableAtMm(xMm, yMm))
+            {
+                var safe = Terrain.FindNearestPassableTile(xMm / TerrainMap.TileSizeMm, yMm / TerrainMap.TileSizeMm);
+                xMm = safe.X * TerrainMap.TileSizeMm + 500;
+                yMm = safe.Y * TerrainMap.TileSizeMm + 500;
+            }
+            else if (isBldg && !Terrain.IsTerrainPassable(Clamp(xMm / TerrainMap.TileSizeMm, 0, TerrainMap.Width - 1), Clamp(yMm / TerrainMap.TileSizeMm, 0, TerrainMap.Height - 1)))
             {
                 var safe = Terrain.FindNearestPassableTile(xMm / TerrainMap.TileSizeMm, yMm / TerrainMap.TileSizeMm);
                 xMm = safe.X * TerrainMap.TileSizeMm + 500;
@@ -395,9 +405,48 @@ namespace LockstepKit.Playtest
                 BuildTotalTicks = buildTotal,
                 InShallowWater = Terrain.GetTerrainAtMm(xMm, yMm) == TileTerrain.ShallowWater,
                 HeightLevel = Terrain.GetHeightAtMm(xMm, yMm),
+                ProgressAnchorXmm = xMm,
+                ProgressAnchorYmm = yMm,
+                ProgressTicks = 0,
             };
             _units.Add(u);
+
+            if (isBldg)
+            {
+                Terrain.SetBuildingBlocked(u.Xmm, u.Ymm, u.RadiusMm, true);
+                if (ejectOverlapping)
+                    EjectUnitsFromBuilding(u);
+            }
             return u;
+        }
+
+        private void EjectUnitsFromBuilding(UnitState bldg)
+        {
+            for (int i = 0; i < _units.Count; i++)
+            {
+                var other = _units[i];
+                if (other.Id == bldg.Id || other.Hp <= 0 || IsBuilding(other.Kind)) continue;
+                int minD = bldg.RadiusMm + other.RadiusMm + 250;
+                long dx = other.Xmm - bldg.Xmm;
+                long dy = other.Ymm - bldg.Ymm;
+                if (dx * dx + dy * dy >= (long)minD * minD) continue;
+
+                var safe = Terrain.FindNearestPassableTile(
+                    other.Xmm / TerrainMap.TileSizeMm,
+                    other.Ymm / TerrainMap.TileSizeMm,
+                    other.HeightLevel,
+                    other.Xmm / TerrainMap.TileSizeMm,
+                    other.Ymm / TerrainMap.TileSizeMm);
+                other.Xmm = Clamp(safe.X * TerrainMap.TileSizeMm + 500, 1_000, MapWidthMm - 1_000);
+                other.Ymm = Clamp(safe.Y * TerrainMap.TileSizeMm + 500, 1_000, MapHeightMm - 1_000);
+                other.HeightLevel = Terrain.GetHeightAtMm(other.Xmm, other.Ymm);
+                other.ProgressAnchorXmm = other.Xmm;
+                other.ProgressAnchorYmm = other.Ymm;
+                other.ProgressTicks = 0;
+                other.Path.Clear();
+                other.PathIndex = 0;
+                other.NextRepathTick = 0;
+            }
         }
 
         public ResourceNode FindResourceNode(int id)
@@ -465,10 +514,11 @@ namespace LockstepKit.Playtest
             int baseH = Terrain.GetHeightAtMm(xMm, yMm);
             if (Terrain.GetTerrainAtMm(xMm, yMm) != TileTerrain.Ground) return false;
 
-            int checkR = kind == UnitKind.Barracks ? 1_600 : 1_000;
-            int[] ox = { -checkR, checkR, -checkR, checkR };
-            int[] oy = { -checkR, -checkR, checkR, checkR };
-            for (int i = 0; i < 4; i++)
+            int checkR = radius + 700;
+            int diagR = checkR * 7 / 10;
+            int[] ox = { -checkR, checkR, 0, 0, -diagR, diagR, -diagR, diagR };
+            int[] oy = { 0, 0, -checkR, checkR, -diagR, -diagR, diagR, diagR };
+            for (int i = 0; i < ox.Length; i++)
             {
                 int cx = xMm + ox[i], cy = yMm + oy[i];
                 if (Terrain.GetTerrainAtMm(cx, cy) != TileTerrain.Ground) return false;
@@ -479,7 +529,8 @@ namespace LockstepKit.Playtest
             {
                 var u = _units[i];
                 if (u.Hp <= 0 || !IsBuilding(u.Kind)) continue;
-                long minD = radius + u.RadiusMm + 1_100;
+                // 가장 큰 중장갑(지름 2.3m)도 건물 사이로 여유롭게 통과할 수 있도록 최소 2.4m 통로 확보
+                long minD = radius + u.RadiusMm + 2_400;
                 long dx = u.Xmm - xMm, dy = u.Ymm - yMm;
                 if (dx * dx + dy * dy < minD * minD) return false;
             }
@@ -747,20 +798,28 @@ namespace LockstepKit.Playtest
 
             int dirX = spawner.Xmm < MapWidthMm / 2 ? 1 : -1;
             int dirY = spawner.Ymm < MapHeightMm / 2 ? 1 : -1;
-            int spawnDist = spawner.RadiusMm + GetUnitRadiusMm(kind) + 900;
-            int sx = spawner.Xmm + dirX * spawnDist + _rng.Range(-900, 901);
-            int sy = spawner.Ymm + dirY * spawnDist + _rng.Range(-900, 901);
-            // 절벽 너머나 장애물 위에 스폰되지 않도록 스포너와 같은 고도 통행 지점 보정
-            if (!Terrain.IsPassableAtMm(sx, sy) || Terrain.GetHeightAtMm(sx, sy) != spawner.HeightLevel)
+            int unitRad = GetUnitRadiusMm(kind);
+            int spawnDist = spawner.RadiusMm + unitRad + 950;
+            int sx = spawner.Xmm + dirX * spawnDist + _rng.Range(-700, 701);
+            int sy = spawner.Ymm + dirY * spawnDist + _rng.Range(-700, 701);
+            // 절벽 너머·장애물·다른 건물 내부에 스폰되지 않도록 8방향 + 확장 반경 안전 지점 탐색
+            if (!IsSafeSpawnSpot(sx, sy, unitRad, spawner.HeightLevel))
             {
-                int[,] fallbacks = { { dirX, 0 }, { 0, dirY }, { -dirX, dirY }, { dirX, -dirY }, { -dirX, 0 }, { 0, -dirY } };
-                for (int f = 0; f < fallbacks.GetLength(0); f++)
+                int[,] fallbacks = { { dirX, dirY }, { dirX, 0 }, { 0, dirY }, { -dirX, dirY }, { dirX, -dirY }, { -dirX, 0 }, { 0, -dirY }, { -dirX, -dirY } };
+                bool foundSpot = false;
+                for (int ring = 0; ring < 2 && !foundSpot; ring++)
                 {
-                    int fx = spawner.Xmm + fallbacks[f, 0] * spawnDist;
-                    int fy = spawner.Ymm + fallbacks[f, 1] * spawnDist;
-                    if (Terrain.IsPassableAtMm(fx, fy) && Terrain.GetHeightAtMm(fx, fy) == spawner.HeightLevel)
+                    int dist = spawnDist + ring * 1_200;
+                    for (int f = 0; f < fallbacks.GetLength(0); f++)
                     {
-                        sx = fx; sy = fy; break;
+                        int fx = spawner.Xmm + fallbacks[f, 0] * dist;
+                        int fy = spawner.Ymm + fallbacks[f, 1] * dist;
+                        if (IsSafeSpawnSpot(fx, fy, unitRad, spawner.HeightLevel))
+                        {
+                            sx = fx; sy = fy;
+                            foundSpot = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -868,7 +927,7 @@ namespace LockstepKit.Playtest
 
                 if (u.Order == UnitOrder.Move)
                 {
-                    if (u.PathIndex >= u.Path.Count && tick >= u.NextRepathTick && !HasClearLine(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm))
+                    if (u.PathIndex >= u.Path.Count && tick >= u.NextRepathTick && !HasClearLine(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.RadiusMm))
                     {
                         Terrain.FindPath(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.Path);
                         u.PathIndex = 0;
@@ -879,6 +938,7 @@ namespace LockstepKit.Playtest
                         u.Order = UnitOrder.Idle;
                         u.Path.Clear();
                         u.StuckTicks = 0;
+                        u.ProgressTicks = 0;
                     }
                     continue;
                 }
@@ -909,6 +969,7 @@ namespace LockstepKit.Playtest
                         u.Order = UnitOrder.Idle;
                         u.Path.Clear();
                         u.StuckTicks = 0;
+                        u.ProgressTicks = 0;
                     }
                 }
             }
@@ -916,23 +977,29 @@ namespace LockstepKit.Playtest
             // 4) 지형 준수 결정론적 유닛 분리 (건물 고정 · 깊은 물/장애물/절벽 침범 방지)
             ApplySeparation();
 
-            // 5) 사망 유닛 정리 & 팀 승패 판정
+            // 5) 사망 유닛 정리 (건물 점유 해제 포함) & 최후 생존자(1:1:1:1 FFA / 1:1) 승패 판정
             for (int i = _units.Count - 1; i >= 0; i--)
-                if (_units[i].Hp <= 0) _units.RemoveAt(i);
+            {
+                if (_units[i].Hp <= 0)
+                {
+                    if (IsBuilding(_units[i].Kind))
+                        Terrain.SetBuildingBlocked(_units[i].Xmm, _units[i].Ymm, _units[i].RadiusMm, false);
+                    _units.RemoveAt(i);
+                }
+            }
 
-            bool team0BaseAlive = false;
-            bool team1BaseAlive = false;
+            int aliveBases = 0;
+            int lastAliveOwner = -1;
             for (int i = 0; i < _units.Count; i++)
             {
                 var u = _units[i];
                 if (u.Kind != UnitKind.Base || u.Hp <= 0) continue;
-                if (GetTeamId(u.OwnerId) == 0) team0BaseAlive = true;
-                else team1BaseAlive = true;
+                aliveBases++;
+                lastAliveOwner = u.OwnerId;
             }
 
-            if (!team0BaseAlive && team1BaseAlive) _winnerPlayerId = 2;
-            else if (!team1BaseAlive && team0BaseAlive) _winnerPlayerId = 1;
-            else if (!team0BaseAlive && !team1BaseAlive) _winnerPlayerId = -1;
+            if (aliveBases == 1) _winnerPlayerId = lastAliveOwner;
+            else if (aliveBases == 0) _winnerPlayerId = -1;
         }
 
         private void UpdateWorkerGather(UnitState u, int tick)
@@ -971,6 +1038,9 @@ namespace LockstepKit.Playtest
             {
                 TurnTowards(u, dx, dy);
                 u.StuckTicks = 0;
+                u.ProgressTicks = 0;
+                u.ProgressAnchorXmm = u.Xmm;
+                u.ProgressAnchorYmm = u.Ymm;
                 u.GatherWorkTicks++;
                 if (tick % 3 == 0)
                 {
@@ -1026,6 +1096,9 @@ namespace LockstepKit.Playtest
             if (dx * dx + dy * dy <= dropReach * dropReach)
             {
                 u.StuckTicks = 0;
+                u.ProgressTicks = 0;
+                u.ProgressAnchorXmm = u.Xmm;
+                u.ProgressAnchorYmm = u.Ymm;
                 if (u.CarryAmount > 0)
                 {
                     _resources[u.OwnerId] = GetResource(u.OwnerId) + u.CarryAmount;
@@ -1069,6 +1142,9 @@ namespace LockstepKit.Playtest
             {
                 TurnTowards(u, dx, dy);
                 u.StuckTicks = 0;
+                u.ProgressTicks = 0;
+                u.ProgressAnchorXmm = u.Xmm;
+                u.ProgressAnchorYmm = u.Ymm;
                 bldg.BuildProgress++;
                 int hpGain = Math.Max(1, (bldg.MaxHp * 9 / 10) / Math.Max(1, bldg.BuildTotalTicks));
                 bldg.Hp = Math.Min(bldg.MaxHp, bldg.Hp + hpGain);
@@ -1103,8 +1179,8 @@ namespace LockstepKit.Playtest
 
         private void ChaseWithPathfinding(UnitState u, int targetXmm, int targetYmm, int tick)
         {
-            // 직선상에 장애물/깊은 물/절벽/건물이 없고 끼임 상태가 아니면 직접 추격
-            if (u.StuckTicks < 4 && HasClearLine(u.Xmm, u.Ymm, targetXmm, targetYmm))
+            // 직선상에 장애물/깊은 물/절벽/건물이 없고 끼임/진전정체 상태가 아니면 직접 추격
+            if (u.StuckTicks < 4 && u.ProgressTicks < 18 && HasClearLine(u.Xmm, u.Ymm, targetXmm, targetYmm, u.RadiusMm))
             {
                 MoveStepWithTerrain(u, targetXmm, targetYmm, tick);
                 return;
@@ -1134,7 +1210,7 @@ namespace LockstepKit.Playtest
                         var nxtWp = u.Path[u.PathIndex + 1];
                         int nwx = nxtWp.X * TerrainMap.TileSizeMm + 500;
                         int nwy = nxtWp.Y * TerrainMap.TileSizeMm + 500;
-                        if (HasClearLine(u.Xmm, u.Ymm, nwx, nwy))
+                        if (HasClearLine(u.Xmm, u.Ymm, nwx, nwy, u.RadiusMm))
                             u.PathIndex++;
                     }
                 }
@@ -1147,11 +1223,11 @@ namespace LockstepKit.Playtest
                     u.PathIndex++;
                     return u.PathIndex >= u.Path.Count;
                 }
-                // 웨이포인트 근처(1.8m 이내)에서 혼잡으로 오래 막히면 다음 웨이포인트로 자연스럽게 진행
-                if (u.StuckTicks >= 8)
+                // 웨이포인트 근처(2.1m 이내)에서 혼잡으로 오래 막히면 같은 고도일 때만 다음 웨이포인트로 진행 (절벽 건너뛰기 방지)
+                if ((u.StuckTicks >= 8 || u.ProgressTicks >= 20) && Terrain.GetHeight(wp.X, wp.Y) == u.HeightLevel)
                 {
                     long wdx = wx - u.Xmm, wdy = wy - u.Ymm;
-                    if (wdx * wdx + wdy * wdy <= 1_800L * 1_800L)
+                    if (wdx * wdx + wdy * wdy <= 2_100L * 2_100L)
                     {
                         u.PathIndex++;
                         u.StuckTicks = 0;
@@ -1174,13 +1250,29 @@ namespace LockstepKit.Playtest
             return false;
         }
 
+        private bool IsSafeSpawnSpot(int xMm, int yMm, int unitRadiusMm, int expectedHeight)
+        {
+            if (!Terrain.IsPassableAtMm(xMm, yMm)) return false;
+            if (Terrain.GetHeightAtMm(xMm, yMm) != expectedHeight) return false;
+            for (int i = 0; i < _units.Count; i++)
+            {
+                var b = _units[i];
+                if (b.Hp <= 0 || !IsBuilding(b.Kind)) continue;
+                int minD = b.RadiusMm + unitRadiusMm + 150;
+                long dx = xMm - b.Xmm, dy = yMm - b.Ymm;
+                if (dx * dx + dy * dy < (long)minD * minD) return false;
+            }
+            return true;
+        }
+
         private bool IsBlockedByBuilding(UnitState mover, int nextX, int nextY)
         {
+            int effUnitR = Math.Min(mover.RadiusMm, 700);
             for (int i = 0; i < _units.Count; i++)
             {
                 var b = _units[i];
                 if (b.Id == mover.Id || b.Hp <= 0 || !IsBuilding(b.Kind)) continue;
-                int minD = b.RadiusMm + mover.RadiusMm - 150;
+                int minD = b.RadiusMm + effUnitR - 200;
                 long minD2 = (long)minD * minD;
                 long ndx = nextX - b.Xmm, ndy = nextY - b.Ymm;
                 long nextD2 = ndx * ndx + ndy * ndy;
@@ -1244,8 +1336,8 @@ namespace LockstepKit.Playtest
             bool moved = TryCommitStep(u, u.Xmm + vx, u.Ymm + vy);
             if (!moved)
             {
-                // 결정론적 시계/반시계 접선 방향 (유닛 ID + 시간 기반 교대)
-                bool cw = ((u.Id + (tick / 20)) & 1) == 0;
+                // 결정론적 시계/반시계 접선 방향 (50틱 동안 일관 유지해 좌우 왕복 진동 방지)
+                bool cw = ((u.Id + (tick / 50)) & 1) == 0;
                 int sx1 = cw ? -vy : vy;
                 int sy1 = cw ? vx : -vx;
                 int sx2 = -sx1;
@@ -1281,11 +1373,53 @@ namespace LockstepKit.Playtest
                     u.NextRepathTick = 0;
                 }
             }
+
+            // ★ 순진전 거리 기반 진동/영구끼임 감지기 (좌우로 맴돌기만 하며 제자리에 묶인 경우 확실히 탈출!)
+            int netAnchorDist = Math.Abs(u.Xmm - u.ProgressAnchorXmm) + Math.Abs(u.Ymm - u.ProgressAnchorYmm);
+            if (netAnchorDist >= 1_400)
+            {
+                u.ProgressAnchorXmm = u.Xmm;
+                u.ProgressAnchorYmm = u.Ymm;
+                u.ProgressTicks = 0;
+            }
+            else
+            {
+                u.ProgressTicks++;
+                if (u.ProgressTicks == 24)
+                {
+                    // 1.2초 동안 1.4m 순진전 실패 → 직선 우회 중단 및 즉시 A* 재탐색
+                    u.Path.Clear();
+                    u.PathIndex = 0;
+                    u.NextRepathTick = 0;
+                }
+                else if (u.ProgressTicks >= 48)
+                {
+                    // 2.4초 이상 정체 → 동일 고도의 가장 가까운 개방 타일 방향으로 1스텝 탈출 정렬 + 재탐색
+                    int curTx = Clamp(u.Xmm / TerrainMap.TileSizeMm, 0, TerrainMap.Width - 1);
+                    int curTy = Clamp(u.Ymm / TerrainMap.TileSizeMm, 0, TerrainMap.Height - 1);
+                    int goalTx = Clamp(tx / TerrainMap.TileSizeMm, 0, TerrainMap.Width - 1);
+                    int goalTy = Clamp(ty / TerrainMap.TileSizeMm, 0, TerrainMap.Height - 1);
+                    var escapeTile = Terrain.FindNearestPassableTile(curTx, curTy, u.HeightLevel, goalTx, goalTy);
+                    int ex = escapeTile.X * TerrainMap.TileSizeMm + 500;
+                    int ey = escapeTile.Y * TerrainMap.TileSizeMm + 500;
+                    int edx = Clamp(ex - u.Xmm, -step, step);
+                    int edy = Clamp(ey - u.Ymm, -step, step);
+                    if (edx != 0 || edy != 0)
+                        TryCommitStep(u, u.Xmm + edx, u.Ymm + edy);
+
+                    u.Path.Clear();
+                    u.PathIndex = 0;
+                    u.NextRepathTick = 0;
+                    u.ProgressAnchorXmm = u.Xmm;
+                    u.ProgressAnchorYmm = u.Ymm;
+                    u.ProgressTicks = 16; // 탈출 직후 아군 분리 임시 완화 유지
+                }
+            }
             return false;
         }
 
         /// <summary>두 지점 사이를 정수 샘플링해 장애물·깊은 물·수직 절벽·건물이 없는지 빠르게 확인합니다.</summary>
-        private bool HasClearLine(int x0, int y0, int x1, int y1)
+        private bool HasClearLine(int x0, int y0, int x1, int y1, int moverRadiusMm = 0)
         {
             int dx = x1 - x0;
             int dy = y1 - y0;
@@ -1302,13 +1436,28 @@ namespace LockstepKit.Playtest
                 int py = y0 + dy * i / steps;
                 if (!Terrain.IsPassableAtMm(px, py)) return false;
 
+                // 중간 경로가 건물의 충돌 원에 걸치면 직선 스킵 금지 → A* 우회
+                if (moverRadiusMm > 0 && i < steps)
+                {
+                    for (int bIdx = 0; bIdx < _units.Count; bIdx++)
+                    {
+                        var b = _units[bIdx];
+                        if (b.Hp <= 0 || !IsBuilding(b.Kind)) continue;
+                        int blockR = b.RadiusMm + Math.Min(moverRadiusMm, 700) - 150;
+                        long bdx = px - b.Xmm, bdy = py - b.Ymm;
+                        if (bdx * bdx + bdy * bdy < (long)blockR * blockR)
+                            return false;
+                    }
+                }
+
                 int tx = Clamp(px / TerrainMap.TileSizeMm, 0, TerrainMap.Width - 1);
                 int ty = Clamp(py / TerrainMap.TileSizeMm, 0, TerrainMap.Height - 1);
                 if (tx != prevTx || ty != prevTy)
                 {
                     if (!Terrain.CanStepBetween(prevTx, prevTy, tx, ty)) return false;
                     if (tx != prevTx && ty != prevTy &&
-                        (!Terrain.CanStepBetween(prevTx, prevTy, tx, prevTy) || !Terrain.CanStepBetween(prevTx, prevTy, prevTx, ty)))
+                        (!Terrain.CanStepBetween(prevTx, prevTy, tx, prevTy) || !Terrain.CanStepBetween(tx, prevTy, tx, ty) ||
+                         !Terrain.CanStepBetween(prevTx, prevTy, prevTx, ty) || !Terrain.CanStepBetween(prevTx, ty, tx, ty)))
                         return false;
                     prevTx = tx;
                     prevTy = ty;
@@ -1332,6 +1481,9 @@ namespace LockstepKit.Playtest
         {
             // 사격 대기 중에도 적을 향해 차체/포신 회전
             TurnTowards(attacker, (long)target.Xmm - attacker.Xmm, (long)target.Ymm - attacker.Ymm);
+            attacker.ProgressTicks = 0;
+            attacker.ProgressAnchorXmm = attacker.Xmm;
+            attacker.ProgressAnchorYmm = attacker.Ymm;
 
             if (attacker.CooldownLeft > 0) return;
             attacker.CooldownLeft = attacker.AttackCooldownTicks;
@@ -1407,6 +1559,10 @@ namespace LockstepKit.Playtest
                     if (!aBldg && !bBldg && (aNoCol || IsWorkerIgnoringUnitCollision(b)))
                         continue;
 
+                    // 아군끼리 좁은 통로에서 정체(ProgressTicks >= 16) 중이면 일시 통과 허용해 교착 방지
+                    if (!aBldg && !bBldg && !IsEnemy(a.OwnerId, b.OwnerId) && (a.ProgressTicks >= 16 || b.ProgressTicks >= 16))
+                        continue;
+
                     int minDist = a.RadiusMm + b.RadiusMm;
                     int maxPush = 180;
                     // 아군 이동 부대끼리는 경사로·통로 병목 완화를 위해 부드러운 간격 적용
@@ -1430,7 +1586,7 @@ namespace LockstepKit.Playtest
                     {
                         int anx = Clamp(a.Xmm + px, 600, MapWidthMm - 600);
                         int any = Clamp(a.Ymm + py, 600, MapHeightMm - 600);
-                        if (Terrain.CanStepBetweenMm(a.Xmm, a.Ymm, anx, any))
+                        if (Terrain.CanStepBetweenMm(a.Xmm, a.Ymm, anx, any) && !IsBlockedByBuilding(a, anx, any))
                         {
                             a.Xmm = anx;
                             a.Ymm = any;
@@ -1442,7 +1598,7 @@ namespace LockstepKit.Playtest
                     {
                         int bnx = Clamp(b.Xmm - px, 600, MapWidthMm - 600);
                         int bny = Clamp(b.Ymm - py, 600, MapHeightMm - 600);
-                        if (Terrain.CanStepBetweenMm(b.Xmm, b.Ymm, bnx, bny))
+                        if (Terrain.CanStepBetweenMm(b.Xmm, b.Ymm, bnx, bny) && !IsBlockedByBuilding(b, bnx, bny))
                         {
                             b.Xmm = bnx;
                             b.Ymm = bny;
@@ -1542,6 +1698,9 @@ namespace LockstepKit.Playtest
                 w.Int("PathIdx", u.PathIndex);
                 w.Int("Repath", u.NextRepathTick);
                 w.Int("Stuck", u.StuckTicks);
+                w.Int("ProgX", u.ProgressAnchorXmm);
+                w.Int("ProgY", u.ProgressAnchorYmm);
+                w.Int("ProgT", u.ProgressTicks);
             }
         }
 
@@ -1571,6 +1730,7 @@ namespace LockstepKit.Playtest
 
             int count = r.Int();
             _units.Clear();
+            Terrain.ClearBuildingBlocks();
             for (int i = 0; i < count; i++)
             {
                 int id = r.Int();
@@ -1578,9 +1738,11 @@ namespace LockstepKit.Playtest
                 var kind = (UnitKind)r.Int();
                 int x = r.Int();
                 int y = r.Int();
-                var u = SpawnUnit(owner, kind, x, y);
+                var u = SpawnUnit(owner, kind, x, y, underConstruction: false, ejectOverlapping: false);
                 u.Id = id;
                 u.Hp = r.Int();
+                if (u.Hp <= 0 && IsBuilding(u.Kind))
+                    Terrain.SetBuildingBlocked(u.Xmm, u.Ymm, u.RadiusMm, false);
                 u.CooldownLeft = r.Int();
                 u.FacingDeg = r.Int();
                 u.PrevFacingDeg = u.FacingDeg;
@@ -1600,6 +1762,9 @@ namespace LockstepKit.Playtest
                 u.PathIndex = r.Int();
                 u.NextRepathTick = r.Int();
                 u.StuckTicks = r.Int();
+                u.ProgressAnchorXmm = r.Int();
+                u.ProgressAnchorYmm = r.Int();
+                u.ProgressTicks = r.Int();
             }
             _recentEffects.Clear();
             _recentWorkEffects.Clear();

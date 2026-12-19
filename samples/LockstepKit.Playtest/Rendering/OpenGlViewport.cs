@@ -33,20 +33,10 @@ namespace LockstepKit.Playtest.Rendering
         private IntPtr _hglrc;
         private bool _glReady;
 
-        private struct MergedStrip
-        {
-            public float X0, X1, Z0, Z1;
-            public float Height;
-        }
-
         private int _cachedTerrainRev = -1;
         private TerrainMap _lastTerrain;
-        private readonly List<MergedStrip> _lowGroundStrips = new List<MergedStrip>(128);
-        private readonly List<MergedStrip> _highGroundStrips = new List<MergedStrip>(128);
-        private readonly List<MergedStrip> _rampTiles = new List<MergedStrip>(256);
-        private readonly List<MergedStrip> _obstacleStrips = new List<MergedStrip>(128);
-        private readonly List<MergedStrip> _deepWaterStrips = new List<MergedStrip>(128);
-        private readonly List<MergedStrip> _shallowWaterStrips = new List<MergedStrip>(128);
+        private uint _terrainMeshList;
+        private uint _terrainGridList;
 
         // 3D 쿼터뷰 카메라 상태 (128x128 월드: 1.0 = 1000mm = 1m)
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -152,6 +142,12 @@ namespace LockstepKit.Playtest.Rendering
             _glReady = false;
             if (_hglrc != IntPtr.Zero)
             {
+                if (_hdc != IntPtr.Zero && GlNative.wglMakeCurrent(_hdc, _hglrc))
+                {
+                    if (_terrainMeshList != 0) { GlNative.glDeleteLists(_terrainMeshList, 1); _terrainMeshList = 0; }
+                    if (_terrainGridList != 0) { GlNative.glDeleteLists(_terrainGridList, 1); _terrainGridList = 0; }
+                }
+                _cachedTerrainRev = -1;
                 GlNative.wglMakeCurrent(IntPtr.Zero, IntPtr.Zero);
                 GlNative.wglDeleteContext(_hglrc);
                 _hglrc = IntPtr.Zero;
@@ -247,8 +243,8 @@ namespace LockstepKit.Playtest.Rendering
             float hitX, hitZ;
             if (_lastTerrain != null && dy < -1e-5f)
             {
-                float tTop = Math.Max(0f, (TerrainMap.Level2HeightM + 0.4f - ny) / dy);
-                float tBot = Math.Max(tTop, (TerrainMap.DeepWaterY - 0.1f - ny) / dy);
+                float tTop = Math.Max(0f, (6.4f - ny) / dy);
+                float tBot = Math.Max(tTop, (TerrainMap.DeepWaterY - 0.2f - ny) / dy);
                 bool found = false;
                 float prevT = tTop;
                 const int steps = 48;
@@ -396,75 +392,232 @@ namespace LockstepKit.Playtest.Rendering
         private void RebuildTerrainCache(TerrainMap terrain)
         {
             _cachedTerrainRev = terrain.Revision;
-            _lowGroundStrips.Clear();
-            _highGroundStrips.Clear();
-            _rampTiles.Clear();
-            _obstacleStrips.Clear();
-            _deepWaterStrips.Clear();
-            _shallowWaterStrips.Clear();
 
-            // 행·열 직사각형 병합(Greedy 2D rect merge)으로 16,384타일을 수십 개 3D 덩어리로 압축
-            MergePredicate(terrain, (x, y) => terrain.GetTile(x, y) == TileTerrain.Ground && terrain.GetHeight(x, y) <= 1, _lowGroundStrips, 0f);
-            MergePredicate(terrain, (x, y) => terrain.GetTile(x, y) == TileTerrain.Ground && terrain.GetHeight(x, y) >= 2, _highGroundStrips, TerrainMap.Level2HeightM);
-            MergePredicate(terrain, (x, y) => terrain.GetTile(x, y) == TileTerrain.Obstacle, _obstacleStrips, -1f);
-            MergePredicate(terrain, (x, y) => terrain.GetTile(x, y) == TileTerrain.DeepWater, _deepWaterStrips, TerrainMap.DeepWaterY);
-            MergePredicate(terrain, (x, y) => terrain.GetTile(x, y) == TileTerrain.ShallowWater, _shallowWaterStrips, TerrainMap.ShallowWaterY);
+            if (_terrainMeshList != 0) { GlNative.glDeleteLists(_terrainMeshList, 1); _terrainMeshList = 0; }
+            if (_terrainGridList != 0) { GlNative.glDeleteLists(_terrainGridList, 1); _terrainGridList = 0; }
 
-            // 경사로 타일은 고도별 계단식 경사 표현을 위해 개별/인접 타일 캐시
-            for (int y = 0; y < TerrainMap.Height; y++)
+            // 1) 각 1x1 타일을 4개 대칭 삼각형으로 분할하되, 타일 고유 재질 색 + 삼각형 플랫 법선으로
+            //    부드럽게 연결된 3D 경사면과 선명한 타일 경계를 동시에 구현 (Display List 1회 호출)
+            _terrainMeshList = GlNative.glGenLists(1);
+            GlNative.glNewList(_terrainMeshList, GlNative.GL_COMPILE);
+
+            GlNative.glBegin(GlNative.GL_TRIANGLES);
+            for (int z = 0; z < TerrainMap.Height; z++)
             {
                 for (int x = 0; x < TerrainMap.Width; x++)
                 {
-                    if (terrain.GetTile(x, y) != TileTerrain.Ramp) continue;
-                    _rampTiles.Add(new MergedStrip
-                    {
-                        X0 = x,
-                        X1 = x + 1,
-                        Z0 = y,
-                        Z1 = y + 1,
-                        Height = terrain.GetRampVisualHeightM(x, y)
-                    });
+                    var tile = terrain.GetTile(x, z);
+                    int lh = terrain.GetHeight(x, z);
+                    GetTileBaseColor(tile, lh, x, z, out float r, out float g, out float b, out float checker);
+
+                    float h00 = terrain.GetVertexHeightM(x, z);
+                    float h10 = terrain.GetVertexHeightM(x + 1, z);
+                    float h01 = terrain.GetVertexHeightM(x, z + 1);
+                    float h11 = terrain.GetVertexHeightM(x + 1, z + 1);
+
+                    float cx = x + 0.5f;
+                    float cz = z + 0.5f;
+                    float hC = (h00 + h10 + h01 + h11) * 0.25f;
+
+                    // 북쪽 삼각형 (00, C, 10) — CCW (+Y)
+                    EmitTileTri(x, h00, z, cx, hC, cz, x + 1, h10, z, tile, r, g, b, checker);
+                    // 동쪽 삼각형 (10, C, 11) — CCW (+Y)
+                    EmitTileTri(x + 1, h10, z, cx, hC, cz, x + 1, h11, z + 1, tile, r, g, b, checker);
+                    // 남쪽 삼각형 (11, C, 01) — CCW (+Y)
+                    EmitTileTri(x + 1, h11, z + 1, cx, hC, cz, x, h01, z + 1, tile, r, g, b, checker);
+                    // 서쪽 삼각형 (01, C, 00) — CCW (+Y)
+                    EmitTileTri(x, h01, z + 1, cx, hC, cz, x, h00, z, tile, r, g, b, checker);
                 }
+            }
+            GlNative.glEnd();
+
+            // 2) 지형 외곽 4면 디오라마 스커트 (Y = -2.4m 까지 자연스럽게 마감)
+            const float baseY = -2.4f;
+            GlNative.glBegin(GlNative.GL_QUADS);
+            GlNative.glColor3f(0.08f, 0.11f, 0.15f);
+            // 남쪽 (+Z)
+            GlNative.glNormal3f(0f, 0f, 1f);
+            for (int x = 0; x < TerrainMap.Width; x++)
+            {
+                float h0 = terrain.GetVertexHeightM(x, TerrainMap.Height);
+                float h1 = terrain.GetVertexHeightM(x + 1, TerrainMap.Height);
+                GlNative.glVertex3f(x, h0, TerrainMap.Height);
+                GlNative.glVertex3f(x, baseY, TerrainMap.Height);
+                GlNative.glVertex3f(x + 1, baseY, TerrainMap.Height);
+                GlNative.glVertex3f(x + 1, h1, TerrainMap.Height);
+            }
+            // 북쪽 (-Z)
+            GlNative.glNormal3f(0f, 0f, -1f);
+            for (int x = 0; x < TerrainMap.Width; x++)
+            {
+                float h0 = terrain.GetVertexHeightM(x, 0);
+                float h1 = terrain.GetVertexHeightM(x + 1, 0);
+                GlNative.glVertex3f(x + 1, h1, 0f);
+                GlNative.glVertex3f(x + 1, baseY, 0f);
+                GlNative.glVertex3f(x, baseY, 0f);
+                GlNative.glVertex3f(x, h0, 0f);
+            }
+            // 서쪽 (-X)
+            GlNative.glNormal3f(-1f, 0f, 0f);
+            for (int z = 0; z < TerrainMap.Height; z++)
+            {
+                float h0 = terrain.GetVertexHeightM(0, z);
+                float h1 = terrain.GetVertexHeightM(0, z + 1);
+                GlNative.glVertex3f(0f, h0, z);
+                GlNative.glVertex3f(0f, baseY, z);
+                GlNative.glVertex3f(0f, baseY, z + 1);
+                GlNative.glVertex3f(0f, h1, z + 1);
+            }
+            // 동쪽 (+X)
+            GlNative.glNormal3f(1f, 0f, 0f);
+            for (int z = 0; z < TerrainMap.Height; z++)
+            {
+                float h0 = terrain.GetVertexHeightM(TerrainMap.Width, z);
+                float h1 = terrain.GetVertexHeightM(TerrainMap.Width, z + 1);
+                GlNative.glVertex3f(TerrainMap.Width, h1, z + 1);
+                GlNative.glVertex3f(TerrainMap.Width, baseY, z + 1);
+                GlNative.glVertex3f(TerrainMap.Width, baseY, z);
+                GlNative.glVertex3f(TerrainMap.Width, h0, z);
+            }
+            GlNative.glEnd();
+            GlNative.glEndList();
+
+            // 3) 지형 밀착 8m 전술 섹터 격자 + 타일 타입/고도 경계선 Display List
+            _terrainGridList = GlNative.glGenLists(1);
+            GlNative.glNewList(_terrainGridList, GlNative.GL_COMPILE);
+
+            GlNative.glLineWidth(1f);
+            GlNative.glColor4f(0.32f, 0.46f, 0.58f, 0.28f);
+            GlNative.glBegin(GlNative.GL_LINES);
+            for (int x = 8; x < TerrainMap.Width; x += 8)
+            {
+                for (int z = 0; z < TerrainMap.Height; z++)
+                {
+                    float y0 = Math.Max(terrain.GetVertexHeightM(x, z), TerrainMap.WaterSurfaceY) + 0.045f;
+                    float y1 = Math.Max(terrain.GetVertexHeightM(x, z + 1), TerrainMap.WaterSurfaceY) + 0.045f;
+                    GlNative.glVertex3f(x, y0, z);
+                    GlNative.glVertex3f(x, y1, z + 1);
+                }
+            }
+            for (int z = 8; z < TerrainMap.Height; z += 8)
+            {
+                for (int x = 0; x < TerrainMap.Width; x++)
+                {
+                    float y0 = Math.Max(terrain.GetVertexHeightM(x, z), TerrainMap.WaterSurfaceY) + 0.045f;
+                    float y1 = Math.Max(terrain.GetVertexHeightM(x + 1, z), TerrainMap.WaterSurfaceY) + 0.045f;
+                    GlNative.glVertex3f(x, y0, z);
+                    GlNative.glVertex3f(x + 1, y1, z);
+                }
+            }
+            GlNative.glEnd();
+
+            // 논리 타일 경계 윤곽선 (지형 종류나 고도 레벨이 바뀌는 경계마다 선명하게 표시)
+            GlNative.glLineWidth(1.3f);
+            GlNative.glColor4f(0.05f, 0.08f, 0.11f, 0.52f);
+            GlNative.glBegin(GlNative.GL_LINES);
+            for (int z = 0; z < TerrainMap.Height; z++)
+            {
+                for (int x = 1; x < TerrainMap.Width; x++)
+                {
+                    if (terrain.GetTile(x - 1, z) != terrain.GetTile(x, z) ||
+                        terrain.GetHeight(x - 1, z) != terrain.GetHeight(x, z))
+                    {
+                        float y0 = Math.Max(terrain.GetVertexHeightM(x, z), TerrainMap.WaterSurfaceY) + 0.032f;
+                        float y1 = Math.Max(terrain.GetVertexHeightM(x, z + 1), TerrainMap.WaterSurfaceY) + 0.032f;
+                        GlNative.glVertex3f(x, y0, z);
+                        GlNative.glVertex3f(x, y1, z + 1);
+                    }
+                }
+            }
+            for (int z = 1; z < TerrainMap.Height; z++)
+            {
+                for (int x = 0; x < TerrainMap.Width; x++)
+                {
+                    if (terrain.GetTile(x, z - 1) != terrain.GetTile(x, z) ||
+                        terrain.GetHeight(x, z - 1) != terrain.GetHeight(x, z))
+                    {
+                        float y0 = Math.Max(terrain.GetVertexHeightM(x, z), TerrainMap.WaterSurfaceY) + 0.032f;
+                        float y1 = Math.Max(terrain.GetVertexHeightM(x + 1, z), TerrainMap.WaterSurfaceY) + 0.032f;
+                        GlNative.glVertex3f(x, y0, z);
+                        GlNative.glVertex3f(x + 1, y1, z);
+                    }
+                }
+            }
+            GlNative.glEnd();
+            GlNative.glEndList();
+        }
+
+        private static void GetTileBaseColor(TileTerrain tile, int heightLv, int x, int z, out float r, out float g, out float b, out float checker)
+        {
+            checker = ((x + z) & 1) == 0 ? 0.018f : -0.018f;
+            switch (tile)
+            {
+                case TileTerrain.Ramp:
+                    // 따뜻한 사암 경사로 (통행로 경계가 한눈에 들어오도록 선명한 대비)
+                    r = 0.56f + checker; g = 0.47f + checker; b = 0.30f + checker * 0.7f;
+                    break;
+                case TileTerrain.Obstacle:
+                    // 산악 화강암 바위
+                    r = 0.40f + checker * 0.8f; g = 0.43f + checker * 0.8f; b = 0.49f + checker * 0.8f;
+                    break;
+                case TileTerrain.ShallowWater:
+                    // 얕은 물 청록 모래바닥
+                    r = 0.13f + checker * 0.6f; g = 0.46f + checker * 0.6f; b = 0.56f + checker * 0.6f;
+                    break;
+                case TileTerrain.DeepWater:
+                    // 깊은 물 짙은 해저
+                    r = 0.04f + checker * 0.3f; g = 0.12f + checker * 0.3f; b = 0.28f + checker * 0.4f;
+                    break;
+                default:
+                    if (heightLv >= 2)
+                    {
+                        // Level 2 고지대 선명한 에메랄드 초원
+                        r = 0.22f + checker; g = 0.36f + checker; b = 0.25f + checker * 0.8f;
+                    }
+                    else
+                    {
+                        // Level 1 평지 짙은 전술 슬레이트
+                        r = 0.13f + checker; g = 0.20f + checker; b = 0.22f + checker * 0.8f;
+                    }
+                    break;
             }
         }
 
-        private static void MergePredicate(TerrainMap terrain, Func<int, int, bool> match, List<MergedStrip> output, float fixedHeight)
+        private static void EmitTileTri(
+            float x0, float y0, float z0,
+            float x1, float y1, float z1,
+            float x2, float y2, float z2,
+            TileTerrain tile, float r, float g, float b, float checker)
         {
-            var visited = new bool[TerrainMap.Width * TerrainMap.Height];
-            for (int y = 0; y < TerrainMap.Height; y++)
+            float ux = x1 - x0, uy = y1 - y0, uz = z1 - z0;
+            float vx = x2 - x0, vy = y2 - y0, vz = z2 - z0;
+            float nx = uy * vz - uz * vy;
+            float ny = uz * vx - ux * vz;
+            float nz = ux * vy - uy * vx;
+            float inv = 1f / Math.Max(1e-6f, (float)Math.Sqrt(nx * nx + ny * ny + nz * nz));
+            nx *= inv; ny *= inv; nz *= inv;
+
+            float tr = r, tg = g, tb = b;
+            if (tile == TileTerrain.Ground && ny < 0.78f)
             {
-                for (int x = 0; x < TerrainMap.Width; x++)
-                {
-                    int idx = y * TerrainMap.Width + x;
-                    if (visited[idx] || !match(x, y)) continue;
-
-                    int xEnd = x;
-                    while (xEnd + 1 < TerrainMap.Width &&
-                           !visited[y * TerrainMap.Width + xEnd + 1] &&
-                           match(xEnd + 1, y))
-                        xEnd++;
-
-                    int yEnd = y;
-                    while (yEnd + 1 < TerrainMap.Height)
-                    {
-                        bool rowOk = true;
-                        for (int cx = x; cx <= xEnd; cx++)
-                        {
-                            int nidx = (yEnd + 1) * TerrainMap.Width + cx;
-                            if (visited[nidx] || !match(cx, yEnd + 1)) { rowOk = false; break; }
-                        }
-                        if (!rowOk) break;
-                        yEnd++;
-                    }
-
-                    for (int cy = y; cy <= yEnd; cy++)
-                        for (int cx = x; cx <= xEnd; cx++)
-                            visited[cy * TerrainMap.Width + cx] = true;
-
-                    float h = fixedHeight < 0f ? (4.4f + ((x * 3 + y * 5) % 3) * 0.7f) : fixedHeight;
-                    output.Add(new MergedStrip { X0 = x, X1 = xEnd + 1, Z0 = y, Z1 = yEnd + 1, Height = h });
-                }
+                // 고지대·평지 사이 급경사 절벽 삼각형은 암벽 바위 색으로 선명하게 구분
+                tr = 0.29f + checker;
+                tg = 0.27f + checker;
+                tb = 0.25f + checker * 0.8f;
             }
+            else if (tile == TileTerrain.Obstacle && ny > 0.82f)
+            {
+                // 산악 봉우리 상단면은 밝은 화강암 능선 강조
+                tr = 0.58f + checker;
+                tg = 0.62f + checker;
+                tb = 0.68f + checker;
+            }
+
+            GlNative.glNormal3f(nx, ny, nz);
+            GlNative.glColor3f(tr, tg, tb);
+            GlNative.glVertex3f(x0, y0, z0);
+            GlNative.glVertex3f(x1, y1, z1);
+            GlNative.glVertex3f(x2, y2, z2);
         }
 
         private void DrawTerrain(TerrainMap terrain)
@@ -472,155 +625,95 @@ namespace LockstepKit.Playtest.Rendering
             float mw = PlaytestRtsSystem.MapWidthMm / 1000f;
             float mh = PlaytestRtsSystem.MapHeightMm / 1000f;
 
-            // 해저 기저면 (Y = -0.85m, 물 아래 깊이감 표현)
-            GlNative.glBegin(GlNative.GL_QUADS);
-            GlNative.glNormal3f(0f, 1f, 0f);
-            GlNative.glColor3f(0.03f, 0.06f, 0.11f);
-            GlNative.glVertex3f(0f, -0.85f, 0f);
-            GlNative.glVertex3f(mw, -0.85f, 0f);
-            GlNative.glVertex3f(mw, -0.85f, mh);
-            GlNative.glVertex3f(0f, -0.85f, mh);
-            GlNative.glEnd();
-
-            // 지면 두께감용 외곽 측면 받침대
-            GlNative.glColor3f(0.05f, 0.08f, 0.12f);
-            GlNative.glBegin(GlNative.GL_QUADS);
-            GlNative.glNormal3f(0f, 0f, 1f);
-            GlNative.glVertex3f(0f, -0.85f, mh); GlNative.glVertex3f(mw, -0.85f, mh);
-            GlNative.glVertex3f(mw, -2.4f, mh); GlNative.glVertex3f(0f, -2.4f, mh);
-            GlNative.glEnd();
-
             if (terrain != null)
             {
-                if (_cachedTerrainRev != terrain.Revision)
+                if (_cachedTerrainRev != terrain.Revision || _terrainMeshList == 0)
                     RebuildTerrainCache(terrain);
 
-                // 1) Level 1 평지 지반 (-0.85m ~ 0.0m): 물가 둑/해안 단차가 입체로 드러남
-                for (int i = 0; i < _lowGroundStrips.Count; i++)
-                {
-                    var s = _lowGroundStrips[i];
-                    DrawBoxTwoTone(
-                        (s.X0 + s.X1) * 0.5f, -0.85f, TerrainMap.Level1HeightM, (s.Z0 + s.Z1) * 0.5f,
-                        s.X1 - s.X0, s.Z1 - s.Z0,
-                        0.13f, 0.18f, 0.22f,
-                        0.09f, 0.12f, 0.16f);
-                }
+                // 1) 부드러운 삼각형 분할 3D 지형 메시 (단일 Display List 호출 · 조명 ON)
+                GlNative.glCallList(_terrainMeshList);
 
-                // 2) Level 2 고지대 언덕/요새 (0.0m ~ +1.9m): 선명한 고원 상판 + 암석 절벽 측면
-                for (int i = 0; i < _highGroundStrips.Count; i++)
-                {
-                    var s = _highGroundStrips[i];
-                    DrawBoxTwoTone(
-                        (s.X0 + s.X1) * 0.5f, -0.25f, TerrainMap.Level2HeightM, (s.Z0 + s.Z1) * 0.5f,
-                        s.X1 - s.X0, s.Z1 - s.Z0,
-                        0.22f, 0.30f, 0.28f,
-                        0.15f, 0.17f, 0.21f);
-                }
-
-                // 3) 경사로 (Ramp): 평지(0m) → 고지대(+1.9m)를 부드럽게 잇는 따뜻한 석재 계단 경사로
-                for (int i = 0; i < _rampTiles.Count; i++)
-                {
-                    var s = _rampTiles[i];
-                    float shade = 0.85f + 0.22f * (s.Height / TerrainMap.Level2HeightM);
-                    DrawBoxTwoTone(
-                        (s.X0 + s.X1) * 0.5f, -0.35f, s.Height, (s.Z0 + s.Z1) * 0.5f,
-                        1.02f, 1.02f,
-                        Math.Min(1f, 0.44f * shade), Math.Min(1f, 0.39f * shade), Math.Min(1f, 0.29f * shade),
-                        0.28f, 0.25f, 0.20f);
-                }
-
-                // 4) Level 3 산악 절벽 바위 장애물 (조명 ON)
-                for (int i = 0; i < _obstacleStrips.Count; i++)
-                {
-                    var s = _obstacleStrips[i];
-                    float cx = (s.X0 + s.X1) * 0.5f;
-                    float cz = (s.Z0 + s.Z1) * 0.5f;
-                    float sx = s.X1 - s.X0;
-                    float sz = s.Z1 - s.Z0;
-                    DrawBoxTwoTone(cx, -0.2f, s.Height, cz, sx, sz, 0.43f, 0.46f, 0.52f, 0.28f, 0.31f, 0.37f);
-                    DrawBox(cx, s.Height + 0.28f, cz, Math.Max(0.5f, sx - 0.8f), 0.56f, Math.Max(0.5f, sz - 0.8f), 0.55f, 0.58f, 0.64f);
-                }
-
-                // 5) 깊은 물(-0.55m) & 얕은 물(-0.15m) 움푹 파인 입체 수면 (비조명)
+                // 2) 반투명 출렁이는 연속 수면 (깊이 버퍼로 자연스러운 곡선 해안선 자동 클리핑!)
                 GlNative.glDisable(GlNative.GL_LIGHTING);
-                GlNative.glBegin(GlNative.GL_QUADS);
-                GlNative.glColor4f(0.04f, 0.14f, 0.33f, 0.96f);
-                for (int i = 0; i < _deepWaterStrips.Count; i++)
-                {
-                    var s = _deepWaterStrips[i];
-                    GlNative.glVertex3f(s.X0, TerrainMap.DeepWaterY, s.Z0);
-                    GlNative.glVertex3f(s.X1, TerrainMap.DeepWaterY, s.Z0);
-                    GlNative.glVertex3f(s.X1, TerrainMap.DeepWaterY, s.Z1);
-                    GlNative.glVertex3f(s.X0, TerrainMap.DeepWaterY, s.Z1);
-                }
+                DrawWaterSurface(terrain);
 
-                float shimmer = 0.03f * (float)Math.Sin(_animTime * 2.4f);
-                GlNative.glColor4f(0.11f + shimmer, 0.56f + shimmer, 0.70f + shimmer, 0.86f);
-                for (int i = 0; i < _shallowWaterStrips.Count; i++)
-                {
-                    var s = _shallowWaterStrips[i];
-                    GlNative.glVertex3f(s.X0, TerrainMap.ShallowWaterY, s.Z0);
-                    GlNative.glVertex3f(s.X1, TerrainMap.ShallowWaterY, s.Z0);
-                    GlNative.glVertex3f(s.X1, TerrainMap.ShallowWaterY, s.Z1);
-                    GlNative.glVertex3f(s.X0, TerrainMap.ShallowWaterY, s.Z1);
-                }
-                GlNative.glEnd();
+                // 3) 곡면 밀착 8m 전술 섹터 격자
+                GlNative.glCallList(_terrainGridList);
             }
             else
             {
                 GlNative.glDisable(GlNative.GL_LIGHTING);
+                GlNative.glBegin(GlNative.GL_QUADS);
+                GlNative.glColor3f(0.11f, 0.15f, 0.20f);
+                GlNative.glVertex3f(0f, 0f, 0f);
+                GlNative.glVertex3f(mw, 0f, 0f);
+                GlNative.glVertex3f(mw, 0f, mh);
+                GlNative.glVertex3f(0f, 0f, mh);
+                GlNative.glEnd();
             }
-
-            // 8m 전술 섹터 격자 (고도 추종 — 고지대·경사로·분지 위로 밀착 렌더링)
-            GlNative.glLineWidth(1f);
-            GlNative.glColor4f(0.28f, 0.39f, 0.50f, 0.32f);
-            GlNative.glBegin(GlNative.GL_LINES);
-            if (terrain != null)
-            {
-                for (float x = 8f; x < mw; x += 8f)
-                {
-                    for (float z = 0f; z < mh; z += 4f)
-                    {
-                        float y0 = terrain.GetVisualHeightM(x, z + 0.1f) + 0.04f;
-                        float y1 = terrain.GetVisualHeightM(x, Math.Min(mh - 0.1f, z + 3.9f)) + 0.04f;
-                        GlNative.glVertex3f(x, y0, z);
-                        GlNative.glVertex3f(x, y1, z + 4f);
-                    }
-                }
-                for (float z = 8f; z < mh; z += 8f)
-                {
-                    for (float x = 0f; x < mw; x += 4f)
-                    {
-                        float y0 = terrain.GetVisualHeightM(x + 0.1f, z) + 0.04f;
-                        float y1 = terrain.GetVisualHeightM(Math.Min(mw - 0.1f, x + 3.9f), z) + 0.04f;
-                        GlNative.glVertex3f(x, y0, z);
-                        GlNative.glVertex3f(x + 4f, y1, z);
-                    }
-                }
-            }
-            GlNative.glEnd();
 
             // 외곽 진영 강조 테두리
             GlNative.glLineWidth(2.4f);
             GlNative.glColor3f(BorderAccent.R / 255f, BorderAccent.G / 255f, BorderAccent.B / 255f);
             GlNative.glBegin(GlNative.GL_LINE_LOOP);
-            GlNative.glVertex3f(0f, 0.08f, 0f);
-            GlNative.glVertex3f(mw, 0.08f, 0f);
-            GlNative.glVertex3f(mw, 0.08f, mh);
-            GlNative.glVertex3f(0f, 0.08f, mh);
+            GlNative.glVertex3f(0f, 0.12f, 0f);
+            GlNative.glVertex3f(mw, 0.12f, 0f);
+            GlNative.glVertex3f(mw, 0.12f, mh);
+            GlNative.glVertex3f(0f, 0.12f, mh);
             GlNative.glEnd();
 
             GlNative.glEnable(GlNative.GL_LIGHTING);
+        }
+
+        /// <summary>얕은 물/깊은 물 타일에만 정확히 맞춰 그리는 반투명 수면(수평 런 병합으로 고속·선명한 해안 경계 유지).</summary>
+        private void DrawWaterSurface(TerrainMap terrain)
+        {
+            float baseWy = TerrainMap.WaterSurfaceY;
+            float t = _animTime * 2.1f;
+
+            GlNative.glDepthMask(false);
+            GlNative.glBegin(GlNative.GL_QUADS);
+            for (int z = 0; z < TerrainMap.Height; z++)
+            {
+                int x = 0;
+                while (x < TerrainMap.Width)
+                {
+                    var tile = terrain.GetTile(x, z);
+                    if (tile != TileTerrain.ShallowWater && tile != TileTerrain.DeepWater)
+                    {
+                        x++;
+                        continue;
+                    }
+
+                    int x0 = x;
+                    while (x < TerrainMap.Width && terrain.GetTile(x, z) == tile)
+                        x++;
+
+                    float shimmer = (float)Math.Sin((x0 + x) * 0.14f + z * 0.24f + t) * 0.025f;
+                    float wy = baseWy + shimmer * 0.45f;
+                    if (tile == TileTerrain.ShallowWater)
+                        GlNative.glColor4f(0.12f + shimmer, 0.62f + shimmer, 0.78f + shimmer, 0.52f);
+                    else
+                        GlNative.glColor4f(0.03f + shimmer * 0.4f, 0.15f + shimmer * 0.5f, 0.37f + shimmer * 0.5f, 0.84f);
+
+                    GlNative.glVertex3f(x0, wy, z);
+                    GlNative.glVertex3f(x, wy, z);
+                    GlNative.glVertex3f(x, wy, z + 1);
+                    GlNative.glVertex3f(x0, wy, z + 1);
+                }
+            }
+            GlNative.glEnd();
+            GlNative.glDepthMask(true);
         }
 
         private static void GetPlayerRgb(int ownerId, out float r, out float g, out float b)
         {
             switch (ownerId)
             {
-                case 1: r = 0.24f; g = 0.53f; b = 0.96f; break; // P1 파랑 (Team 0)
-                case 3: r = 0.06f; g = 0.78f; b = 0.88f; break; // P3 시안 (Team 0)
-                case 2: r = 0.93f; g = 0.27f; b = 0.27f; break; // P2 빨강 (Team 1)
-                default: r = 0.98f; g = 0.54f; b = 0.16f; break; // P4 주황 (Team 1)
+                case 1: r = 0.24f; g = 0.53f; b = 0.96f; break; // P1 파랑 (FFA)
+                case 2: r = 0.93f; g = 0.27f; b = 0.27f; break; // P2 빨강 (FFA)
+                case 3: r = 0.06f; g = 0.78f; b = 0.88f; break; // P3 시안 (FFA)
+                default: r = 0.98f; g = 0.54f; b = 0.16f; break; // P4 주황 (FFA)
             }
         }
 
@@ -673,7 +766,8 @@ namespace LockstepKit.Playtest.Rendering
             if (u.InShallowWater && !PlaytestRtsSystem.IsBuilding(u.Kind))
             {
                 float ripple = r * (1.2f + 0.35f * (float)((_animTime * 2.2f + u.Id * 0.3f) % 1.0));
-                DrawRing(x, groundY + 0.05f, z, ripple, 1.8f, 0.55f, 0.92f, 1.0f, 0.80f);
+                float rippleY = Math.Max(groundY + 0.05f, TerrainMap.WaterSurfaceY + 0.03f);
+                DrawRing(x, rippleY, z, ripple, 1.8f, 0.55f, 0.92f, 1.0f, 0.80f);
             }
             else if (u.HeightLevel >= 2 && !PlaytestRtsSystem.IsBuilding(u.Kind))
             {
@@ -1174,6 +1268,7 @@ namespace LockstepKit.Playtest.Rendering
         }
 
         private static float Lerp(int a, int b, float t) => a + (b - a) * t;
+        private static float LerpF(float a, float b, float t) => a + (b - a) * t;
 
         private static float LerpAngleDeg(int fromDeg, int toDeg, float t)
         {

@@ -871,9 +871,15 @@ namespace LockstepKit.Playtest
 
             if (rts.WinnerPlayerId != 0)
             {
-                string title = rts.ActivePlayerCount >= 4
-                    ? (rts.WinnerPlayerId == 1 ? "TEAM 0 (P1 파랑 + P3 시안) 승리!" : rts.WinnerPlayerId == 2 ? "TEAM 1 (P2 빨강 + P4 주황) 승리!" : "무승부!")
-                    : (rts.WinnerPlayerId == 1 ? "PLAYER 1 (파랑) 승리!" : rts.WinnerPlayerId == 2 ? "PLAYER 2 (빨강) 승리!" : "무승부!");
+                string title;
+                switch (rts.WinnerPlayerId)
+                {
+                    case 1: title = "PLAYER 1 (파랑) 최후 승리!"; break;
+                    case 2: title = "PLAYER 2 (빨강) 최후 승리!"; break;
+                    case 3: title = "PLAYER 3 (시안) 최후 승리!"; break;
+                    case 4: title = "PLAYER 4 (주황) 최후 승리!"; break;
+                    default: title = "무승부!"; break;
+                }
                 _lblBanner.Text = $"{title}   |   최종 틱: {CurrentTick}   |   Desync: {DesyncCount}   |   [리플레이] 검증 가능";
                 _lblBanner.ForeColor = Color.Gold;
                 _lblBanner.Visible = true;
@@ -887,10 +893,10 @@ namespace LockstepKit.Playtest
             {
                 string tag = _netSession.Mode == SessionMode.Replay
                     ? $"[REPLAY {_netSession.CurrentTick}/{_netSession.ReplayFinalTick}]"
-                    : $"[GL3D·P{_netSession.LocalPlayerId}(T{PlaytestRtsSystem.GetTeamId(_netSession.LocalPlayerId)})·T{_netSession.CurrentTick}]";
+                    : $"[FFA·P{_netSession.LocalPlayerId}·T{_netSession.CurrentTick}]";
                 string buildTag = _buildPlacementKind.HasValue ? $" ★건설:{_buildPlacementKind.Value}" : "";
                 _lblStatus.Text = rts.ActivePlayerCount >= 4
-                    ? $"{tag} T0:{rts.CountTeamUnits(0)}기 vs T1:{rts.CountTeamUnits(1)}기 | 자원:{rts.GetResource(_netSession.LocalPlayerId)} 일꾼:{rts.CountUnitsOfKind(_netSession.LocalPlayerId, UnitKind.Worker)} 병영:{rts.CountUnitsOfKind(_netSession.LocalPlayerId, UnitKind.Barracks, true)}{buildTag}"
+                    ? $"{tag} P1:{rts.CountUnits(1)} P2:{rts.CountUnits(2)} P3:{rts.CountUnits(3)} P4:{rts.CountUnits(4)} | 자원:{rts.GetResource(_netSession.LocalPlayerId)} 일꾼:{rts.CountUnitsOfKind(_netSession.LocalPlayerId, UnitKind.Worker)} 병영:{rts.CountUnitsOfKind(_netSession.LocalPlayerId, UnitKind.Barracks, true)}{buildTag}"
                     : $"{tag} P1:{rts.GetResource(1)}/{rts.CountUnits(1)}기 | P2:{rts.GetResource(2)}/{rts.CountUnits(2)}기{buildTag}";
 
                 if (_netSession.Mode == SessionMode.Replay)

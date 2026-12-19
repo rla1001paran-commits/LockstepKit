@@ -40,6 +40,7 @@ namespace LockstepKit.Playtest
         private readonly Dictionary<int, uint> _localHashes = new Dictionary<int, uint>();
         private readonly Dictionary<int, Dictionary<int, uint>> _remoteHashes = new Dictionary<int, Dictionary<int, uint>>();
         private readonly List<PeerLinkInfo> _linkBuf = new List<PeerLinkInfo>(4);
+        private readonly Dictionary<int, (int x, int y, int ticks)> _unitImmobileTracker = new Dictionary<int, (int x, int y, int ticks)>();
         private StreamWriter _tickCsv;
         private StreamWriter _syncLog;
         private bool _matchLoggedEnd;
@@ -235,14 +236,17 @@ namespace LockstepKit.Playtest
                 _recorder.RecordHash(tick, hash, null);
 
                 _tickCsv?.WriteLine(
-                    $"{tick},0x{hash:X8},{PingMs},{_rts.CountTeamUnits(0)},{_rts.CountTeamUnits(1)},{_rts.GetResource(1)},{_rts.GetResource(2)},{_rts.GetResource(3)},{_rts.GetResource(4)},{_rts.WinnerPlayerId}");
+                    $"{tick},0x{hash:X8},{PingMs},{_rts.CountUnits(1)},{_rts.CountUnits(2)},{_rts.CountUnits(3)},{_rts.CountUnits(4)},{_rts.GetResource(1)},{_rts.GetResource(2)},{_rts.GetResource(3)},{_rts.GetResource(4)},{_rts.WinnerPlayerId}");
                 if (tick % 20 == 0) _tickCsv?.Flush();
+
+                if (LocalPlayerId == 1 && _rts.WinnerPlayerId == 0)
+                    TrackStuckUnitsForLog(tick);
 
                 if (!_matchLoggedEnd && _rts.WinnerPlayerId != 0)
                 {
                     _matchLoggedEnd = true;
-                    string winTeam = _rts.WinnerPlayerId == 1 ? "Team0(P1+P3)" : (_rts.WinnerPlayerId == 2 ? "Team1(P2+P4)" : "Draw");
-                    WriteSyncLog($"MatchFinished tick={tick} winner={winTeam} finalHash=0x{hash:X8} verifiedChecks={VerifiedHashChecks} desyncs={DesyncCount}");
+                    string winText = _rts.WinnerPlayerId > 0 ? $"Player{_rts.WinnerPlayerId}" : "Draw";
+                    WriteSyncLog($"MatchFinished tick={tick} winner={winText} finalHash=0x{hash:X8} verifiedChecks={VerifiedHashChecks} desyncs={DesyncCount}");
                     _tickCsv?.Flush();
                 }
 
@@ -370,7 +374,7 @@ namespace LockstepKit.Playtest
                 _lockstep.SubmitInputForTick(t, Array.Empty<byte>());
 
             GameStarted = true;
-            ConnectionState = $"대전 중 (P{LocalPlayerId} · Team {PlaytestRtsSystem.GetTeamId(LocalPlayerId)} · UDP {_host}:{_port} · seed={MatchSeed})";
+            ConnectionState = $"1:1:1:1 개인전 (P{LocalPlayerId} · UDP {_host}:{_port} · seed={MatchSeed})";
             WriteSyncLog($"GameStart seed={MatchSeed} startTick={msg.StartTick} tickRate={msg.TickRate} inputDelay={msg.InputDelay} drivers=[{string.Join(",", drivers)}]");
         }
 
@@ -406,7 +410,7 @@ namespace LockstepKit.Playtest
                 SyncLogPath = Path.Combine(logDir, $"sync_{safeName}.log");
 
                 _tickCsv = new StreamWriter(TickCsvPath, false, new UTF8Encoding(false));
-                _tickCsv.WriteLine("tick,local_hash,ping_ms,team0_units,team1_units,p1_res,p2_res,p3_res,p4_res,winner");
+                _tickCsv.WriteLine("tick,local_hash,ping_ms,p1_units,p2_units,p3_units,p4_units,p1_res,p2_res,p3_res,p4_res,winner");
                 _tickCsv.Flush();
 
                 _syncLog = new StreamWriter(SyncLogPath, false, new UTF8Encoding(false)) { AutoFlush = true };
@@ -416,6 +420,48 @@ namespace LockstepKit.Playtest
             {
                 _tickCsv = null;
                 _syncLog = null;
+            }
+        }
+
+        private void TrackStuckUnitsForLog(int tick)
+        {
+            if (_syncLog == null) return;
+            var units = _rts.Units;
+            for (int i = 0; i < units.Count; i++)
+            {
+                var u = units[i];
+                if (u.Hp <= 0 || PlaytestRtsSystem.IsBuilding(u.Kind)) continue;
+                bool activeWork = u.GatherWorkTicks > 0 || u.CooldownLeft > 0;
+                if (activeWork)
+                {
+                    _unitImmobileTracker[u.Id] = (u.Xmm, u.Ymm, 0);
+                    continue;
+                }
+
+                if (!_unitImmobileTracker.TryGetValue(u.Id, out var st))
+                    st = (u.Xmm, u.Ymm, 0);
+
+                if (Math.Abs(u.Xmm - st.x) + Math.Abs(u.Ymm - st.y) >= 1_500)
+                {
+                    _unitImmobileTracker[u.Id] = (u.Xmm, u.Ymm, 0);
+                    continue;
+                }
+
+                int nt = st.ticks + 1;
+                _unitImmobileTracker[u.Id] = (st.x, st.y, nt);
+                if (nt == 140 || (nt > 140 && (nt - 140) % 200 == 0))
+                {
+                    int tx = u.Xmm / TerrainMap.TileSizeMm;
+                    int ty = u.Ymm / TerrainMap.TileSizeMm;
+                    var tile = _rts.Terrain.GetTile(tx, ty);
+                    string wp = (u.Path.Count > 0 && u.PathIndex < u.Path.Count)
+                        ? $"({u.Path[u.PathIndex].X},{u.Path[u.PathIndex].Y})[{u.PathIndex}/{u.Path.Count}]"
+                        : $"none({u.Path.Count})";
+                    WriteSyncLog(
+                        $"[STUCK_UNIT] tick={tick} id={u.Id} owner=P{u.OwnerId} kind={u.Kind} order={u.Order} " +
+                        $"pos=({u.Xmm},{u.Ymm}) tile=({tx},{ty},{tile},H={u.HeightLevel}) " +
+                        $"target=({u.TargetXmm},{u.TargetYmm}) wp={wp} stuck={u.StuckTicks} prog={u.ProgressTicks} immobile={nt}t");
+                }
             }
         }
 
@@ -652,8 +698,8 @@ namespace LockstepKit.Playtest
             int wavePhase = (playerId - 1) * 10;
             if ((tick + wavePhase) % 40 == 0)
             {
-                int refX = myBase != null ? myBase.Xmm : (PlaytestRtsSystem.GetTeamId(playerId) == 0 ? 16_000 : 112_000);
-                int refY = myBase != null ? myBase.Ymm : 64_000;
+                int refX = myBase != null ? myBase.Xmm : ((playerId == 1 || playerId == 3) ? 16_000 : 112_000);
+                int refY = myBase != null ? myBase.Ymm : (playerId <= 2 ? 16_000 : 112_000);
                 var enemyBase = _rts.FindNearestEnemyBase(playerId, refX, refY);
 
                 var idleSquad = new List<int>();
@@ -695,7 +741,7 @@ namespace LockstepKit.Playtest
                 }
                 else if (idleSquad.Count >= 2 || (idleSquad.Count >= 1 && (tick + wavePhase) % 80 == 0))
                 {
-                    bool pushEnemyBase = (enemyCenterUnits == 0 && myCenterUnits >= 10 && tick > 360 && enemyBase != null);
+                    bool pushEnemyBase = (enemyCenterUnits == 0 && myCenterUnits >= 8 && tick > 320 && enemyBase != null);
                     int tx = pushEnemyBase ? enemyBase.Xmm : cx + ((playerId % 2 == 0 ? 1 : -1) * 3_000);
                     int ty = pushEnemyBase ? enemyBase.Ymm : cy + ((playerId <= 2 ? -1 : 1) * 3_000);
                     _collector.SetSelectedUnits(idleSquad.ToArray());

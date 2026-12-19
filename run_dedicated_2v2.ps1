@@ -18,28 +18,28 @@ $logDir = Join-Path $root "Logs\match2v2_$stamp"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $serverLog = Join-Path $logDir 'server.log'
 
-Write-Host "[1/5] LockstepKit.DedicatedServer 기동 (2:2 4인 방, UDP port=$Port)..." -ForegroundColor Cyan
+Write-Host "[1/5] LockstepKit.DedicatedServer 기동 (1:1:1:1 4인 개인전 FFA, UDP port=$Port)..." -ForegroundColor Cyan
 $srv = Start-Process -FilePath $serverExe -ArgumentList "-port $Port -mastername Player1 -emptyexit 15 -logfile `"$serverLog`"" -PassThru -WindowStyle Hidden
 Start-Sleep -Milliseconds 700
 
 $extra = if ($Headless) { "--headless-net" } else { "" }
 
-Write-Host "[2/5] Client 1 (Player1 · Team 0 파랑 · 좌상단) 기동..." -ForegroundColor Blue
+Write-Host "[2/5] Client 1 (Player1 · 파랑 · 좌상단) 기동..." -ForegroundColor Blue
 $c1 = Start-Process -FilePath $clientExe -ArgumentList "--net 127.0.0.1:$Port --name Player1 --players 4 --aivsai --pos tl --speed $Speed --logdir `"$logDir`" $extra" -PassThru
 Start-Sleep -Milliseconds 250
 
-Write-Host "[3/5] Client 2 (Player2 · Team 1 빨강 · 우상단) 기동..." -ForegroundColor Red
+Write-Host "[3/5] Client 2 (Player2 · 빨강 · 우상단) 기동..." -ForegroundColor Red
 $c2 = Start-Process -FilePath $clientExe -ArgumentList "--net 127.0.0.1:$Port --name Player2 --players 4 --aivsai --pos tr --speed $Speed --logdir `"$logDir`" $extra" -PassThru
 Start-Sleep -Milliseconds 250
 
-Write-Host "[4/5] Client 3 (Player3 · Team 0 시안 · 좌하단) 기동..." -ForegroundColor Cyan
+Write-Host "[4/5] Client 3 (Player3 · 시안 · 좌하단) 기동..." -ForegroundColor Cyan
 $c3 = Start-Process -FilePath $clientExe -ArgumentList "--net 127.0.0.1:$Port --name Player3 --players 4 --aivsai --pos bl --speed $Speed --logdir `"$logDir`" $extra" -PassThru
 Start-Sleep -Milliseconds 250
 
-Write-Host "[5/5] Client 4 (Player4 · Team 1 주황 · 우하단) 기동..." -ForegroundColor Yellow
+Write-Host "[5/5] Client 4 (Player4 · 주황 · 우하단) 기동..." -ForegroundColor Yellow
 $c4 = Start-Process -FilePath $clientExe -ArgumentList "--net 127.0.0.1:$Port --name Player4 --players 4 --aivsai --pos br --speed $Speed --logdir `"$logDir`" $extra" -PassThru
 
-Write-Host "2:2 데디 서버 + 4클라 실행 완료! 로그 폴더: $logDir" -ForegroundColor Green
+Write-Host "1:1:1:1 FFA 데디 서버 + 4클라 실행 완료! 로그 폴더: $logDir" -ForegroundColor Green
 
 try {
     Wait-Process -Id $c1.Id, $c2.Id, $c3.Id, $c4.Id -ErrorAction SilentlyContinue

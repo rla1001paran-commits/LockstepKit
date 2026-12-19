@@ -45,6 +45,7 @@ namespace LockstepKit.Playtest.Rendering
         public const uint GL_POSITION = 0x1203;
         public const uint GL_FRONT_AND_BACK = 0x0408;
         public const uint GL_AMBIENT_AND_DIFFUSE = 0x1602;
+        public const uint GL_COMPILE = 0x1300;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct PIXELFORMATDESCRIPTOR
@@ -119,6 +120,12 @@ namespace LockstepKit.Playtest.Rendering
         [DllImport("opengl32.dll")] public static extern void glNormal3f(float nx, float ny, float nz);
         [DllImport("opengl32.dll")] public static extern void glVertex2f(float x, float y);
         [DllImport("opengl32.dll")] public static extern void glVertex3f(float x, float y, float z);
+
+        [DllImport("opengl32.dll")] public static extern uint glGenLists(int range);
+        [DllImport("opengl32.dll")] public static extern void glNewList(uint list, uint mode);
+        [DllImport("opengl32.dll")] public static extern void glEndList();
+        [DllImport("opengl32.dll")] public static extern void glCallList(uint list);
+        [DllImport("opengl32.dll")] public static extern void glDeleteLists(uint list, int range);
     }
 
     /// <summary>

@@ -22,6 +22,8 @@ namespace LockstepKit.Playtest
     {
         public const int Width = 128;
         public const int Height = 128;
+        public const int VertexWidth = Width + 1;
+        public const int VertexHeight = Height + 1;
         public const int TileSizeMm = 1000;
         public const int TotalTiles = Width * Height;
 
@@ -30,13 +32,16 @@ namespace LockstepKit.Playtest
         public const int DownhillSpeedPercent = 115;
 
         public const float Level1HeightM = 0.0f;
-        public const float Level2HeightM = 1.9f;
-        public const float ShallowWaterY = -0.15f;
-        public const float DeepWaterY = -0.55f;
+        public const float Level2HeightM = 2.15f;
+        public const float WaterSurfaceY = -0.16f;
+        public const float ShallowWaterY = -0.42f;
+        public const float DeepWaterY = -1.45f;
 
         private readonly TileTerrain[] _tiles = new TileTerrain[TotalTiles];
         private readonly byte[] _heights = new byte[TotalTiles]; // 0=물, 1=평지, 2=고지대, 3=암벽산
+        private readonly byte[] _buildingBlocked = new byte[TotalTiles]; // 건물 점유 참조 카운트 (A*·직선 우회용)
         private readonly float[] _rampVisualY = new float[TotalTiles]; // 렌더링 전용 경사로 보간 고도(m)
+        private readonly float[] _vertexHeights = new float[VertexWidth * VertexHeight]; // 렌더링 전용 129x129 연속 정점 높이맵(m)
 
         // A* 재사용 버퍼 + 정수 이진 최소 힙
         private readonly int[] _gScore = new int[TotalTiles];
@@ -84,19 +89,68 @@ namespace LockstepKit.Playtest
             return _tiles[ty * Width + tx];
         }
 
-        /// <summary>렌더링 전용 부드러운 3D 지면 높이(m). 시뮬레이션 계산에는 정수 GetHeight만 사용합니다.</summary>
+        public float GetVertexHeightM(int vx, int vz)
+        {
+            vx = Clamp(vx, 0, Width);
+            vz = Clamp(vz, 0, Height);
+            return _vertexHeights[vz * VertexWidth + vx];
+        }
+
+        /// <summary>
+        /// 렌더링 전용 연속 4-삼각형 보간 지면 높이(m). OpenGL 삼각형 메시와 100% 일치합니다.
+        /// (시뮬레이션 계산에는 절대 사용하지 않으며 정수 GetHeight만 사용합니다.)
+        /// </summary>
         public float GetVisualHeightM(float wx, float wz)
         {
-            int tx = Clamp((int)wx, 0, Width - 1);
-            int ty = Clamp((int)wz, 0, Height - 1);
-            int idx = ty * Width + tx;
-            var t = _tiles[idx];
-            if (t == TileTerrain.DeepWater) return DeepWaterY;
-            if (t == TileTerrain.ShallowWater) return ShallowWaterY;
-            if (t == TileTerrain.Ramp) return _rampVisualY[idx];
-            int h = _heights[idx];
-            if (h >= 2) return Level2HeightM;
-            return Level1HeightM;
+            if (wx < 0f) wx = 0f;
+            else if (wx > Width - 0.0001f) wx = Width - 0.0001f;
+            if (wz < 0f) wz = 0f;
+            else if (wz > Height - 0.0001f) wz = Height - 0.0001f;
+
+            int tx = (int)wx;
+            int ty = (int)wz;
+            float fx = wx - tx;
+            float fz = wz - ty;
+
+            int row0 = ty * VertexWidth + tx;
+            int row1 = (ty + 1) * VertexWidth + tx;
+            float h00 = _vertexHeights[row0];
+            float h10 = _vertexHeights[row0 + 1];
+            float h01 = _vertexHeights[row1];
+            float h11 = _vertexHeights[row1 + 1];
+            float hC = (h00 + h10 + h01 + h11) * 0.25f;
+
+            // 중앙 정점(0.5, 0.5) 기준 대칭 4-삼각형 정확 선형 보간
+            if (fz <= fx && fz <= 1f - fx)
+            {
+                // 북쪽 삼각형 (00, 10, C)
+                float u = fx - fz;
+                float v = 2f * fz;
+                return (1f - u - v) * h00 + u * h10 + v * hC;
+            }
+            if (fz >= fx && fz >= 1f - fx)
+            {
+                // 남쪽 삼각형 (01, 11, C)
+                float dfz = 1f - fz;
+                float u = fx - dfz;
+                float v = 2f * dfz;
+                return (1f - u - v) * h01 + u * h11 + v * hC;
+            }
+            if (fx > fz)
+            {
+                // 동쪽 삼각형 (10, 11, C)
+                float dfx = 1f - fx;
+                float u = fz - dfx;
+                float v = 2f * dfx;
+                return (1f - u - v) * h10 + u * h11 + v * hC;
+            }
+            else
+            {
+                // 서쪽 삼각형 (00, 01, C)
+                float u = fz - fx;
+                float v = 2f * fx;
+                return (1f - u - v) * h00 + u * h01 + v * hC;
+            }
         }
 
         public float GetRampVisualHeightM(int tx, int ty)
@@ -105,10 +159,60 @@ namespace LockstepKit.Playtest
             return _rampVisualY[ty * Width + tx];
         }
 
-        public bool IsPassable(int tx, int ty)
+        public void ClearBuildingBlocks()
+        {
+            Array.Clear(_buildingBlocked, 0, _buildingBlocked.Length);
+        }
+
+        /// <summary>건물 점유 타일을 A* 및 직선 경로에서 우회하도록 참조 카운트로 등록/해제합니다.</summary>
+        public void SetBuildingBlocked(int centerXmm, int centerYmm, int radiusMm, bool blocked)
+        {
+            int effR = Math.Max(600, radiusMm + 550);
+            long effR2 = (long)effR * effR;
+            int minTx = Clamp((centerXmm - effR) / TileSizeMm, 0, Width - 1);
+            int maxTx = Clamp((centerXmm + effR) / TileSizeMm, 0, Width - 1);
+            int minTy = Clamp((centerYmm - effR) / TileSizeMm, 0, Height - 1);
+            int maxTy = Clamp((centerYmm + effR) / TileSizeMm, 0, Height - 1);
+
+            for (int ty = minTy; ty <= maxTy; ty++)
+            {
+                long cy = ty * TileSizeMm + 500;
+                long dy = cy - centerYmm;
+                for (int tx = minTx; tx <= maxTx; tx++)
+                {
+                    long cx = tx * TileSizeMm + 500;
+                    long dx = cx - centerXmm;
+                    if (dx * dx + dy * dy > effR2) continue;
+
+                    int idx = ty * Width + tx;
+                    if (blocked)
+                    {
+                        if (_buildingBlocked[idx] < 255) _buildingBlocked[idx]++;
+                    }
+                    else
+                    {
+                        if (_buildingBlocked[idx] > 0) _buildingBlocked[idx]--;
+                    }
+                }
+            }
+        }
+
+        public bool IsBuildingBlocked(int tx, int ty)
+        {
+            if (tx < 0 || tx >= Width || ty < 0 || ty >= Height) return false;
+            return _buildingBlocked[ty * Width + tx] > 0;
+        }
+
+        public bool IsTerrainPassable(int tx, int ty)
         {
             var t = GetTile(tx, ty);
             return t == TileTerrain.Ground || t == TileTerrain.ShallowWater || t == TileTerrain.Ramp;
+        }
+
+        public bool IsPassable(int tx, int ty)
+        {
+            if (!IsTerrainPassable(tx, ty)) return false;
+            return _buildingBlocked[ty * Width + tx] == 0;
         }
 
         public bool IsPassableAtMm(int xMm, int yMm)
@@ -119,12 +223,11 @@ namespace LockstepKit.Playtest
         }
 
         /// <summary>
-        /// 두 인접 칸 사이를 이동할 수 있는가 (절벽 차단 규칙):
-        /// 평지(1)↔얕은물(0)은 자유 통과, 평지(1)↔고지대(2)는 둘 중 하나가 경사로(Ramp)일 때만 통과!
+        /// 두 인접 칸 사이를 지형(고도·절벽·경사로) 기준으로 이동할 수 있는지 검사합니다 (건물 점유 제외).
         /// </summary>
-        public bool CanStepBetween(int ax, int ay, int bx, int by)
+        public bool CanStepTerrainBetween(int ax, int ay, int bx, int by)
         {
-            if (!IsPassable(bx, by)) return false;
+            if (!IsTerrainPassable(bx, by)) return false;
             int ha = GetHeight(ax, ay);
             int hb = GetHeight(bx, by);
             if (ha == hb) return true;
@@ -139,19 +242,37 @@ namespace LockstepKit.Playtest
             return false;
         }
 
-        /// <summary>밀리미터 좌표 기준 이동 가능 여부 (절벽 통과 차단 + 대각선 코너 체크).</summary>
+        /// <summary>
+        /// 두 인접 칸 사이를 이동할 수 있는가 (절벽 + 건물 점유 차단 규칙):
+        /// 평지(1)↔얕은물(0)은 자유 통과, 평지(1)↔고지대(2)는 둘 중 하나가 경사로(Ramp)일 때만 통과!
+        /// </summary>
+        public bool CanStepBetween(int ax, int ay, int bx, int by)
+        {
+            if (!IsPassable(bx, by)) return false;
+            return CanStepTerrainBetween(ax, ay, bx, by);
+        }
+
+        /// <summary>밀리미터 좌표 기준 이동 가능 여부 (절벽·건물 차단 + 이미 겹친 유닛의 탈출 허용).</summary>
         public bool CanStepBetweenMm(int fromXmm, int fromYmm, int toXmm, int toYmm)
         {
-            if (!IsPassableAtMm(toXmm, toYmm)) return false;
+            if (toXmm < 500 || toXmm > Width * TileSizeMm - 500 || toYmm < 500 || toYmm > Height * TileSizeMm - 500)
+                return false;
             int ax = Clamp(fromXmm / TileSizeMm, 0, Width - 1);
             int ay = Clamp(fromYmm / TileSizeMm, 0, Height - 1);
             int bx = Clamp(toXmm / TileSizeMm, 0, Width - 1);
             int by = Clamp(toYmm / TileSizeMm, 0, Height - 1);
+            if (!IsTerrainPassable(bx, by)) return false;
+
+            bool fromBlocked = IsBuildingBlocked(ax, ay);
+            if (!fromBlocked && IsBuildingBlocked(bx, by)) return false;
             if (ax == bx && ay == by) return true;
-            if (!CanStepBetween(ax, ay, bx, by)) return false;
+            if (!CanStepTerrainBetween(ax, ay, bx, by)) return false;
             if (ax != bx && ay != by)
             {
-                if (!CanStepBetween(ax, ay, bx, ay) || !CanStepBetween(ax, ay, ax, by))
+                if (!CanStepTerrainBetween(ax, ay, bx, ay) || !CanStepTerrainBetween(bx, ay, bx, by) ||
+                    !CanStepTerrainBetween(ax, ay, ax, by) || !CanStepTerrainBetween(ax, by, bx, by))
+                    return false;
+                if (!fromBlocked && (IsBuildingBlocked(bx, ay) || IsBuildingBlocked(ax, by)))
                     return false;
             }
             return true;
@@ -194,6 +315,7 @@ namespace LockstepKit.Playtest
         /// </summary>
         public void BuildDefault2v2RiverMap()
         {
+            Array.Clear(_buildingBlocked, 0, _buildingBlocked.Length);
             for (int i = 0; i < TotalTiles; i++)
             {
                 _tiles[i] = TileTerrain.Ground;
@@ -278,7 +400,102 @@ namespace LockstepKit.Playtest
             FillRect(116, 83, 121, 87, TileTerrain.Obstacle, 3);
 
             ComputeRampVisualHeights();
+            BuildSmoothVertexHeights();
             Revision++;
+        }
+
+        private float GetRawTileVisualHeight(int tx, int ty)
+        {
+            tx = Clamp(tx, 0, Width - 1);
+            ty = Clamp(ty, 0, Height - 1);
+            int idx = ty * Width + tx;
+            var t = _tiles[idx];
+            if (t == TileTerrain.DeepWater) return DeepWaterY;
+            if (t == TileTerrain.ShallowWater) return ShallowWaterY;
+            if (t == TileTerrain.Ramp) return _rampVisualY[idx];
+            if (t == TileTerrain.Obstacle)
+            {
+                float crag = ((tx * 7 + ty * 13) % 5) * 0.34f;
+                return 4.55f + crag;
+            }
+            return _heights[idx] >= 2 ? Level2HeightM : Level1HeightM;
+        }
+
+        /// <summary>렌더링 전용: 129x129 정점 높이맵을 코너 평균 + 2패스 스무딩으로 생성해 자연스러운 곡면 지형을 만듭니다.</summary>
+        private void BuildSmoothVertexHeights()
+        {
+            var temp = new float[VertexWidth * VertexHeight];
+
+            // 1) 각 정점(vx, vz)에 접한 최대 4개 타일의 원시 고도 평균
+            for (int vz = 0; vz < VertexHeight; vz++)
+            {
+                for (int vx = 0; vx < VertexWidth; vx++)
+                {
+                    float sum = 0f;
+                    int cnt = 0;
+                    for (int dy = -1; dy <= 0; dy++)
+                    {
+                        int ty = vz + dy;
+                        if (ty < 0 || ty >= Height) continue;
+                        for (int dx = -1; dx <= 0; dx++)
+                        {
+                            int tx = vx + dx;
+                            if (tx < 0 || tx >= Width) continue;
+                            sum += GetRawTileVisualHeight(tx, ty);
+                            cnt++;
+                        }
+                    }
+                    _vertexHeights[vz * VertexWidth + vx] = cnt > 0 ? sum / cnt : 0f;
+                }
+            }
+
+            // 2) 1패스 선택적 스무딩 (경사로와 물가 경사만 부드럽게 연결, 평지·고지대·절벽 경계는 선명하게 유지)
+            for (int vz = 0; vz < VertexHeight; vz++)
+            {
+                for (int vx = 0; vx < VertexWidth; vx++)
+                {
+                    int vIdx = vz * VertexWidth + vx;
+                    float center = _vertexHeights[vIdx];
+
+                    bool touchesRamp = false;
+                    bool touchesWater = false;
+                    for (int dy = -1; dy <= 0; dy++)
+                    {
+                        int ty = Clamp(vz + dy, 0, Height - 1);
+                        for (int dx = -1; dx <= 0; dx++)
+                        {
+                            int tx = Clamp(vx + dx, 0, Width - 1);
+                            var t = _tiles[ty * Width + tx];
+                            if (t == TileTerrain.Ramp) touchesRamp = true;
+                            else if (t == TileTerrain.ShallowWater || t == TileTerrain.DeepWater) touchesWater = true;
+                        }
+                    }
+
+                    float blend = touchesRamp ? 0.55f : (touchesWater ? 0.25f : 0f);
+                    if (blend <= 0f)
+                    {
+                        temp[vIdx] = center;
+                        continue;
+                    }
+
+                    float wSum = 0f;
+                    float hSum = 0f;
+                    for (int oz = -1; oz <= 1; oz++)
+                    {
+                        int nz = Clamp(vz + oz, 0, Height);
+                        for (int ox = -1; ox <= 1; ox++)
+                        {
+                            int nx = Clamp(vx + ox, 0, Width);
+                            float w = (ox == 0 && oz == 0) ? 4f : ((ox == 0 || oz == 0) ? 2f : 1f);
+                            hSum += _vertexHeights[nz * VertexWidth + nx] * w;
+                            wSum += w;
+                        }
+                    }
+                    float blurred = hSum / wSum;
+                    temp[vIdx] = center + (blurred - center) * blend;
+                }
+            }
+            Array.Copy(temp, _vertexHeights, _vertexHeights.Length);
         }
 
         /// <summary>렌더링 전용: 각 경사로 타일이 평지(0m)에서 고지대(+1.9m)까지 부드럽게 계단식 상승하도록 고도 캐시 계산.</summary>
@@ -368,37 +585,74 @@ namespace LockstepKit.Playtest
             }
         }
 
-        public Int2 FindNearestPassableTile(int tx, int ty)
+        public Int2 FindNearestPassableTile(int tx, int ty, int preferredHeight = -1, int biasX = -1, int biasY = -1)
         {
             tx = Clamp(tx, 0, Width - 1);
             ty = Clamp(ty, 0, Height - 1);
             if (IsPassable(tx, ty)) return new Int2(tx, ty);
 
+            bool foundAny = false;
+            Int2 bestAny = new Int2(tx, ty);
+            int bestAnyBiasD2 = int.MaxValue;
+
             for (int r = 1; r <= 24; r++)
             {
+                bool foundPref = false;
+                Int2 bestPref = default;
+                int bestPrefBiasD2 = int.MaxValue;
+
                 for (int dy = -r; dy <= r; dy++)
                 {
                     for (int dx = -r; dx <= r; dx++)
                     {
                         if (Math.Abs(dx) != r && Math.Abs(dy) != r) continue;
                         int nx = tx + dx, ny = ty + dy;
-                        if (IsPassable(nx, ny)) return new Int2(nx, ny);
+                        if (!IsPassable(nx, ny)) continue;
+
+                        int bd2 = biasX >= 0
+                            ? (nx - biasX) * (nx - biasX) + (ny - biasY) * (ny - biasY)
+                            : dx * dx + dy * dy;
+
+                        if (preferredHeight >= 0 && GetHeight(nx, ny) == preferredHeight)
+                        {
+                            if (!foundPref || bd2 < bestPrefBiasD2 || (bd2 == bestPrefBiasD2 && (ny < bestPref.Y || (ny == bestPref.Y && nx < bestPref.X))))
+                            {
+                                foundPref = true;
+                                bestPref = new Int2(nx, ny);
+                                bestPrefBiasD2 = bd2;
+                            }
+                        }
+
+                        if (!foundAny || bd2 < bestAnyBiasD2 || (bd2 == bestAnyBiasD2 && (ny < bestAny.Y || (ny == bestAny.Y && nx < bestAny.X))))
+                        {
+                            foundAny = true;
+                            bestAny = new Int2(nx, ny);
+                            bestAnyBiasD2 = bd2;
+                        }
                     }
                 }
+
+                if (foundPref) return bestPref;
+                if (preferredHeight < 0 && foundAny) return bestAny;
             }
-            return new Int2(tx, ty);
+            return foundAny ? bestAny : new Int2(tx, ty);
         }
 
         /// <summary>
-        /// 고도·절벽·경사로를 준수하는 이진 최소 힙 기반 결정론적 8방향 A* 길찾기.
-        /// 수직 절벽은 우회하고 경사로(Ramp)를 통해서만 고지대로 오르내립니다.
+        /// 고도·절벽·경사로·건물 점유를 준수하는 이진 최소 힙 기반 결정론적 8방향 A* 길찾기.
+        /// 수직 절벽과 건물은 우회하고 경사로(Ramp)를 통해서만 고지대로 오르내립니다.
         /// </summary>
         public bool FindPath(int startXmm, int startYmm, int goalXmm, int goalYmm, List<Int2> outWaypoints)
         {
             outWaypoints.Clear();
 
-            var start = FindNearestPassableTile(startXmm / TileSizeMm, startYmm / TileSizeMm);
-            var goal = FindNearestPassableTile(goalXmm / TileSizeMm, goalYmm / TileSizeMm);
+            int rawSx = Clamp(startXmm / TileSizeMm, 0, Width - 1);
+            int rawSy = Clamp(startYmm / TileSizeMm, 0, Height - 1);
+            int rawGx = Clamp(goalXmm / TileSizeMm, 0, Width - 1);
+            int rawGy = Clamp(goalYmm / TileSizeMm, 0, Height - 1);
+
+            var start = FindNearestPassableTile(rawSx, rawSy, GetHeight(rawSx, rawSy), rawGx, rawGy);
+            var goal = FindNearestPassableTile(rawGx, rawGy, GetHeight(rawGx, rawGy), start.X, start.Y);
 
             if (start == goal)
             {
@@ -452,7 +706,8 @@ namespace LockstepKit.Playtest
                     if (!CanStepBetween(cx, cy, nx, ny)) continue;
 
                     bool diag = d >= 4;
-                    if (diag && (!CanStepBetween(cx, cy, cx + DirX[d], cy) || !CanStepBetween(cx, cy, cx, cy + DirY[d])))
+                    if (diag && (!CanStepBetween(cx, cy, nx, cy) || !CanStepBetween(nx, cy, nx, ny) ||
+                                 !CanStepBetween(cx, cy, cx, ny) || !CanStepBetween(cx, ny, nx, ny)))
                         continue;
 
                     int nIdx = ny * Width + nx;
