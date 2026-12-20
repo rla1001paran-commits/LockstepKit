@@ -414,7 +414,8 @@ namespace LockstepKit.Playtest
                 }
                 // 1틱 진행해 6기 모두 각 자원을 점유하게 한 뒤, 3번 자원의 채집 진행도를 가장 높게(최단 완료) 설정
                 w.UpdateTick(100);
-                occupiedWorkers[3].GatherWorkTicks = PlaytestRtsSystem.GatherDurationTicks - 4;
+                int gatherTicksA = rts.GetGatherDurationTicks(ResourceType.TypeA);
+                occupiedWorkers[3].GatherWorkTicks = gatherTicksA - 4;
                 for (int k = 0; k < 6; k++)
                 {
                     if (k != 3) occupiedWorkers[k].GatherWorkTicks = 2;
@@ -426,7 +427,7 @@ namespace LockstepKit.Playtest
 
                 bool sawWaiterAtEarliest = false;
                 bool waiterTookOver = false;
-                for (int t = 101; t < 220; t++)
+                for (int t = 101; t < 260; t++)
                 {
                     w.UpdateTick(t);
                     if (waiter.IsWaitingForResource && waiter.TargetResourceId == aNodes[3].Id)
@@ -473,12 +474,26 @@ namespace LockstepKit.Playtest
                     return 1;
                 }
 
-                // 규칙 8 검증: 본진에서 일꾼 추가 생산 가능
+                // 규칙 8 + 생산 속도/큐 검증: 본진 생산 요청 시 즉시 스폰이 아니라 생산 시간(60틱) 경과 후 완료되어야 함
                 int beforeWorkers = rts.CountUnitsOfKind(1, UnitKind.Worker);
+                int trainTicks = rts.GetUnitTrainTicks(UnitKind.Worker);
                 rts.IssueTrain(1, (int)UnitKind.Worker);
-                if (rts.CountUnitsOfKind(1, UnitKind.Worker) != beforeWorkers + 1)
+                if (rts.CountUnitsOfKind(1, UnitKind.Worker) != beforeWorkers || rts.CountQueuedUnits(1, UnitKind.Worker) != 1)
                 {
-                    Console.WriteLine("[FAIL] 규칙8 위반: 본진에서 일꾼 추가 생산 실패");
+                    Console.WriteLine($"[FAIL] 생산 큐 등록 실패: workers={rts.CountUnitsOfKind(1, UnitKind.Worker)}, queued={rts.CountQueuedUnits(1, UnitKind.Worker)}");
+                    return 1;
+                }
+                for (int t = 260; t < 260 + trainTicks - 1; t++)
+                    w.UpdateTick(t);
+                if (rts.CountUnitsOfKind(1, UnitKind.Worker) != beforeWorkers)
+                {
+                    Console.WriteLine("[FAIL] 생산 시간 만료 전에 유닛이 조기 스폰됨");
+                    return 1;
+                }
+                w.UpdateTick(260 + trainTicks - 1);
+                if (rts.CountUnitsOfKind(1, UnitKind.Worker) != beforeWorkers + 1 || rts.CountQueuedUnits(1, UnitKind.Worker) != 0)
+                {
+                    Console.WriteLine($"[FAIL] 생산 완료 스폰 실패: workers={rts.CountUnitsOfKind(1, UnitKind.Worker)} (expected {beforeWorkers + 1})");
                     return 1;
                 }
 

@@ -177,14 +177,12 @@ namespace LockstepKit.Playtest
                 }
             }
 
-            // ── 1) 경제·기술·멀티 건설 (1본진 1일꾼에서 시작해 단계적 확장) ──
+            // ── 1) 경제·기술·멀티 건설 (1본진 1일꾼에서 시작해 생산 큐를 고려한 단계적 확장) ──
+            int workersWithQueue = rts.CountUnitsOfKindIncludingQueued(playerId, UnitKind.Worker);
             int totalBases = myBases.Count;
             int totalBarracks = rts.CountUnitsOfKind(playerId, UnitKind.Barracks, completedOnly: false);
-            int readyBarracks = rts.CountUnitsOfKind(playerId, UnitKind.Barracks, completedOnly: true);
             int totalRanges = rts.CountUnitsOfKind(playerId, UnitKind.Range, completedOnly: false);
-            int readyRanges = rts.CountUnitsOfKind(playerId, UnitKind.Range, completedOnly: true);
             int totalFactories = rts.CountUnitsOfKind(playerId, UnitKind.Factory, completedOnly: false);
-            int readyFactories = rts.CountUnitsOfKind(playerId, UnitKind.Factory, completedOnly: true);
             int totalTurrets = rts.CountUnitsOfKind(playerId, UnitKind.Turret, completedOnly: false);
 
             int targetWorkers = Math.Min(PlaytestRtsSystem.MaxWorkersPerPlayer, Math.Max(8, totalBases * 8));
@@ -197,15 +195,15 @@ namespace LockstepKit.Playtest
             PlaytestRtsSystem.GetUnitCost(UnitKind.Turret, out int turA, out int turB);
             PlaytestRtsSystem.GetUnitCost(UnitKind.Base, out int expA, out int expB);
 
-            // 초반 일꾼 최우선 확보 (4기까지 즉시 충원)
-            if (readyBases.Count > 0 && workers < 4 && resA >= wA && resB >= wB)
+            // 초반 일꾼 최우선 확보 (대기열 포함 4기까지 본진당 최대 2큐로 충원)
+            if (workersWithQueue < 4 && resA >= wA && resB >= wB && rts.HasProducerWithCapacity(playerId, UnitKind.Base, maxQueue: 2))
             {
                 sink.Train(UnitKind.Worker);
                 resA -= wA; resB -= wB;
                 builtOrTrainedMacro = true;
             }
             // 1차 병영 (생체 보병 생산 건물)
-            else if (primaryBase != null && totalBarracks == 0 && workers >= 4 && resA >= bksA && resB >= bksB)
+            else if (primaryBase != null && totalBarracks == 0 && workersWithQueue >= 4 && resA >= bksA && resB >= bksB)
             {
                 if (TryFindBuildSpot(rts, primaryBase, UnitKind.Barracks, out int bx, out int by))
                 {
@@ -214,8 +212,8 @@ namespace LockstepKit.Playtest
                     builtOrTrainedMacro = true;
                 }
             }
-            // 2단계 일꾼 증원 (7기까지)
-            else if (readyBases.Count > 0 && workers < 7 && resA >= wA && resB >= wB)
+            // 2단계 일꾼 증원 (대기열 포함 7기까지)
+            else if (workersWithQueue < 7 && resA >= wA && resB >= wB && rts.HasProducerWithCapacity(playerId, UnitKind.Base, maxQueue: 2))
             {
                 sink.Train(UnitKind.Worker);
                 resA -= wA; resB -= wB;
@@ -294,15 +292,16 @@ namespace LockstepKit.Playtest
                 }
             }
 
-            // 멀티 포함 목표 일꾼 수까지 지속 충원
-            if (!builtOrTrainedMacro && readyBases.Count > 0 && workers < targetWorkers && resA >= wA && resB >= wB && tick % 30 == 0)
+            // 멀티 포함 목표 일꾼 수까지 지속 충원 (생산 큐 반영)
+            if (!builtOrTrainedMacro && workersWithQueue < targetWorkers && resA >= wA && resB >= wB &&
+                rts.HasProducerWithCapacity(playerId, UnitKind.Base, maxQueue: 2) && tick % 30 == 0)
             {
                 sink.Train(UnitKind.Worker);
                 resA -= wA; resB -= wB;
             }
 
-            // ── 2) 전용 생산 건물에서 생체(A비중) + 기계(B비중) 병력 생산 ──
-            if (rts.CountUnits(playerId) < PlaytestRtsSystem.MaxUnitsPerPlayer - 2)
+            // ── 2) 전용 생산 건물에서 생체(A비중) + 기계(B비중) 병력 생산 (생산 큐 고려) ──
+            if (rts.CountUnitsIncludingQueued(playerId) < PlaytestRtsSystem.MaxUnitsPerPlayer - 2)
             {
                 UnitKind[] cycle;
                 switch (playerId)
@@ -313,19 +312,16 @@ namespace LockstepKit.Playtest
                     default: cycle = new[] { UnitKind.Heavy, UnitKind.Infantry, UnitKind.Ranger, UnitKind.Heavy, UnitKind.Infantry }; break;
                 }
 
-                // 멀티 확장 준비 중이면 A자원을 약간 아낌 (병력이 4기 이상일 때)
                 int combatCount = rts.CountUnits(playerId) - workers;
-                bool savingForExpansion = totalBases < 2 && workers >= 7 && totalBarracks >= 1 && tick >= 260 && combatCount >= 4 && resA < expA;
+                bool savingForExpansion = totalBases < 2 && workersWithQueue >= 7 && totalBarracks >= 1 && tick >= 350 && combatCount >= 4 && resA < expA;
 
                 if (!savingForExpansion)
                 {
                     for (int attempt = 0; attempt < 3; attempt++)
                     {
                         var want = cycle[(trainIndex + attempt) % cycle.Length];
-                        bool hasProducer = (want == UnitKind.Infantry && readyBarracks > 0)
-                                        || (want == UnitKind.Ranger && readyRanges > 0)
-                                        || (want == UnitKind.Heavy && readyFactories > 0);
-                        if (!hasProducer) continue;
+                        var prodKind = PlaytestRtsSystem.GetProducerBuilding(want);
+                        if (!rts.HasProducerWithCapacity(playerId, prodKind, maxQueue: 2)) continue;
 
                         PlaytestRtsSystem.GetUnitCost(want, out int cA, out int cB);
                         if (resA >= cA && resB >= cB)

@@ -117,15 +117,15 @@ namespace LockstepKit.Playtest
                 Padding = new Padding(0, 3, 0, 0)
             };
 
-            var btnWorker = MakeButton("4:일꾼(40A)", Color.FromArgb(202, 138, 4), () => IssueTrain(UnitKind.Worker));
+            var btnWorker = MakeButton("4:일꾼(40A·3s)", Color.FromArgb(202, 138, 4), () => IssueTrain(UnitKind.Worker));
             var btnBase = MakeButton("N:멀티본진(280A)", Color.FromArgb(30, 64, 175), () => EnterBuildMode(UnitKind.Base));
             var btnBks = MakeButton("B:병영(100A)", Color.FromArgb(15, 118, 110), () => EnterBuildMode(UnitKind.Barracks));
             var btnRngB = MakeButton("R:사격장(110A/20B)", Color.FromArgb(14, 116, 144), () => EnterBuildMode(UnitKind.Range));
             var btnFac = MakeButton("G:공장(110A/60B)", Color.FromArgb(109, 40, 217), () => EnterBuildMode(UnitKind.Factory));
             var btnTur = MakeButton("T:포탑(70A/30B)", Color.FromArgb(180, 83, 9), () => EnterBuildMode(UnitKind.Turret));
-            var btnInf = MakeButton("1:보병(50A)", Color.FromArgb(37, 99, 235), () => IssueTrain(UnitKind.Infantry));
-            var btnRng = MakeButton("2:원거리(65A/20B)", Color.FromArgb(8, 145, 178), () => IssueTrain(UnitKind.Ranger));
-            var btnHvy = MakeButton("3:전차(50A/100B)", Color.FromArgb(124, 58, 237), () => IssueTrain(UnitKind.Heavy));
+            var btnInf = MakeButton("1:보병(50A·2.5s)", Color.FromArgb(37, 99, 235), () => IssueTrain(UnitKind.Infantry));
+            var btnRng = MakeButton("2:원거리(65A/20B·3.3s)", Color.FromArgb(8, 145, 178), () => IssueTrain(UnitKind.Ranger));
+            var btnHvy = MakeButton("3:전차(50A/100B·5s)", Color.FromArgb(124, 58, 237), () => IssueTrain(UnitKind.Heavy));
             var btnHeal = MakeButton("H:회복(40A)", Color.FromArgb(22, 163, 74), IssueHealSelected);
             var btnCamReset = MakeButton("C:카메라", Color.FromArgb(71, 85, 105), () => _glView.ResetCamera());
             _btnFlowDebug = MakeButton("V:FF표시:OFF", Color.FromArgb(51, 65, 85), ToggleFlowFieldDebug);
@@ -911,9 +911,10 @@ namespace LockstepKit.Playtest
                     : $"[FFA·P{_netSession.LocalPlayerId}·T{_netSession.CurrentTick}]";
                 string buildTag = _buildPlacementKind.HasValue ? $" ★건설:{_buildPlacementKind.Value}" : "";
                 int lp = _netSession.LocalPlayerId;
+                int queued = rts.CountQueuedUnits(lp);
                 _lblStatus.Text = rts.ActivePlayerCount >= 4
-                    ? $"{tag} P1:{rts.CountUnits(1)} P2:{rts.CountUnits(2)} P3:{rts.CountUnits(3)} P4:{rts.CountUnits(4)} | A:{rts.GetResourceA(lp)} B:{rts.GetResourceB(lp)} | 본진:{rts.CountUnitsOfKind(lp, UnitKind.Base)} 일꾼:{rts.CountUnitsOfKind(lp, UnitKind.Worker)} 병/사/공:{rts.CountUnitsOfKind(lp, UnitKind.Barracks, true)}/{rts.CountUnitsOfKind(lp, UnitKind.Range, true)}/{rts.CountUnitsOfKind(lp, UnitKind.Factory, true)}{buildTag}"
-                    : $"{tag} P1(A:{rts.GetResourceA(1)} B:{rts.GetResourceB(1)}/{rts.CountUnits(1)}기) | P2(A:{rts.GetResourceA(2)} B:{rts.GetResourceB(2)}/{rts.CountUnits(2)}기){buildTag}";
+                    ? $"{tag} P1:{rts.CountUnits(1)} P2:{rts.CountUnits(2)} P3:{rts.CountUnits(3)} P4:{rts.CountUnits(4)} | A:{rts.GetResourceA(lp)} B:{rts.GetResourceB(lp)} | 본진:{rts.CountUnitsOfKind(lp, UnitKind.Base)} 일꾼:{rts.CountUnitsOfKind(lp, UnitKind.Worker)} 큐:{queued} 병/사/공:{rts.CountUnitsOfKind(lp, UnitKind.Barracks, true)}/{rts.CountUnitsOfKind(lp, UnitKind.Range, true)}/{rts.CountUnitsOfKind(lp, UnitKind.Factory, true)}{buildTag}"
+                    : $"{tag} P1(A:{rts.GetResourceA(1)} B:{rts.GetResourceB(1)}/{rts.CountUnits(1)}기+{rts.CountQueuedUnits(1)}큐) | P2(A:{rts.GetResourceA(2)} B:{rts.GetResourceB(2)}/{rts.CountUnits(2)}기+{rts.CountQueuedUnits(2)}큐){buildTag}";
 
                 if (_netSession.Mode == SessionMode.Replay)
                 {

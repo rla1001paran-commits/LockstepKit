@@ -53,9 +53,17 @@ namespace LockstepKit.Playtest
         public const int HealCostA = 40;
         public const int HealCostB = 0;
         public const int HealAmount = 35;
-        public const int GatherDurationTicks = 20;
+        public const int GatherDurationTypeATicks = 40; // A타입(생체/미네랄) 기본 채집시간: 2.0초 (20Hz)
+        public const int GatherDurationTypeBTicks = 48; // B타입(기계/에너지코어) 기본 채집시간: 2.4초 (20Hz)
+        public const int GatherDurationTicks = GatherDurationTypeATicks;
+        public const int MaxTrainQueue = 5;             // 생산 건물당 최대 대기열
         public const int MaxUnitsPerPlayer = 64;
         public const int MaxWorkersPerPlayer = 24;
+
+        /// <summary>일꾼 채집 속도 배율(%, 100=기본, 200=2배 빠름). 100% 정수 결정론.</summary>
+        public int GatherSpeedPercent { get; set; } = 100;
+        /// <summary>유닛 생산 속도 배율(%, 100=기본, 200=2배 빠름). 100% 정수 결정론.</summary>
+        public int ProductionSpeedPercent { get; set; } = 100;
 
         public readonly struct ExpansionSite
         {
@@ -111,16 +119,20 @@ namespace LockstepKit.Playtest
             public int TargetYmm;
             public int TargetUnitId;
 
-            // 경제·건설 상태 (결정론)
+            // 경제·건설·생산 큐 상태 (결정론)
             public int CarryAmount;
             public ResourceType CarryType;
             public ResourceType DesiredResourceType;
             public int TargetResourceId;
             public int GatherWorkTicks;
+            public int GatherTotalTicks;
             public bool IsWaitingForResource;
             public bool IsUnderConstruction;
             public int BuildProgress;
             public int BuildTotalTicks;
+            public List<UnitKind> TrainQueue = new List<UnitKind>(MaxTrainQueue);
+            public int TrainProgress;
+            public int TrainTotalTicks;
 
             // 지형·고도·길찾기(하이브리드 FlowField + A*) 상태 (결정론)
             public bool InShallowWater;
@@ -254,6 +266,69 @@ namespace LockstepKit.Playtest
                     c++;
             }
             return c;
+        }
+
+        public int CountQueuedUnits(int playerId, UnitKind? filterKind = null)
+        {
+            int c = 0;
+            for (int i = 0; i < _units.Count; i++)
+            {
+                var u = _units[i];
+                if (u.Hp <= 0 || u.OwnerId != playerId || u.IsUnderConstruction || u.TrainQueue.Count == 0) continue;
+                if (!filterKind.HasValue)
+                {
+                    c += u.TrainQueue.Count;
+                }
+                else
+                {
+                    for (int q = 0; q < u.TrainQueue.Count; q++)
+                        if (u.TrainQueue[q] == filterKind.Value) c++;
+                }
+            }
+            return c;
+        }
+
+        public int CountUnitsIncludingQueued(int playerId) => CountUnits(playerId) + CountQueuedUnits(playerId);
+
+        public int CountUnitsOfKindIncludingQueued(int playerId, UnitKind kind)
+            => CountUnitsOfKind(playerId, kind) + CountQueuedUnits(playerId, kind);
+
+        /// <summary>지정 생산 건물 중 현재 생산 큐에 여유가 있는(대기열 &lt; maxQueue) 완공 건물이 있는지 확인합니다.</summary>
+        public bool HasProducerWithCapacity(int playerId, UnitKind producerKind, int maxQueue = MaxTrainQueue)
+        {
+            for (int i = 0; i < _units.Count; i++)
+            {
+                var u = _units[i];
+                if (u.OwnerId == playerId && u.Hp > 0 && u.Kind == producerKind && !u.IsUnderConstruction && u.TrainQueue.Count < maxQueue)
+                    return true;
+            }
+            return false;
+        }
+
+        public int GetGatherDurationTicks(ResourceType type)
+        {
+            int baseTicks = type == ResourceType.TypeB ? GatherDurationTypeBTicks : GatherDurationTypeATicks;
+            int pct = GatherSpeedPercent < 10 ? 10 : GatherSpeedPercent;
+            return Math.Max(5, baseTicks * 100 / pct);
+        }
+
+        public static int GetBaseUnitTrainTicks(UnitKind kind)
+        {
+            switch (kind)
+            {
+                case UnitKind.Worker:   return 60;  // 3.0초
+                case UnitKind.Infantry: return 50;  // 2.5초
+                case UnitKind.Ranger:   return 65;  // 3.25초
+                case UnitKind.Heavy:    return 100; // 5.0초 (대형 기계 전차)
+                default:                return 50;
+            }
+        }
+
+        public int GetUnitTrainTicks(UnitKind kind)
+        {
+            int baseTicks = GetBaseUnitTrainTicks(kind);
+            int pct = ProductionSpeedPercent < 10 ? 10 : ProductionSpeedPercent;
+            return Math.Max(5, baseTicks * 100 / pct);
         }
 
         public int CountWorkersByResourceType(int playerId, ResourceType type)
@@ -674,7 +749,8 @@ namespace LockstepKit.Playtest
             if (node == null || node.OccupiedByUnitId < 0) return 0;
             var occ = FindUnit(node.OccupiedByUnitId);
             if (occ == null || occ.Hp <= 0) return 0;
-            int rem = GatherDurationTicks - occ.GatherWorkTicks;
+            int total = GetGatherDurationTicks(node.Type);
+            int rem = total - occ.GatherWorkTicks;
             return rem < 1 ? 1 : rem;
         }
 
@@ -1199,22 +1275,53 @@ namespace LockstepKit.Playtest
 
             GetUnitCost(kind, out int costA, out int costB);
             if (!CanAfford(playerId, costA, costB)) return;
-            if (CountUnits(playerId) >= MaxUnitsPerPlayer) return;
-            if (kind == UnitKind.Worker && CountUnitsOfKind(playerId, UnitKind.Worker) >= MaxWorkersPerPlayer) return;
+            if (CountUnitsIncludingQueued(playerId) >= MaxUnitsPerPlayer) return;
+            if (kind == UnitKind.Worker && CountUnitsOfKindIncludingQueued(playerId, UnitKind.Worker) >= MaxWorkersPerPlayer) return;
 
-            // 규칙 5·8: 각 유닛은 전용 완공 생산 건물(Base/Barracks/Range/Factory)에서만 생산
+            // 규칙 5·8: 전용 완공 생산 건물 중 대기열이 가장 짧은 건물을 결정론적으로 선택해 생산 큐에 등록
             UnitKind producerKind = GetProducerBuilding(kind);
-            var producers = new List<UnitState>(8);
+            UnitState bestProducer = null;
+            int bestQueueLen = int.MaxValue;
+            int bestRemTicks = int.MaxValue;
+
             for (int i = 0; i < _units.Count; i++)
             {
                 var u = _units[i];
-                if (u.OwnerId == playerId && u.Hp > 0 && u.Kind == producerKind && !u.IsUnderConstruction)
-                    producers.Add(u);
-            }
-            if (producers.Count == 0) return;
+                if (u.OwnerId != playerId || u.Hp <= 0 || u.Kind != producerKind || u.IsUnderConstruction) continue;
+                if (u.TrainQueue.Count >= MaxTrainQueue) continue;
 
-            UnitState spawner = producers[(_trainSpawnCursor++) % producers.Count];
+                int qLen = u.TrainQueue.Count;
+                int rem = qLen > 0 ? Math.Max(0, u.TrainTotalTicks - u.TrainProgress) : 0;
+                if (qLen < bestQueueLen ||
+                    (qLen == bestQueueLen && (rem < bestRemTicks || (rem == bestRemTicks && bestProducer != null && u.Id < bestProducer.Id))))
+                {
+                    bestQueueLen = qLen;
+                    bestRemTicks = rem;
+                    bestProducer = u;
+                }
+            }
+            if (bestProducer == null) return;
+
             SpendResources(playerId, costA, costB);
+            bestProducer.TrainQueue.Add(kind);
+            if (bestProducer.TrainQueue.Count == 1)
+            {
+                bestProducer.TrainProgress = 0;
+                bestProducer.TrainTotalTicks = GetUnitTrainTicks(kind);
+            }
+        }
+
+        private void UpdateBuildingProduction(UnitState spawner)
+        {
+            if (spawner.TrainQueue.Count == 0) return;
+            if (spawner.TrainTotalTicks <= 0)
+                spawner.TrainTotalTicks = GetUnitTrainTicks(spawner.TrainQueue[0]);
+
+            spawner.TrainProgress++;
+            if (spawner.TrainProgress < spawner.TrainTotalTicks) return;
+
+            var kind = spawner.TrainQueue[0];
+            spawner.TrainQueue.RemoveAt(0);
 
             int dirX = spawner.Xmm < MapWidthMm / 2 ? 1 : -1;
             int dirY = spawner.Ymm < MapHeightMm / 2 ? 1 : -1;
@@ -1243,15 +1350,26 @@ namespace LockstepKit.Playtest
                     }
                 }
             }
-            var spawned = SpawnUnit(playerId, kind, sx, sy);
+            var spawned = SpawnUnit(spawner.OwnerId, kind, sx, sy);
 
             if (kind == UnitKind.Worker)
             {
                 // 새로 생산된 일꾼은 스폰된 본진 근처 A/B 자원 균형에 맞춰 자동 채집 투입
-                int aWorkers = CountWorkersByResourceType(playerId, ResourceType.TypeA);
-                int bWorkers = CountWorkersByResourceType(playerId, ResourceType.TypeB);
+                int aWorkers = CountWorkersByResourceType(spawner.OwnerId, ResourceType.TypeA);
+                int bWorkers = CountWorkersByResourceType(spawner.OwnerId, ResourceType.TypeB);
                 var wantType = (aWorkers >= 3 && bWorkers * 2 < aWorkers) ? ResourceType.TypeB : ResourceType.TypeA;
                 AssignWorkerToBestResource(spawned, wantType, spawner.Xmm, spawner.Ymm);
+            }
+
+            if (spawner.TrainQueue.Count > 0)
+            {
+                spawner.TrainProgress = 0;
+                spawner.TrainTotalTicks = GetUnitTrainTicks(spawner.TrainQueue[0]);
+            }
+            else
+            {
+                spawner.TrainProgress = 0;
+                spawner.TrainTotalTicks = 0;
             }
         }
 
@@ -1305,7 +1423,16 @@ namespace LockstepKit.Playtest
                 u.HeightLevel = Terrain.GetHeightAtMm(u.Xmm, u.Ymm);
             }
 
-            // 3) 유닛·건물 행동 (독점 채집 / 최단완료 대기 / 반납 / 건설 / A* 경로 추종 / 고지대 전투)
+            // 2.5) 생산 건물 훈련 큐 진행 (같은 틱에 새로 스폰된 유닛이 즉시 행동 가능하도록 고정 순회)
+            int preSpawnCount = _units.Count;
+            for (int i = 0; i < preSpawnCount; i++)
+            {
+                var b = _units[i];
+                if (b.Hp <= 0 || b.IsUnderConstruction || b.TrainQueue.Count == 0) continue;
+                UpdateBuildingProduction(b);
+            }
+
+            // 3) 유닛·건물 행동 (독점 채집 / 최단완료 대기 / 반납 / 건설 / 하이브리드 이동 / 고지대 전투)
             for (int i = 0; i < _units.Count; i++)
             {
                 var u = _units[i];
@@ -1546,6 +1673,8 @@ namespace LockstepKit.Playtest
                 u.ProgressTicks = 0;
                 u.ProgressAnchorXmm = u.Xmm;
                 u.ProgressAnchorYmm = u.Ymm;
+                int gatherTotal = GetGatherDurationTicks(node.Type);
+                u.GatherTotalTicks = gatherTotal;
                 u.GatherWorkTicks++;
 
                 if (tick % 3 == 0)
@@ -1563,7 +1692,7 @@ namespace LockstepKit.Playtest
                     });
                 }
 
-                if (u.GatherWorkTicks >= GatherDurationTicks)
+                if (u.GatherWorkTicks >= gatherTotal)
                 {
                     int yield = node.IsRich ? 30 : 20;
                     int taken = Math.Min(yield, node.Remaining);
@@ -1572,6 +1701,7 @@ namespace LockstepKit.Playtest
                     u.CarryAmount = taken;
                     u.CarryType = node.Type;
                     u.GatherWorkTicks = 0;
+                    u.GatherTotalTicks = 0;
                     u.Order = UnitOrder.ReturnResource;
                     u.StuckTicks = 0;
 
@@ -2278,6 +2408,7 @@ namespace LockstepKit.Playtest
             uint hash = unchecked((uint)_nextUnitId * SimulationConst.HashPrime1);
             hash ^= unchecked((uint)_winnerPlayerId * SimulationConst.HashPrime2);
             hash ^= unchecked((uint)_trainSpawnCursor * SimulationConst.HashPrime3);
+            hash ^= unchecked((uint)(GatherSpeedPercent * 31 + ProductionSpeedPercent * 17) * SimulationConst.HashPrime1);
             for (int p = 1; p <= 4; p++)
             {
                 hash ^= unchecked((uint)GetResourceA(p) * (p % 2 == 0 ? SimulationConst.HashPrime1 : SimulationConst.HashPrime3));
@@ -2300,7 +2431,10 @@ namespace LockstepKit.Playtest
                 hash ^= unchecked((uint)u.Hp * SimulationConst.HashPrime2);
                 hash ^= unchecked((uint)u.CooldownLeft * SimulationConst.HashPrime3);
                 hash ^= unchecked((uint)u.FacingDeg * SimulationConst.HashPrime2);
-                hash ^= unchecked((uint)(u.CarryAmount * 53 + (int)u.CarryType * 7 + (int)u.DesiredResourceType * 11 + (u.IsWaitingForResource ? 29 : 0) + u.BuildProgress * 19 + (u.IsUnderConstruction ? 1 : 0)) * SimulationConst.HashPrime3);
+                hash ^= unchecked((uint)(u.CarryAmount * 53 + (int)u.CarryType * 7 + (int)u.DesiredResourceType * 11 + (u.IsWaitingForResource ? 29 : 0) + u.GatherWorkTicks * 17 + u.BuildProgress * 19 + (u.IsUnderConstruction ? 1 : 0)) * SimulationConst.HashPrime3);
+                hash ^= unchecked((uint)(u.TrainProgress * 23 + u.TrainTotalTicks * 13 + u.TrainQueue.Count * 41) * SimulationConst.HashPrime2);
+                for (int q = 0; q < u.TrainQueue.Count; q++)
+                    hash ^= unchecked((uint)((int)u.TrainQueue[q] + 1) * (uint)(q + 3) * SimulationConst.HashPrime3);
                 hash ^= unchecked((uint)((int)u.Order * 31 + (u.InShallowWater ? 1 : 0) + u.HeightLevel * 7 + (u.UseFlowField ? 127 : 0) + u.FlowGoalX * 13 + u.FlowGoalY * 29 + (u.FormationLane + 4) * 5) * SimulationConst.HashPrime1);
                 hash = (hash << 5) | (hash >> 27);
             }
@@ -2315,6 +2449,8 @@ namespace LockstepKit.Playtest
         public void WriteSnapshot(SnapshotWriter w)
         {
             w.Int(nameof(ActivePlayerCount), ActivePlayerCount);
+            w.Int(nameof(GatherSpeedPercent), GatherSpeedPercent);
+            w.Int(nameof(ProductionSpeedPercent), ProductionSpeedPercent);
             w.Int(nameof(_nextUnitId), _nextUnitId);
             w.Int(nameof(_nextResourceId), _nextResourceId);
             w.Int(nameof(_trainSpawnCursor), _trainSpawnCursor);
@@ -2357,10 +2493,16 @@ namespace LockstepKit.Playtest
                 w.Int("DesiredType", (int)u.DesiredResourceType);
                 w.Int("TgtRes", u.TargetResourceId);
                 w.Int("GatherT", u.GatherWorkTicks);
+                w.Int("GatherTot", u.GatherTotalTicks);
                 w.Bool("WaitRes", u.IsWaitingForResource);
                 w.Bool("UnderBuild", u.IsUnderConstruction);
                 w.Int("BuildProg", u.BuildProgress);
                 w.Int("BuildTot", u.BuildTotalTicks);
+                w.Int("TrainProg", u.TrainProgress);
+                w.Int("TrainTot", u.TrainTotalTicks);
+                w.Int("TrainQCount", u.TrainQueue.Count);
+                for (int q = 0; q < u.TrainQueue.Count; q++)
+                    w.Int("TrainQItem", (int)u.TrainQueue[q]);
                 w.Bool("Shallow", u.InShallowWater);
                 w.Int("Height", u.HeightLevel);
                 w.Bool("UseFF", u.UseFlowField);
@@ -2380,6 +2522,8 @@ namespace LockstepKit.Playtest
         public void ReadSnapshot(SnapshotReader r)
         {
             ActivePlayerCount = r.Int();
+            GatherSpeedPercent = r.Int();
+            ProductionSpeedPercent = r.Int();
             _nextUnitId = r.Int();
             _nextResourceId = r.Int();
             _trainSpawnCursor = r.Int();
@@ -2431,10 +2575,17 @@ namespace LockstepKit.Playtest
                 u.DesiredResourceType = (ResourceType)r.Int();
                 u.TargetResourceId = r.Int();
                 u.GatherWorkTicks = r.Int();
+                u.GatherTotalTicks = r.Int();
                 u.IsWaitingForResource = r.Bool();
                 u.IsUnderConstruction = r.Bool();
                 u.BuildProgress = r.Int();
                 u.BuildTotalTicks = r.Int();
+                u.TrainProgress = r.Int();
+                u.TrainTotalTicks = r.Int();
+                int qCount = r.Int();
+                u.TrainQueue.Clear();
+                for (int q = 0; q < qCount; q++)
+                    u.TrainQueue.Add((UnitKind)r.Int());
                 u.InShallowWater = r.Bool();
                 u.HeightLevel = r.Int();
                 u.UseFlowField = r.Bool();

@@ -1198,32 +1198,40 @@ namespace LockstepKit.Playtest.Rendering
             {
                 var u = rts.Units[i];
                 bool selected = selectedIds != null && selectedIds.Contains(u.Id);
-                if (u.Hp >= u.MaxHp && !PlaytestRtsSystem.IsBuilding(u.Kind) && !selected) continue;
+                bool isBldg = PlaytestRtsSystem.IsBuilding(u.Kind);
+                bool isGathering = u.Kind == UnitKind.Worker && u.Order == UnitOrder.Gather && u.GatherWorkTicks > 0 && u.GatherTotalTicks > 0;
+                bool isTraining = isBldg && !u.IsUnderConstruction && u.TrainQueue.Count > 0 && u.TrainTotalTicks > 0;
+                bool showHp = u.Hp < u.MaxHp || isBldg || selected;
+                if (!showHp && !isGathering) continue;
 
                 float x = Lerp(u.PrevXmm, u.Xmm, alpha) / 1000f;
                 float z = Lerp(u.PrevYmm, u.Ymm, alpha) / 1000f;
                 float groundY = terrain != null ? terrain.GetVisualHeightM(x, z) : 0f;
-                float topY = groundY + (u.Kind == UnitKind.Base ? 5.8f : (PlaytestRtsSystem.IsBuilding(u.Kind) ? 3.8f : 2.6f));
+                float topY = groundY + (u.Kind == UnitKind.Base ? 5.8f : (isBldg ? 3.8f : 2.6f));
 
                 if (!WorldToScreen(x, topY, z, out var sp)) continue;
 
-                float bw = u.Kind == UnitKind.Base ? 52f : (PlaytestRtsSystem.IsBuilding(u.Kind) ? 40f : 28f);
-                float bh = PlaytestRtsSystem.IsBuilding(u.Kind) ? 6f : 4f;
+                float bw = u.Kind == UnitKind.Base ? 52f : (isBldg ? 40f : 28f);
+                float bh = isBldg ? 6f : 4f;
                 float bx = sp.X - bw * 0.5f;
                 float by = sp.Y - bh;
-                float ratio = Clamp((float)u.Hp / u.MaxHp, 0f, 1f);
 
-                // 배경
-                GlNative.glColor4f(0.06f, 0.09f, 0.15f, 0.85f);
-                DrawRect2D(bx - 1, by - 1, bw + 2, bh + 2);
+                if (showHp)
+                {
+                    float ratio = Clamp((float)u.Hp / u.MaxHp, 0f, 1f);
 
-                // HP 채움
-                if (ratio > 0.5f) GlNative.glColor4f(0.29f, 0.87f, 0.50f, 0.95f);
-                else if (ratio > 0.25f) GlNative.glColor4f(0.98f, 0.80f, 0.08f, 0.95f);
-                else GlNative.glColor4f(0.97f, 0.44f, 0.44f, 0.95f);
-                DrawRect2D(bx, by, bw * ratio, bh);
+                    // 배경
+                    GlNative.glColor4f(0.06f, 0.09f, 0.15f, 0.85f);
+                    DrawRect2D(bx - 1, by - 1, bw + 2, bh + 2);
 
-                // 건설 중 건물: 하늘색 건설 진행도 바 추가 표시
+                    // HP 채움
+                    if (ratio > 0.5f) GlNative.glColor4f(0.29f, 0.87f, 0.50f, 0.95f);
+                    else if (ratio > 0.25f) GlNative.glColor4f(0.98f, 0.80f, 0.08f, 0.95f);
+                    else GlNative.glColor4f(0.97f, 0.44f, 0.44f, 0.95f);
+                    DrawRect2D(bx, by, bw * ratio, bh);
+                }
+
+                // 건설 중 건물: 하늘색 건설 진행도 바
                 if (u.IsUnderConstruction && u.BuildTotalTicks > 0)
                 {
                     float bp = Clamp((float)u.BuildProgress / u.BuildTotalTicks, 0f, 1f);
@@ -1231,6 +1239,40 @@ namespace LockstepKit.Playtest.Rendering
                     DrawRect2D(bx - 1, by + bh + 2, bw + 2, 5);
                     GlNative.glColor4f(0.22f, 0.82f, 0.98f, 0.95f);
                     DrawRect2D(bx, by + bh + 3, bw * bp, 3);
+                }
+                // 생산 중 건물: 황금색 생산 진행도 바 + 대기열 핍(1~5개)
+                else if (isTraining)
+                {
+                    float tp = Clamp((float)u.TrainProgress / u.TrainTotalTicks, 0f, 1f);
+                    float py = by + bh + 2;
+                    GlNative.glColor4f(0.06f, 0.09f, 0.15f, 0.88f);
+                    DrawRect2D(bx - 1, py, bw + 2, 5);
+                    GlNative.glColor4f(0.98f, 0.76f, 0.18f, 0.96f);
+                    DrawRect2D(bx, py + 1, bw * tp, 3);
+
+                    int qLen = Math.Min(PlaytestRtsSystem.MaxTrainQueue, u.TrainQueue.Count);
+                    for (int q = 0; q < qLen; q++)
+                    {
+                        float px = bx + q * 6f;
+                        GlNative.glColor4f(0.06f, 0.09f, 0.15f, 0.90f);
+                        DrawRect2D(px - 0.5f, py + 6.5f, 5f, 4f);
+                        if (q == 0) GlNative.glColor4f(1.0f, 0.85f, 0.25f, 0.96f);
+                        else GlNative.glColor4f(0.75f, 0.82f, 0.92f, 0.88f);
+                        DrawRect2D(px, py + 7f, 4f, 3f);
+                    }
+                }
+                // 채집 중 일꾼: 자원 타입별 채집 진행도 바 (A=시안, B=에메랄드)
+                else if (isGathering)
+                {
+                    float gp = Clamp((float)u.GatherWorkTicks / u.GatherTotalTicks, 0f, 1f);
+                    float gy = showHp ? (by + bh + 2) : (by + 1);
+                    GlNative.glColor4f(0.06f, 0.09f, 0.15f, 0.85f);
+                    DrawRect2D(bx - 1, gy, bw + 2, 4);
+                    if (u.DesiredResourceType == ResourceType.TypeB)
+                        GlNative.glColor4f(0.20f, 0.96f, 0.52f, 0.95f);
+                    else
+                        GlNative.glColor4f(0.28f, 0.90f, 1.0f, 0.95f);
+                    DrawRect2D(bx, gy + 0.5f, bw * gp, 3);
                 }
             }
         }
