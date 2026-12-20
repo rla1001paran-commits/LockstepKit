@@ -240,6 +240,86 @@ namespace LockstepKit.Playtest
             node.Collector.AddCustomCommand(1, Array.Empty<byte>());
         }
 
+        public void IssueHoldPosition(int[] unitIds)
+        {
+            if (Mode != SessionMode.Live || unitIds == null || unitIds.Length == 0) return;
+            var node = ControlledClient;
+            node.Collector.SetSelectedUnits(unitIds);
+            node.Collector.AddCommand(new HoldPositionCommand());
+        }
+
+        public void IssuePatrol(int[] unitIds, int targetXmm, int targetYmm)
+        {
+            if (Mode != SessionMode.Live || unitIds == null || unitIds.Length == 0) return;
+            var node = ControlledClient;
+            node.Collector.SetSelectedUnits(unitIds);
+            node.Collector.AddCommand(new PatrolCommand { TargetX = targetXmm, TargetZ = targetYmm });
+        }
+
+        public void IssueFormationOrRetreat(int[] unitIds, byte mode)
+        {
+            if (Mode != SessionMode.Live || unitIds == null || unitIds.Length == 0) return;
+            var node = ControlledClient;
+            node.Collector.SetSelectedUnits(unitIds);
+            node.Collector.AddCustomCommand(3, new[] { mode });
+        }
+
+        public void IssueSetRally(int targetXmm, int targetYmm)
+        {
+            if (Mode != SessionMode.Live) return;
+            ControlledClient.Collector.AddCommand(new SetRallyCommand { BuildingId = 0, TargetX = targetXmm, TargetZ = targetYmm });
+        }
+
+        public void IssueCancelOrDestroyBuilding(int buildingId)
+        {
+            if (Mode != SessionMode.Live) return;
+            ControlledClient.Collector.AddCustomCommand(4, BitConverter.GetBytes(buildingId));
+        }
+
+        public void IssueRepairBuilding(int buildingId)
+        {
+            if (Mode != SessionMode.Live) return;
+            ControlledClient.Collector.AddCustomCommand(5, BitConverter.GetBytes(buildingId));
+        }
+
+        public void IssueAutoConstructAssist(int buildingId)
+        {
+            if (Mode != SessionMode.Live) return;
+            ControlledClient.Collector.AddCustomCommand(6, BitConverter.GetBytes(buildingId));
+        }
+
+        public void IssueSetAutoPolicy(byte[] payload)
+        {
+            if (Mode != SessionMode.Live || payload == null || payload.Length < 8) return;
+            ControlledClient.Collector.AddCustomCommand(7, payload);
+        }
+
+        public void IssueResearchAction(byte action, byte researchKind)
+        {
+            if (Mode != SessionMode.Live) return;
+            ControlledClient.Collector.AddCustomCommand(8, new[] { action, researchKind });
+        }
+
+        public void IssueSetStance(int[] unitIds, UnitStance stance)
+        {
+            if (Mode != SessionMode.Live || unitIds == null || unitIds.Length == 0) return;
+            var node = ControlledClient;
+            node.Collector.SetSelectedUnits(unitIds);
+            node.Collector.AddCustomCommand(9, new[] { (byte)stance });
+        }
+
+        public void IssueToggleBuildingAutoProd(int buildingId)
+        {
+            if (Mode != SessionMode.Live) return;
+            ControlledClient.Collector.AddCustomCommand(10, BitConverter.GetBytes(buildingId));
+        }
+
+        public void IssueTrainAtBuilding(int buildingId)
+        {
+            if (Mode != SessionMode.Live) return;
+            ControlledClient.Collector.AddCustomCommand(11, BitConverter.GetBytes(buildingId));
+        }
+
         #endregion
 
         #region 프레임 업데이트
@@ -359,6 +439,11 @@ namespace LockstepKit.Playtest
             exec.RegisterHandler(new PlaytestAttackMoveHandler(sys));
             exec.RegisterHandler(new PlaytestAttackHandler(sys));
             exec.RegisterHandler(new PlaytestStopHandler(sys));
+            exec.RegisterHandler(new PlaytestHoldPositionHandler(sys));
+            exec.RegisterHandler(new PlaytestPatrolHandler(sys));
+            exec.RegisterHandler(new PlaytestSetRallyHandler(sys));
+            exec.RegisterHandler(new PlaytestCancelBuildHandler(sys));
+            exec.RegisterHandler(new PlaytestDestroyBuildingHandler(sys));
             exec.RegisterHandler(new PlaytestTrainHandler(sys));
             exec.RegisterHandler(new PlaytestGatherHandler(sys));
             exec.RegisterHandler(new PlaytestBuildHandler(sys));

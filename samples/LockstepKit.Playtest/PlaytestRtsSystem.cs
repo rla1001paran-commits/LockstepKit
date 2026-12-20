@@ -36,6 +36,31 @@ namespace LockstepKit.Playtest
         Gather = 4,
         ReturnResource = 5,
         Construct = 6,
+        HoldPosition = 7,
+        Patrol = 8,
+    }
+
+    public enum AutoGatherPolicy : byte
+    {
+        Auto = 0,
+        FocusA = 1,
+        Balanced = 2,
+        FocusB = 3,
+    }
+
+    public enum UnitStance : byte
+    {
+        Aggressive = 0,
+        Defensive = 1,
+        Passive = 2,
+    }
+
+    public enum ResearchKind : byte
+    {
+        Weapon = 0,          // 전투 화력 (+15%/Lv)
+        Armor = 1,           // 장갑 방어 (-12% 피해/Lv)
+        GatherSpeed = 2,     // 채집 속도 (+18%/Lv)
+        ProductionSpeed = 3, // 생산 속도 (+18%/Lv)
     }
 
     /// <summary>
@@ -117,7 +142,11 @@ namespace LockstepKit.Playtest
             public UnitOrder Order;
             public int TargetXmm;
             public int TargetYmm;
+            public int PatrolAnchorXmm;
+            public int PatrolAnchorYmm;
             public int TargetUnitId;
+            public UnitStance Stance;
+            public bool AutoProductionDisabled;
 
             // 경제·건설·생산 큐 상태 (결정론)
             public int CarryAmount;
@@ -176,12 +205,82 @@ namespace LockstepKit.Playtest
         /// <summary>활성 플레이어 수 (2 = 1v1, 4 = 1:1:1:1 FFA). 게임 시작 시 명부 길이에 맞춰 설정됩니다.</summary>
         public int ActivePlayerCount { get; set; } = 4;
 
+        public sealed class PlayerAutoState
+        {
+            public bool AutoOpsEnabled;
+            public AutoGatherPolicy GatherPolicy;
+            public bool SaveMode;
+            public bool AutoWorker = true;
+            public bool AutoJoin = true;
+            public int InfantryWeight = 2;
+            public int RangerWeight = 1;
+            public int HeavyWeight = 1;
+            public bool HasRally;
+            public int RallyXmm;
+            public int RallyYmm;
+            public int WeaponLv;
+            public int ArmorLv;
+            public int GatherLv;
+            public int ProdLv;
+            public int ActiveResearchKind = -1;
+            public int ResearchProgress;
+            public int ResearchTotalTicks;
+            public List<int> ResearchQueue = new List<int>(4);
+
+            public void Reset()
+            {
+                AutoOpsEnabled = false;
+                GatherPolicy = AutoGatherPolicy.Auto;
+                SaveMode = false;
+                AutoWorker = true;
+                AutoJoin = true;
+                InfantryWeight = 2;
+                RangerWeight = 1;
+                HeavyWeight = 1;
+                HasRally = false;
+                RallyXmm = 0;
+                RallyYmm = 0;
+                WeaponLv = 0;
+                ArmorLv = 0;
+                GatherLv = 0;
+                ProdLv = 0;
+                ActiveResearchKind = -1;
+                ResearchProgress = 0;
+                ResearchTotalTicks = 0;
+                ResearchQueue.Clear();
+            }
+
+            public int GetResearchLevel(ResearchKind kind)
+            {
+                switch (kind)
+                {
+                    case ResearchKind.Weapon: return WeaponLv;
+                    case ResearchKind.Armor: return ArmorLv;
+                    case ResearchKind.GatherSpeed: return GatherLv;
+                    case ResearchKind.ProductionSpeed: return ProdLv;
+                    default: return 0;
+                }
+            }
+
+            public void IncrementResearchLevel(ResearchKind kind)
+            {
+                switch (kind)
+                {
+                    case ResearchKind.Weapon: if (WeaponLv < 3) WeaponLv++; break;
+                    case ResearchKind.Armor: if (ArmorLv < 3) ArmorLv++; break;
+                    case ResearchKind.GatherSpeed: if (GatherLv < 3) GatherLv++; break;
+                    case ResearchKind.ProductionSpeed: if (ProdLv < 3) ProdLv++; break;
+                }
+            }
+        }
+
         private readonly DeterministicRandom _rng;
         private readonly List<UnitState> _units = new List<UnitState>(256);
         private readonly List<ResourceNode> _resourceNodes = new List<ResourceNode>(128);
         private readonly List<ExpansionSite> _expansionSites = new List<ExpansionSite>(16);
         private readonly Dictionary<int, int> _resourceA = new Dictionary<int, int>();
         private readonly Dictionary<int, int> _resourceB = new Dictionary<int, int>();
+        private readonly PlayerAutoState[] _playerAuto = { new PlayerAutoState(), new PlayerAutoState(), new PlayerAutoState(), new PlayerAutoState(), new PlayerAutoState() };
         private readonly List<AttackEffect> _recentEffects = new List<AttackEffect>(64); // 표시 전용
         private readonly List<WorkEffect> _recentWorkEffects = new List<WorkEffect>(64); // 표시 전용
         private int _nextUnitId = 1;
@@ -305,10 +404,28 @@ namespace LockstepKit.Playtest
             return false;
         }
 
-        public int GetGatherDurationTicks(ResourceType type)
+        public PlayerAutoState GetPlayerAuto(int playerId)
+            => (playerId >= 1 && playerId <= 4) ? _playerAuto[playerId] : _playerAuto[0];
+
+        public static void GetResearchInfo(ResearchKind kind, int nextLv, out int costA, out int costB, out int durationTicks)
+        {
+            int scale = Math.Max(1, nextLv);
+            switch (kind)
+            {
+                case ResearchKind.Weapon:          costA = 80 + scale * 30;  costB = 20 + scale * 15; durationTicks = 160; break;
+                case ResearchKind.Armor:           costA = 70 + scale * 25;  costB = 35 + scale * 20; durationTicks = 160; break;
+                case ResearchKind.GatherSpeed:     costA = 90 + scale * 30;  costB = 0;               durationTicks = 140; break;
+                case ResearchKind.ProductionSpeed: costA = 85 + scale * 25;  costB = 25 + scale * 15; durationTicks = 150; break;
+                default:                           costA = 100;              costB = 0;               durationTicks = 150; break;
+            }
+        }
+
+        public int GetGatherDurationTicks(ResourceType type, int ownerId = 0)
         {
             int baseTicks = type == ResourceType.TypeB ? GatherDurationTypeBTicks : GatherDurationTypeATicks;
-            int pct = GatherSpeedPercent < 10 ? 10 : GatherSpeedPercent;
+            int bonus = (ownerId >= 1 && ownerId <= 4) ? _playerAuto[ownerId].GatherLv * 18 : 0;
+            int pct = GatherSpeedPercent + bonus;
+            if (pct < 10) pct = 10;
             return Math.Max(5, baseTicks * 100 / pct);
         }
 
@@ -324,10 +441,12 @@ namespace LockstepKit.Playtest
             }
         }
 
-        public int GetUnitTrainTicks(UnitKind kind)
+        public int GetUnitTrainTicks(UnitKind kind, int ownerId = 0)
         {
             int baseTicks = GetBaseUnitTrainTicks(kind);
-            int pct = ProductionSpeedPercent < 10 ? 10 : ProductionSpeedPercent;
+            int bonus = (ownerId >= 1 && ownerId <= 4) ? _playerAuto[ownerId].ProdLv * 18 : 0;
+            int pct = ProductionSpeedPercent + bonus;
+            if (pct < 10) pct = 10;
             return Math.Max(5, baseTicks * 100 / pct);
         }
 
@@ -430,6 +549,8 @@ namespace LockstepKit.Playtest
             _expansionSites.Clear();
             _resourceA.Clear();
             _resourceB.Clear();
+            for (int p = 0; p < _playerAuto.Length; p++)
+                _playerAuto[p].Reset();
             _recentEffects.Clear();
             _recentWorkEffects.Clear();
             _nextUnitId = 1;
@@ -1307,7 +1428,38 @@ namespace LockstepKit.Playtest
             if (bestProducer.TrainQueue.Count == 1)
             {
                 bestProducer.TrainProgress = 0;
-                bestProducer.TrainTotalTicks = GetUnitTrainTicks(kind);
+                bestProducer.TrainTotalTicks = GetUnitTrainTicks(kind, playerId);
+            }
+        }
+
+        public void IssueTrainAtBuilding(int playerId, int buildingId)
+        {
+            if (_winnerPlayerId != 0) return;
+            var b = FindUnit(buildingId);
+            if (b == null || b.Hp <= 0 || b.OwnerId != playerId || b.IsUnderConstruction) return;
+            if (b.TrainQueue.Count >= MaxTrainQueue) return;
+
+            UnitKind kind;
+            switch (b.Kind)
+            {
+                case UnitKind.Base: kind = UnitKind.Worker; break;
+                case UnitKind.Barracks: kind = UnitKind.Infantry; break;
+                case UnitKind.Range: kind = UnitKind.Ranger; break;
+                case UnitKind.Factory: kind = UnitKind.Heavy; break;
+                default: return;
+            }
+
+            GetUnitCost(kind, out int costA, out int costB);
+            if (!CanAfford(playerId, costA, costB)) return;
+            if (CountUnitsIncludingQueued(playerId) >= MaxUnitsPerPlayer) return;
+            if (kind == UnitKind.Worker && CountUnitsOfKindIncludingQueued(playerId, UnitKind.Worker) >= MaxWorkersPerPlayer) return;
+
+            SpendResources(playerId, costA, costB);
+            b.TrainQueue.Add(kind);
+            if (b.TrainQueue.Count == 1)
+            {
+                b.TrainProgress = 0;
+                b.TrainTotalTicks = GetUnitTrainTicks(kind, playerId);
             }
         }
 
@@ -1315,7 +1467,7 @@ namespace LockstepKit.Playtest
         {
             if (spawner.TrainQueue.Count == 0) return;
             if (spawner.TrainTotalTicks <= 0)
-                spawner.TrainTotalTicks = GetUnitTrainTicks(spawner.TrainQueue[0]);
+                spawner.TrainTotalTicks = GetUnitTrainTicks(spawner.TrainQueue[0], spawner.OwnerId);
 
             spawner.TrainProgress++;
             if (spawner.TrainProgress < spawner.TrainTotalTicks) return;
@@ -1354,17 +1506,41 @@ namespace LockstepKit.Playtest
 
             if (kind == UnitKind.Worker)
             {
-                // 새로 생산된 일꾼은 스폰된 본진 근처 A/B 자원 균형에 맞춰 자동 채집 투입
-                int aWorkers = CountWorkersByResourceType(spawner.OwnerId, ResourceType.TypeA);
-                int bWorkers = CountWorkersByResourceType(spawner.OwnerId, ResourceType.TypeB);
-                var wantType = (aWorkers >= 3 && bWorkers * 2 < aWorkers) ? ResourceType.TypeB : ResourceType.TypeA;
+                // 새로 생산된 일꾼은 정책에 맞춰 A/B 자동 채집 투입
+                var wantType = GetDesiredGatherTypeForPlayer(spawner.OwnerId);
                 AssignWorkerToBestResource(spawned, wantType, spawner.Xmm, spawner.Ymm);
+            }
+            else if (IsCombatUnit(kind) && spawner.OwnerId >= 1 && spawner.OwnerId <= 4)
+            {
+                var auto = _playerAuto[spawner.OwnerId];
+                if (auto.HasRally)
+                {
+                    IssueMove(spawner.OwnerId, new[] { spawned.Id }, auto.RallyXmm, auto.RallyYmm, attackMove: true);
+                }
+                else if (auto.AutoOpsEnabled && auto.AutoJoin)
+                {
+                    // 주력 전투 부대 중심으로 자동 합류
+                    long sxSum = 0, sySum = 0;
+                    int cnt = 0;
+                    for (int i = 0; i < _units.Count; i++)
+                    {
+                        var other = _units[i];
+                        if (other.Id != spawned.Id && other.OwnerId == spawner.OwnerId && other.Hp > 0 && IsCombatUnit(other.Kind))
+                        {
+                            sxSum += other.Xmm;
+                            sySum += other.Ymm;
+                            cnt++;
+                        }
+                    }
+                    if (cnt > 0)
+                        IssueMove(spawner.OwnerId, new[] { spawned.Id }, (int)(sxSum / cnt), (int)(sySum / cnt), attackMove: true);
+                }
             }
 
             if (spawner.TrainQueue.Count > 0)
             {
                 spawner.TrainProgress = 0;
-                spawner.TrainTotalTicks = GetUnitTrainTicks(spawner.TrainQueue[0]);
+                spawner.TrainTotalTicks = GetUnitTrainTicks(spawner.TrainQueue[0], spawner.OwnerId);
             }
             else
             {
@@ -1393,6 +1569,438 @@ namespace LockstepKit.Playtest
                 SpendResources(playerId, HealCostA, HealCostB);
         }
 
+        public void IssueHoldPosition(int playerId, int[] unitIds)
+        {
+            if (unitIds == null) return;
+            for (int i = 0; i < unitIds.Length; i++)
+            {
+                var u = FindUnit(unitIds[i]);
+                if (u == null || u.OwnerId != playerId || u.Hp <= 0 || IsBuilding(u.Kind)) continue;
+                ReleaseWorkerResourceLock(u);
+                u.IsWaitingForResource = false;
+                u.UseFlowField = false;
+                u.Order = UnitOrder.HoldPosition;
+                u.TargetUnitId = -1;
+                u.Path.Clear();
+                u.PathIndex = 0;
+            }
+        }
+
+        public void IssuePatrol(int playerId, int[] unitIds, int targetX, int targetY)
+        {
+            if (unitIds == null || unitIds.Length == 0) return;
+            targetX = Clamp(targetX, 1_000, MapWidthMm - 1_000);
+            targetY = Clamp(targetY, 1_000, MapHeightMm - 1_000);
+            var safeTile = Terrain.FindNearestPassableTile(targetX / TerrainMap.TileSizeMm, targetY / TerrainMap.TileSizeMm);
+            int gx = safeTile.X * TerrainMap.TileSizeMm + 500;
+            int gy = safeTile.Y * TerrainMap.TileSizeMm + 500;
+
+            for (int i = 0; i < unitIds.Length; i++)
+            {
+                var u = FindUnit(unitIds[i]);
+                if (u == null || u.OwnerId != playerId || u.Hp <= 0 || IsBuilding(u.Kind)) continue;
+                ReleaseWorkerResourceLock(u);
+                u.IsWaitingForResource = false;
+                u.UseFlowField = false;
+                u.Order = UnitOrder.Patrol;
+                u.PatrolAnchorXmm = u.Xmm;
+                u.PatrolAnchorYmm = u.Ymm;
+                u.TargetXmm = gx;
+                u.TargetYmm = gy;
+                u.TargetUnitId = -1;
+                Terrain.FindPath(u.Xmm, u.Ymm, gx, gy, u.Path);
+                u.PathIndex = 0;
+                u.NextRepathTick = 0;
+            }
+        }
+
+        public void IssueFormationOrRetreat(int playerId, int[] unitIds, byte mode)
+        {
+            if (unitIds == null || unitIds.Length == 0) return;
+            var list = new List<UnitState>(unitIds.Length);
+            long sumX = 0, sumY = 0;
+            for (int i = 0; i < unitIds.Length; i++)
+            {
+                var u = FindUnit(unitIds[i]);
+                if (u == null || u.OwnerId != playerId || u.Hp <= 0 || IsBuilding(u.Kind)) continue;
+                list.Add(u);
+                sumX += u.Xmm;
+                sumY += u.Ymm;
+            }
+            if (list.Count == 0) return;
+
+            int cx = (int)(sumX / list.Count);
+            int cy = (int)(sumY / list.Count);
+
+            if (mode == 2) // 후퇴: 최인접 아군 본진으로 안전 이탈
+            {
+                var b = FindNearestBase(playerId, cx, cy, completedOnly: true) ?? FindBase(playerId);
+                if (b == null) return;
+                int rx = Clamp(b.Xmm + (cx >= b.Xmm ? 5_000 : -5_000), 2_000, MapWidthMm - 2_000);
+                int ry = Clamp(b.Ymm + (cy >= b.Ymm ? 5_000 : -5_000), 2_000, MapHeightMm - 2_000);
+                IssueMove(playerId, unitIds, rx, ry, attackMove: false);
+                return;
+            }
+
+            if (mode == 0) // 산개: 중심에서 방사형 확장
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var u = list[i];
+                    long dx = u.Xmm - cx;
+                    long dy = u.Ymm - cy;
+                    int d = IntSqrt(dx * dx + dy * dy);
+                    int tx, ty;
+                    if (d < 400)
+                    {
+                        int[,] dirs = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 }, { 1, 1 }, { -1, 1 }, { 1, -1 }, { -1, -1 } };
+                        tx = cx + dirs[i % 8, 0] * 7_500;
+                        ty = cy + dirs[i % 8, 1] * 7_500;
+                    }
+                    else
+                    {
+                        tx = cx + (int)(dx * 8_500 / d);
+                        ty = cy + (int)(dy * 8_500 / d);
+                    }
+                    IssueMove(playerId, new[] { u.Id }, tx, ty, attackMove: false);
+                }
+            }
+            else // 전열 정렬: 보병 앞 · 전차 중 · 원거리 뒤
+            {
+                var enemyBase = FindNearestEnemyBase(playerId, cx, cy);
+                int fx = enemyBase != null ? (enemyBase.Xmm >= cx ? 1 : -1) : 1;
+                int fy = enemyBase != null ? (enemyBase.Ymm >= cy ? 1 : -1) : 1;
+                int iInf = 0, iHvy = 0, iRng = 0;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var u = list[i];
+                    int rankOffset = u.Kind == UnitKind.Infantry ? 4_200 : (u.Kind == UnitKind.Heavy ? 600 : -3_800);
+                    int slot = u.Kind == UnitKind.Infantry ? iInf++ : (u.Kind == UnitKind.Heavy ? iHvy++ : iRng++);
+                    int side = ((slot % 2 == 0) ? 1 : -1) * ((slot + 1) / 2) * 2_400;
+                    int tx = cx + fx * rankOffset - fy * side;
+                    int ty = cy + fy * rankOffset + fx * side;
+                    IssueMove(playerId, new[] { u.Id }, tx, ty, attackMove: false);
+                }
+            }
+        }
+
+        public void IssueSetRally(int playerId, int targetXmm, int targetYmm)
+        {
+            if (playerId < 1 || playerId > 4) return;
+            var auto = _playerAuto[playerId];
+            auto.HasRally = true;
+            auto.RallyXmm = Clamp(targetXmm, 2_000, MapWidthMm - 2_000);
+            auto.RallyYmm = Clamp(targetYmm, 2_000, MapHeightMm - 2_000);
+        }
+
+        public void IssueCancelOrDestroyBuilding(int playerId, int buildingId)
+        {
+            if (_winnerPlayerId != 0) return;
+            var b = FindUnit(buildingId);
+            if (b == null || b.Hp <= 0 || b.OwnerId != playerId || !IsBuilding(b.Kind)) return;
+            if (b.Kind == UnitKind.Base && CountUnitsOfKind(playerId, UnitKind.Base) <= 1) return;
+
+            if (b.IsUnderConstruction)
+            {
+                GetUnitCost(b.Kind, out int cA, out int cB);
+                _resourceA[playerId] = GetResourceA(playerId) + (cA * 75 / 100);
+                _resourceB[playerId] = GetResourceB(playerId) + (cB * 75 / 100);
+            }
+
+            b.Hp = 0;
+            Terrain.SetBuildingBlocked(b.Xmm, b.Ymm, b.RadiusMm, false);
+        }
+
+        public void IssueRepairBuilding(int playerId, int buildingId)
+        {
+            if (_winnerPlayerId != 0) return;
+            var b = FindUnit(buildingId);
+            if (b == null || b.Hp <= 0 || b.OwnerId != playerId || !IsBuilding(b.Kind) || b.IsUnderConstruction) return;
+            if (b.Hp >= b.MaxHp) return;
+            const int repairCostA = 30;
+            if (!CanAfford(playerId, repairCostA, 0)) return;
+            SpendResources(playerId, repairCostA, 0);
+            b.Hp = Math.Min(b.MaxHp, b.Hp + 250);
+        }
+
+        public void IssueAutoConstructAssist(int playerId, int buildingId)
+        {
+            var b = FindUnit(buildingId);
+            if (b == null || b.Hp <= 0 || b.OwnerId != playerId || !b.IsUnderConstruction) return;
+            UnitState best = null;
+            long bestD2 = long.MaxValue;
+            for (int i = 0; i < _units.Count; i++)
+            {
+                var u = _units[i];
+                if (u.OwnerId != playerId || u.Hp <= 0 || u.Kind != UnitKind.Worker) continue;
+                if (u.Order == UnitOrder.Construct && u.TargetUnitId == buildingId) continue;
+                long dx = u.Xmm - b.Xmm, dy = u.Ymm - b.Ymm;
+                long d2 = dx * dx + dy * dy;
+                if (d2 < bestD2 || (d2 == bestD2 && best != null && u.Id < best.Id))
+                {
+                    bestD2 = d2;
+                    best = u;
+                }
+            }
+            if (best != null)
+                IssueConstructAssist(playerId, new[] { best.Id }, buildingId);
+        }
+
+        public void IssueToggleBuildingAutoProd(int playerId, int buildingId)
+        {
+            var b = FindUnit(buildingId);
+            if (b == null || b.Hp <= 0 || b.OwnerId != playerId || !IsBuilding(b.Kind)) return;
+            b.AutoProductionDisabled = !b.AutoProductionDisabled;
+        }
+
+        public void IssueSetAutoPolicy(int playerId, byte[] payload)
+        {
+            if (playerId < 1 || playerId > 4 || payload == null || payload.Length < 8) return;
+            var a = _playerAuto[playerId];
+            a.AutoOpsEnabled = payload[0] != 0;
+            a.GatherPolicy = (AutoGatherPolicy)Clamp(payload[1], 0, 3);
+            a.SaveMode = payload[2] != 0;
+            a.AutoWorker = payload[3] != 0;
+            a.AutoJoin = payload[4] != 0;
+            a.InfantryWeight = Clamp(payload[5], 0, 3);
+            a.RangerWeight = Clamp(payload[6], 0, 3);
+            a.HeavyWeight = Clamp(payload[7], 0, 3);
+        }
+
+        public void IssueResearchAction(int playerId, byte[] payload)
+        {
+            if (_winnerPlayerId != 0 || playerId < 1 || playerId > 4 || payload == null || payload.Length < 2) return;
+            var a = _playerAuto[playerId];
+            byte action = payload[0];
+            if (action == 1)
+            {
+                if (a.ResearchQueue.Count > 0) a.ResearchQueue.RemoveAt(a.ResearchQueue.Count - 1);
+                return;
+            }
+            if (action == 2)
+            {
+                a.ResearchQueue.Clear();
+                return;
+            }
+
+            int kindInt = Clamp(payload[1], 0, 3);
+            var kind = (ResearchKind)kindInt;
+            int curLv = a.GetResearchLevel(kind);
+            if (curLv >= 3) return;
+            if (a.ActiveResearchKind == kindInt || a.ResearchQueue.Contains(kindInt)) return;
+
+            if (a.ActiveResearchKind < 0)
+            {
+                GetResearchInfo(kind, curLv + 1, out int cA, out int cB, out int dur);
+                if (CanAfford(playerId, cA, cB))
+                {
+                    SpendResources(playerId, cA, cB);
+                    a.ActiveResearchKind = kindInt;
+                    a.ResearchProgress = 0;
+                    a.ResearchTotalTicks = dur;
+                    return;
+                }
+            }
+            if (a.ResearchQueue.Count < 3)
+                a.ResearchQueue.Add(kindInt);
+        }
+
+        public void IssueSetStance(int playerId, int[] unitIds, UnitStance stance)
+        {
+            if (unitIds == null) return;
+            for (int i = 0; i < unitIds.Length; i++)
+            {
+                var u = FindUnit(unitIds[i]);
+                if (u == null || u.OwnerId != playerId || u.Hp <= 0 || IsBuilding(u.Kind)) continue;
+                u.Stance = stance;
+            }
+        }
+
+        private ResourceType GetDesiredGatherTypeForPlayer(int playerId)
+        {
+            int aWorkers = CountWorkersByResourceType(playerId, ResourceType.TypeA);
+            int bWorkers = CountWorkersByResourceType(playerId, ResourceType.TypeB);
+            int total = aWorkers + bWorkers + 1;
+
+            int targetAPct = 67;
+            if (playerId >= 1 && playerId <= 4)
+            {
+                var auto = _playerAuto[playerId];
+                switch (auto.GatherPolicy)
+                {
+                    case AutoGatherPolicy.FocusA: targetAPct = 80; break;
+                    case AutoGatherPolicy.Balanced: targetAPct = 50; break;
+                    case AutoGatherPolicy.FocusB: targetAPct = 28; break;
+                    default:
+                        if (auto.AutoOpsEnabled)
+                        {
+                            int sumA = 40 + auto.InfantryWeight * 50 + auto.RangerWeight * 65 + auto.HeavyWeight * 50;
+                            int sumB = 5 + auto.RangerWeight * 20 + auto.HeavyWeight * 100;
+                            targetAPct = Clamp(sumA * 100 / Math.Max(1, sumA + sumB), 28, 85);
+                        }
+                        break;
+                }
+            }
+
+            return (aWorkers * 100 / total) < targetAPct ? ResourceType.TypeA : ResourceType.TypeB;
+        }
+
+        private void UpdateResearchAndAutoOps(int tick)
+        {
+            for (int p = 1; p <= 4; p++)
+            {
+                var a = _playerAuto[p];
+
+                // 1) 진행 중인 연구 업데이트
+                if (a.ActiveResearchKind >= 0)
+                {
+                    a.ResearchProgress++;
+                    if (a.ResearchProgress >= a.ResearchTotalTicks)
+                    {
+                        a.IncrementResearchLevel((ResearchKind)a.ActiveResearchKind);
+                        a.ActiveResearchKind = -1;
+                        a.ResearchProgress = 0;
+                        a.ResearchTotalTicks = 0;
+                    }
+                }
+                if (a.ActiveResearchKind < 0 && a.ResearchQueue.Count > 0)
+                {
+                    var nextKind = (ResearchKind)a.ResearchQueue[0];
+                    int curLv = a.GetResearchLevel(nextKind);
+                    if (curLv >= 3)
+                    {
+                        a.ResearchQueue.RemoveAt(0);
+                    }
+                    else
+                    {
+                        GetResearchInfo(nextKind, curLv + 1, out int cA, out int cB, out int dur);
+                        if (CanAfford(p, cA, cB))
+                        {
+                            SpendResources(p, cA, cB);
+                            a.ResearchQueue.RemoveAt(0);
+                            a.ActiveResearchKind = (int)nextKind;
+                            a.ResearchProgress = 0;
+                            a.ResearchTotalTicks = dur;
+                        }
+                    }
+                }
+
+                // 2) 자동 채집/자동 생산 정책 (10틱=0.5초마다 결정론적 1회 평가)
+                if (!a.AutoOpsEnabled || tick % 10 != 0) continue;
+
+                // 2-a) 유휴 일꾼 자동 채집 투입 + 채집 정책 비율 점진 보정
+                var wantType = GetDesiredGatherTypeForPlayer(p);
+                bool rebalancedOne = false;
+                for (int i = 0; i < _units.Count; i++)
+                {
+                    var u = _units[i];
+                    if (u.OwnerId != p || u.Hp <= 0 || u.Kind != UnitKind.Worker) continue;
+                    if (u.Order == UnitOrder.Idle)
+                    {
+                        var myBase = FindNearestBase(p, u.Xmm, u.Ymm, completedOnly: true) ?? FindBase(p);
+                        AssignWorkerToBestResource(u, wantType, myBase != null ? myBase.Xmm : u.Xmm, myBase != null ? myBase.Ymm : u.Ymm);
+                    }
+                    else if (!rebalancedOne && u.Order == UnitOrder.Gather && u.CarryAmount == 0 && u.GatherWorkTicks == 0 && u.DesiredResourceType != wantType)
+                    {
+                        int aW = CountWorkersByResourceType(p, ResourceType.TypeA);
+                        int bW = CountWorkersByResourceType(p, ResourceType.TypeB);
+                        if ((wantType == ResourceType.TypeB && aW >= 2) || (wantType == ResourceType.TypeA && bW >= 1))
+                        {
+                            var myBase = FindNearestBase(p, u.Xmm, u.Ymm, completedOnly: true) ?? FindBase(p);
+                            AssignWorkerToBestResource(u, wantType, myBase != null ? myBase.Xmm : u.Xmm, myBase != null ? myBase.Ymm : u.Ymm);
+                            rebalancedOne = true;
+                        }
+                    }
+                }
+
+                // 2-b) 자원 비축 모드가 아닐 때 자동 생산 수행
+                if (a.SaveMode || CountUnitsIncludingQueued(p) >= MaxUnitsPerPlayer) continue;
+
+                if (a.AutoWorker)
+                {
+                    int bases = CountUnitsOfKind(p, UnitKind.Base, completedOnly: true);
+                    int targetWorkers = Math.Min(MaxWorkersPerPlayer, Math.Max(6, bases * 9));
+                    if (CountUnitsOfKindIncludingQueued(p, UnitKind.Worker) < targetWorkers && CanAfford(p, UnitKind.Worker))
+                    {
+                        TryAutoTrainOneFromIdleBuilding(p, UnitKind.Worker, UnitKind.Base);
+                    }
+                }
+
+                // 전투 병종 비중별 자동 생산 (유휴 생산 건물 우선 채움)
+                TryAutoTrainCombatByWeights(p, a);
+            }
+        }
+
+        private void TryAutoTrainCombatByWeights(int playerId, PlayerAutoState a)
+        {
+            int wInf = a.InfantryWeight;
+            int wRng = a.RangerWeight;
+            int wHvy = a.HeavyWeight;
+            if (wInf + wRng + wHvy <= 0) return;
+
+            int cInf = CountUnitsOfKindIncludingQueued(playerId, UnitKind.Infantry);
+            int cRng = CountUnitsOfKindIncludingQueued(playerId, UnitKind.Ranger);
+            int cHvy = CountUnitsOfKindIncludingQueued(playerId, UnitKind.Heavy);
+
+            // 현재 보유수 / 목표비중이 가장 낮은 활성 병종부터 우선 생산 (정수 교차곱 비교)
+            UnitKind[] order = { UnitKind.Infantry, UnitKind.Ranger, UnitKind.Heavy };
+            int[] weights = { wInf, wRng, wHvy };
+            int[] counts = { cInf, cRng, cHvy };
+            UnitKind[] bldgs = { UnitKind.Barracks, UnitKind.Range, UnitKind.Factory };
+
+            for (int step = 0; step < 3; step++)
+            {
+                int bestIdx = -1;
+                for (int k = 0; k < 3; k++)
+                {
+                    if (weights[k] <= 0) continue;
+                    if (!HasIdleAutoProducer(playerId, bldgs[k])) continue;
+                    if (!CanAfford(playerId, order[k])) continue;
+                    if (bestIdx < 0 || counts[k] * weights[bestIdx] < counts[bestIdx] * weights[k])
+                        bestIdx = k;
+                }
+                if (bestIdx < 0) break;
+                if (TryAutoTrainOneFromIdleBuilding(playerId, order[bestIdx], bldgs[bestIdx]))
+                    counts[bestIdx]++;
+                else
+                    break;
+            }
+        }
+
+        private bool HasIdleAutoProducer(int playerId, UnitKind producerKind)
+        {
+            for (int i = 0; i < _units.Count; i++)
+            {
+                var u = _units[i];
+                if (u.OwnerId == playerId && u.Hp > 0 && u.Kind == producerKind && !u.IsUnderConstruction && !u.AutoProductionDisabled && u.TrainQueue.Count == 0)
+                    return true;
+            }
+            return false;
+        }
+
+        private bool TryAutoTrainOneFromIdleBuilding(int playerId, UnitKind unitKind, UnitKind producerKind)
+        {
+            if (CountUnitsIncludingQueued(playerId) >= MaxUnitsPerPlayer) return false;
+            GetUnitCost(unitKind, out int costA, out int costB);
+            if (!CanAfford(playerId, costA, costB)) return false;
+
+            UnitState chosen = null;
+            for (int i = 0; i < _units.Count; i++)
+            {
+                var u = _units[i];
+                if (u.OwnerId != playerId || u.Hp <= 0 || u.Kind != producerKind || u.IsUnderConstruction || u.AutoProductionDisabled) continue;
+                if (u.TrainQueue.Count > 0) continue;
+                if (chosen == null || u.Id < chosen.Id) chosen = u;
+            }
+            if (chosen == null) return false;
+
+            SpendResources(playerId, costA, costB);
+            chosen.TrainQueue.Add(unitKind);
+            chosen.TrainProgress = 0;
+            chosen.TrainTotalTicks = GetUnitTrainTicks(unitKind, playerId);
+            return true;
+        }
+
         #endregion
 
         #region 틱 업데이트 (20Hz 결정론)
@@ -1410,6 +2018,9 @@ namespace LockstepKit.Playtest
 
             // 1) 자원 독점 점유 무결성 검증 (사망·명령변경·고갈된 자원 잠금 즉시 해제)
             ValidateResourceOccupancy();
+
+            // 1.5) 결정론적 연구 진행 & 플레이어 자동 채집·자동 생산 정책 평가
+            UpdateResearchAndAutoOps(tick);
 
             // 2) 이전 위치·회전 저장 & 쿨다운 감소 & 현재 지형·고도 상태 갱신
             for (int i = 0; i < _units.Count; i++)
@@ -1505,18 +2116,26 @@ namespace LockstepKit.Playtest
 
                 if (u.AttackDamage <= 0) continue;
                 bool isStaticDefense = (u.Kind == UnitKind.Base || u.Kind == UnitKind.Turret);
+                if (isStaticDefense && u.AutoProductionDisabled) continue; // 포탑 사격 중지 토글
+
+                bool isHold = u.Order == UnitOrder.HoldPosition;
+                bool isPassive = !isStaticDefense && u.Stance == UnitStance.Passive;
+                bool isDefensive = !isStaticDefense && u.Stance == UnitStance.Defensive;
+
                 int scanRange = isStaticDefense
                     ? (u.AttackRangeMm + 1_800)
-                    : (u.Kind == UnitKind.Worker ? 5_000 : Math.Max(u.AttackRangeMm + 6_500, 12_500));
-                var enemy = FindNearestEnemy(u, scanRange);
+                    : (isHold || isDefensive
+                        ? u.AttackRangeMm + 1_200
+                        : (u.Kind == UnitKind.Worker ? 5_000 : Math.Max(u.AttackRangeMm + 6_500, 12_500)));
+                var enemy = isPassive ? null : FindNearestEnemy(u, scanRange);
                 if (enemy != null)
                 {
                     if (IsInAttackRange(u, enemy))
                         TryAttack(u, enemy, tick);
-                    else if (!isStaticDefense)
+                    else if (!isStaticDefense && !isHold && !isDefensive)
                         ChaseWithPathfinding(u, enemy.Xmm, enemy.Ymm, tick);
                 }
-                else if (u.Order == UnitOrder.AttackMove)
+                else if (u.Order == UnitOrder.AttackMove || u.Order == UnitOrder.Patrol)
                 {
                     bool arrived;
                     if (u.UseFlowField)
@@ -1535,11 +2154,25 @@ namespace LockstepKit.Playtest
                     }
                     if (arrived)
                     {
-                        u.Order = UnitOrder.Idle;
-                        u.UseFlowField = false;
-                        u.Path.Clear();
-                        u.StuckTicks = 0;
-                        u.ProgressTicks = 0;
+                        if (u.Order == UnitOrder.Patrol)
+                        {
+                            int tmpX = u.TargetXmm, tmpY = u.TargetYmm;
+                            u.TargetXmm = u.PatrolAnchorXmm;
+                            u.TargetYmm = u.PatrolAnchorYmm;
+                            u.PatrolAnchorXmm = tmpX;
+                            u.PatrolAnchorYmm = tmpY;
+                            Terrain.FindPath(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.Path);
+                            u.PathIndex = 0;
+                            u.NextRepathTick = tick + 15;
+                        }
+                        else
+                        {
+                            u.Order = UnitOrder.Idle;
+                            u.UseFlowField = false;
+                            u.Path.Clear();
+                            u.StuckTicks = 0;
+                            u.ProgressTicks = 0;
+                        }
                     }
                 }
             }
@@ -1673,7 +2306,7 @@ namespace LockstepKit.Playtest
                 u.ProgressTicks = 0;
                 u.ProgressAnchorXmm = u.Xmm;
                 u.ProgressAnchorYmm = u.Ymm;
-                int gatherTotal = GetGatherDurationTicks(node.Type);
+                int gatherTotal = GetGatherDurationTicks(node.Type, u.OwnerId);
                 u.GatherTotalTicks = gatherTotal;
                 u.GatherWorkTicks++;
 
@@ -2286,6 +2919,17 @@ namespace LockstepKit.Playtest
             int variance = _rng.Range(-2, 3);
             int dmg = Math.Max(1, attacker.AttackDamage + variance);
 
+            if (attacker.OwnerId >= 1 && attacker.OwnerId <= 4)
+            {
+                int wLv = _playerAuto[attacker.OwnerId].WeaponLv;
+                if (wLv > 0) dmg = dmg * (100 + wLv * 15) / 100;
+            }
+            if (target.OwnerId >= 1 && target.OwnerId <= 4)
+            {
+                int aLv = _playerAuto[target.OwnerId].ArmorLv;
+                if (aLv > 0) dmg = Math.Max(1, dmg * (100 - aLv * 12) / 100);
+            }
+
             bool highGround = attacker.HeightLevel > target.HeightLevel;
             if (highGround)
                 dmg = dmg * 130 / 100;
@@ -2413,6 +3057,15 @@ namespace LockstepKit.Playtest
             {
                 hash ^= unchecked((uint)GetResourceA(p) * (p % 2 == 0 ? SimulationConst.HashPrime1 : SimulationConst.HashPrime3));
                 hash ^= unchecked((uint)GetResourceB(p) * (p % 2 == 0 ? SimulationConst.HashPrime2 : SimulationConst.HashPrime1));
+                var a = _playerAuto[p];
+                uint aMix = unchecked((uint)(
+                    (a.AutoOpsEnabled ? 1 : 0) + ((int)a.GatherPolicy << 1) + (a.SaveMode ? 16 : 0) +
+                    (a.AutoWorker ? 32 : 0) + (a.AutoJoin ? 64 : 0) + (a.InfantryWeight << 7) +
+                    (a.RangerWeight << 9) + (a.HeavyWeight << 11) + (a.WeaponLv << 13) +
+                    (a.ArmorLv << 15) + (a.GatherLv << 17) + (a.ProdLv << 19) +
+                    ((a.ActiveResearchKind + 2) << 21) + (a.ResearchProgress * 7) + (a.ResearchQueue.Count * 31) +
+                    (a.HasRally ? (a.RallyXmm * 3 + a.RallyYmm * 5) : 0)));
+                hash ^= unchecked(aMix * SimulationConst.HashPrime3);
             }
 
             for (int i = 0; i < _resourceNodes.Count; i++)
@@ -2435,7 +3088,7 @@ namespace LockstepKit.Playtest
                 hash ^= unchecked((uint)(u.TrainProgress * 23 + u.TrainTotalTicks * 13 + u.TrainQueue.Count * 41) * SimulationConst.HashPrime2);
                 for (int q = 0; q < u.TrainQueue.Count; q++)
                     hash ^= unchecked((uint)((int)u.TrainQueue[q] + 1) * (uint)(q + 3) * SimulationConst.HashPrime3);
-                hash ^= unchecked((uint)((int)u.Order * 31 + (u.InShallowWater ? 1 : 0) + u.HeightLevel * 7 + (u.UseFlowField ? 127 : 0) + u.FlowGoalX * 13 + u.FlowGoalY * 29 + (u.FormationLane + 4) * 5) * SimulationConst.HashPrime1);
+                hash ^= unchecked((uint)((int)u.Order * 31 + (u.InShallowWater ? 1 : 0) + u.HeightLevel * 7 + (u.UseFlowField ? 127 : 0) + u.FlowGoalX * 13 + u.FlowGoalY * 29 + (u.FormationLane + 4) * 5 + ((int)u.Stance * 43) + (u.AutoProductionDisabled ? 89 : 0)) * SimulationConst.HashPrime1);
                 hash = (hash << 5) | (hash >> 27);
             }
             return hash;
@@ -2457,6 +3110,31 @@ namespace LockstepKit.Playtest
             w.Int(nameof(_winnerPlayerId), _winnerPlayerId);
             w.DictIntInt(nameof(_resourceA), _resourceA);
             w.DictIntInt(nameof(_resourceB), _resourceB);
+
+            for (int p = 1; p <= 4; p++)
+            {
+                var a = _playerAuto[p];
+                w.Bool("AEn", a.AutoOpsEnabled);
+                w.Int("AGp", (int)a.GatherPolicy);
+                w.Bool("ASv", a.SaveMode);
+                w.Bool("AWk", a.AutoWorker);
+                w.Bool("AJn", a.AutoJoin);
+                w.Int("AInf", a.InfantryWeight);
+                w.Int("ARng", a.RangerWeight);
+                w.Int("AHvy", a.HeavyWeight);
+                w.Bool("ARal", a.HasRally);
+                w.Int("ARx", a.RallyXmm);
+                w.Int("ARy", a.RallyYmm);
+                w.Int("AWlv", a.WeaponLv);
+                w.Int("AAlv", a.ArmorLv);
+                w.Int("AGlv", a.GatherLv);
+                w.Int("APlv", a.ProdLv);
+                w.Int("ARk", a.ActiveResearchKind);
+                w.Int("ARp", a.ResearchProgress);
+                w.Int("ARt", a.ResearchTotalTicks);
+                w.Int("ARqC", a.ResearchQueue.Count);
+                for (int q = 0; q < a.ResearchQueue.Count; q++) w.Int("ARqI", a.ResearchQueue[q]);
+            }
 
             w.Int("NodeCount", _resourceNodes.Count);
             for (int i = 0; i < _resourceNodes.Count; i++)
@@ -2487,7 +3165,11 @@ namespace LockstepKit.Playtest
                 w.Int("Order", (int)u.Order);
                 w.Int("TX", u.TargetXmm);
                 w.Int("TY", u.TargetYmm);
+                w.Int("PX", u.PatrolAnchorXmm);
+                w.Int("PY", u.PatrolAnchorYmm);
                 w.Int("Tgt", u.TargetUnitId);
+                w.Int("Stance", (int)u.Stance);
+                w.Bool("AutoDis", u.AutoProductionDisabled);
                 w.Int("Carry", u.CarryAmount);
                 w.Int("CarryType", (int)u.CarryType);
                 w.Int("DesiredType", (int)u.DesiredResourceType);
@@ -2531,6 +3213,32 @@ namespace LockstepKit.Playtest
             r.DictIntIntInto(_resourceA);
             r.DictIntIntInto(_resourceB);
 
+            for (int p = 1; p <= 4; p++)
+            {
+                var a = _playerAuto[p];
+                a.AutoOpsEnabled = r.Bool();
+                a.GatherPolicy = (AutoGatherPolicy)r.Int();
+                a.SaveMode = r.Bool();
+                a.AutoWorker = r.Bool();
+                a.AutoJoin = r.Bool();
+                a.InfantryWeight = r.Int();
+                a.RangerWeight = r.Int();
+                a.HeavyWeight = r.Int();
+                a.HasRally = r.Bool();
+                a.RallyXmm = r.Int();
+                a.RallyYmm = r.Int();
+                a.WeaponLv = r.Int();
+                a.ArmorLv = r.Int();
+                a.GatherLv = r.Int();
+                a.ProdLv = r.Int();
+                a.ActiveResearchKind = r.Int();
+                a.ResearchProgress = r.Int();
+                a.ResearchTotalTicks = r.Int();
+                int rq = r.Int();
+                a.ResearchQueue.Clear();
+                for (int q = 0; q < rq; q++) a.ResearchQueue.Add(r.Int());
+            }
+
             int nodeCount = r.Int();
             _resourceNodes.Clear();
             for (int i = 0; i < nodeCount; i++)
@@ -2569,7 +3277,11 @@ namespace LockstepKit.Playtest
                 u.Order = (UnitOrder)r.Int();
                 u.TargetXmm = r.Int();
                 u.TargetYmm = r.Int();
+                u.PatrolAnchorXmm = r.Int();
+                u.PatrolAnchorYmm = r.Int();
                 u.TargetUnitId = r.Int();
+                u.Stance = (UnitStance)r.Int();
+                u.AutoProductionDisabled = r.Bool();
                 u.CarryAmount = r.Int();
                 u.CarryType = (ResourceType)r.Int();
                 u.DesiredResourceType = (ResourceType)r.Int();
@@ -2721,6 +3433,46 @@ namespace LockstepKit.Playtest
         protected override void ExecuteTyped(BuildCommand c, int tick) => _sys.IssueBuild(c.PlayerId, c.UnitIds, c.BuildingTypeId, c.GridX, c.GridY);
     }
 
+    public sealed class PlaytestHoldPositionHandler : CommandHandlerBase<HoldPositionCommand>
+    {
+        private readonly PlaytestRtsSystem _sys;
+        public override CommandType TargetType => CommandType.HoldPosition;
+        public PlaytestHoldPositionHandler(PlaytestRtsSystem sys) => _sys = sys;
+        protected override void ExecuteTyped(HoldPositionCommand c, int tick) => _sys.IssueHoldPosition(c.PlayerId, c.UnitIds);
+    }
+
+    public sealed class PlaytestPatrolHandler : CommandHandlerBase<PatrolCommand>
+    {
+        private readonly PlaytestRtsSystem _sys;
+        public override CommandType TargetType => CommandType.Patrol;
+        public PlaytestPatrolHandler(PlaytestRtsSystem sys) => _sys = sys;
+        protected override void ExecuteTyped(PatrolCommand c, int tick) => _sys.IssuePatrol(c.PlayerId, c.UnitIds, c.TargetX, c.TargetZ);
+    }
+
+    public sealed class PlaytestSetRallyHandler : CommandHandlerBase<SetRallyCommand>
+    {
+        private readonly PlaytestRtsSystem _sys;
+        public override CommandType TargetType => CommandType.SetRally;
+        public PlaytestSetRallyHandler(PlaytestRtsSystem sys) => _sys = sys;
+        protected override void ExecuteTyped(SetRallyCommand c, int tick) => _sys.IssueSetRally(c.PlayerId, c.TargetX, c.TargetZ);
+    }
+
+    public sealed class PlaytestCancelBuildHandler : CommandHandlerBase<CancelBuildCommand>
+    {
+        private readonly PlaytestRtsSystem _sys;
+        public override CommandType TargetType => CommandType.CancelBuild;
+        public PlaytestCancelBuildHandler(PlaytestRtsSystem sys) => _sys = sys;
+        protected override void ExecuteTyped(CancelBuildCommand c, int tick) => _sys.IssueCancelOrDestroyBuilding(c.PlayerId, c.BuildingId);
+    }
+
+    public sealed class PlaytestDestroyBuildingHandler : CommandHandlerBase<DestroyBuildingCommand>
+    {
+        private readonly PlaytestRtsSystem _sys;
+        public override CommandType TargetType => CommandType.DestroyBuilding;
+        public PlaytestDestroyBuildingHandler(PlaytestRtsSystem sys) => _sys = sys;
+        protected override void ExecuteTyped(DestroyBuildingCommand c, int tick) => _sys.IssueCancelOrDestroyBuilding(c.PlayerId, c.BuildingId);
+    }
+
     public sealed class PlaytestCustomHandler : CommandHandlerBase<CustomCommand>
     {
         private readonly PlaytestRtsSystem _sys;
@@ -2730,10 +3482,25 @@ namespace LockstepKit.Playtest
         {
             if (c.SubType == 1) _sys.IssueHealAbility(c.PlayerId, c.UnitIds);
             else if (c.SubType == 2 && c.Payload != null && c.Payload.Length >= 4)
-            {
-                int bldgId = BitConverter.ToInt32(c.Payload, 0);
-                _sys.IssueConstructAssist(c.PlayerId, c.UnitIds, bldgId);
-            }
+                _sys.IssueConstructAssist(c.PlayerId, c.UnitIds, BitConverter.ToInt32(c.Payload, 0));
+            else if (c.SubType == 3 && c.Payload != null && c.Payload.Length >= 1)
+                _sys.IssueFormationOrRetreat(c.PlayerId, c.UnitIds, c.Payload[0]);
+            else if (c.SubType == 4 && c.Payload != null && c.Payload.Length >= 4)
+                _sys.IssueCancelOrDestroyBuilding(c.PlayerId, BitConverter.ToInt32(c.Payload, 0));
+            else if (c.SubType == 5 && c.Payload != null && c.Payload.Length >= 4)
+                _sys.IssueRepairBuilding(c.PlayerId, BitConverter.ToInt32(c.Payload, 0));
+            else if (c.SubType == 6 && c.Payload != null && c.Payload.Length >= 4)
+                _sys.IssueAutoConstructAssist(c.PlayerId, BitConverter.ToInt32(c.Payload, 0));
+            else if (c.SubType == 7 && c.Payload != null && c.Payload.Length >= 8)
+                _sys.IssueSetAutoPolicy(c.PlayerId, c.Payload);
+            else if (c.SubType == 8 && c.Payload != null && c.Payload.Length >= 2)
+                _sys.IssueResearchAction(c.PlayerId, c.Payload);
+            else if (c.SubType == 9 && c.Payload != null && c.Payload.Length >= 1)
+                _sys.IssueSetStance(c.PlayerId, c.UnitIds, (UnitStance)c.Payload[0]);
+            else if (c.SubType == 10 && c.Payload != null && c.Payload.Length >= 4)
+                _sys.IssueToggleBuildingAutoProd(c.PlayerId, BitConverter.ToInt32(c.Payload, 0));
+            else if (c.SubType == 11 && c.Payload != null && c.Payload.Length >= 4)
+                _sys.IssueTrainAtBuilding(c.PlayerId, BitConverter.ToInt32(c.Payload, 0));
         }
     }
 }

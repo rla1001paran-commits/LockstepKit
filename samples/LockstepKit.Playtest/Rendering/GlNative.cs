@@ -47,9 +47,24 @@ namespace LockstepKit.Playtest.Rendering
         public const uint GL_AMBIENT_AND_DIFFUSE = 0x1602;
         public const uint GL_COMPILE = 0x1300;
         public const uint GL_PACK_ALIGNMENT = 0x0D05;
+        public const uint GL_UNPACK_ALIGNMENT = 0x0CF5;
         public const uint GL_BGRA_EXT = 0x80E1;
+        public const uint GL_RGBA = 0x1908;
         public const uint GL_UNSIGNED_BYTE = 0x1401;
         public const uint GL_BACK = 0x0405;
+
+        public const uint GL_TEXTURE_2D = 0x0DE1;
+        public const uint GL_TEXTURE_MIN_FILTER = 0x2801;
+        public const uint GL_TEXTURE_MAG_FILTER = 0x2800;
+        public const uint GL_TEXTURE_WRAP_S = 0x2802;
+        public const uint GL_TEXTURE_WRAP_T = 0x2803;
+        public const int GL_LINEAR = 0x2601;
+        public const int GL_NEAREST = 0x2600;
+        public const int GL_CLAMP = 0x2900;
+        public const uint GL_TEXTURE_ENV = 0x2300;
+        public const uint GL_TEXTURE_ENV_MODE = 0x2200;
+        public const int GL_MODULATE = 0x2100;
+        public const uint GL_SCISSOR_TEST = 0x0C11;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct PIXELFORMATDESCRIPTOR
@@ -134,6 +149,15 @@ namespace LockstepKit.Playtest.Rendering
         [DllImport("opengl32.dll")] public static extern void glEndList();
         [DllImport("opengl32.dll")] public static extern void glCallList(uint list);
         [DllImport("opengl32.dll")] public static extern void glDeleteLists(uint list, int range);
+
+        [DllImport("opengl32.dll")] public static extern void glGenTextures(int n, uint[] textures);
+        [DllImport("opengl32.dll")] public static extern void glBindTexture(uint target, uint texture);
+        [DllImport("opengl32.dll")] public static extern void glDeleteTextures(int n, uint[] textures);
+        [DllImport("opengl32.dll")] public static extern void glTexParameteri(uint target, uint pname, int param);
+        [DllImport("opengl32.dll")] public static extern void glTexEnvi(uint target, uint pname, int param);
+        [DllImport("opengl32.dll")] public static extern void glTexImage2D(uint target, int level, int internalformat, int width, int height, int border, uint format, uint type, IntPtr pixels);
+        [DllImport("opengl32.dll")] public static extern void glTexCoord2f(float s, float t);
+        [DllImport("opengl32.dll")] public static extern void glScissor(int x, int y, int width, int height);
     }
 
     /// <summary>

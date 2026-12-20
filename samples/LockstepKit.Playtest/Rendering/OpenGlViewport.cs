@@ -65,6 +65,10 @@ namespace LockstepKit.Playtest.Rendering
 
         private string _pendingCapturePath;
         private string _pendingCaptureBanner;
+        private readonly GlHudRenderer _hudRenderer = new GlHudRenderer();
+
+        public bool HitTestHud(Point screenPt, out HudHitRegion hit) => _hudRenderer.HitTest(screenPt, out hit);
+        public bool MinimapScreenToWorldMm(Point screenPt, out int wxMm, out int wyMm) => _hudRenderer.MinimapScreenToWorldMm(screenPt, out wxMm, out wyMm);
 
         /// <summary>다음 RenderFrame 직후 OpenGL 백버퍼를 PNG로 직접 저장합니다 (화면 잠금 중에도 동작).</summary>
         public void RequestScreenshot(string pngPath, string hudBanner = null)
@@ -159,6 +163,7 @@ namespace LockstepKit.Playtest.Rendering
                 {
                     if (_terrainMeshList != 0) { GlNative.glDeleteLists(_terrainMeshList, 1); _terrainMeshList = 0; }
                     if (_terrainGridList != 0) { GlNative.glDeleteLists(_terrainGridList, 1); _terrainGridList = 0; }
+                    _hudRenderer.ReleaseGlResources();
                 }
                 _cachedTerrainRev = -1;
                 GlNative.wglMakeCurrent(IntPtr.Zero, IntPtr.Zero);
@@ -338,7 +343,8 @@ namespace LockstepKit.Playtest.Rendering
             List<GlClickPulse> pulses,
             bool isDragging,
             Rectangle dragRect,
-            GlBuildGhost? buildGhost = null)
+            GlBuildGhost? buildGhost = null,
+            GlHudState hudState = null)
         {
             if (!_glReady || ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
             if (!GlNative.wglMakeCurrent(_hdc, _hglrc)) return;
@@ -393,12 +399,14 @@ namespace LockstepKit.Playtest.Rendering
                 GlNative.glDisable(GlNative.GL_LIGHTING);
             }
 
-            // 4) 2D 오소그래픽 HUD 오버레이 (선명한 HP 바 + 드래그 선택 박스)
+            // 4) 2D 오소그래픽 HUD 오버레이 (선명한 HP 바 + 드래그 선택 박스 + OpenGL v3.1 플로팅 HUD)
             BeginOrtho2D(w, h);
             if (rts != null)
                 DrawHealthBars2D(rts, alpha, selectedIds);
             if (isDragging)
                 DrawDragBox2D(dragRect);
+            if (hudState != null)
+                _hudRenderer.Render(w, h, rts, selectedIds, hudState, CamX, CamZ, CamDist);
             EndOrtho2D();
 
             if (!string.IsNullOrEmpty(_pendingCapturePath))

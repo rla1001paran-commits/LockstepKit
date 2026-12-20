@@ -29,169 +29,74 @@ namespace LockstepKit.Playtest
         private readonly NetworkPlaytestSession _netSession;
 
         private readonly OpenGlViewport _glView;
-        private readonly Label _lblBanner;
         private readonly Timer _frameTimer;
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private double _lastFrameSec;
 
-        // UI 컨트롤
-        private readonly Label _lblStatus;
-        private readonly Label _lblSync;
-        private readonly Button _btnSpeed;
-        private readonly Button _btnView;
-        private readonly Button _btnP1Ai;
-        private readonly Button _btnP2Ai;
-        private readonly Button _btnReplay;
-        private readonly Button _btnPause;
-        private readonly Button _btnFlowDebug;
+        // OpenGL v3.1 HUD 상태
+        private readonly GlHudState _hud = new GlHudState();
+        private readonly HashSet<int> _selectedIds = new HashSet<int>();
+        private readonly HashSet<int>[] _customGroups = { new HashSet<int>(), new HashSet<int>(), new HashSet<int>(), new HashSet<int>() };
+        private readonly HashSet<Keys> _heldKeys = new HashSet<Keys>();
 
         // 입력 / 카메라 상태
-        private readonly HashSet<int> _selectedIds = new HashSet<int>();
-        private readonly HashSet<Keys> _heldKeys = new HashSet<Keys>();
         private bool _isDragging;
+        private bool _isMinimapDragging;
         private Point _dragStart;
         private Point _dragCurrent;
         private bool _isCameraPanning;
         private Point _panLastMouse;
-        private bool _attackMoveMode;
-        private UnitKind? _buildPlacementKind;
         private Point _lastMousePos;
         private readonly List<GlClickPulse> _pulses = new List<GlClickPulse>(16);
+        private bool _initialAutoPolicySent;
+        private int _prodPresetIdx;
         private int _captureStage;
+
+        private static readonly Keys[] GridKeysCmd =
+        {
+            Keys.Q, Keys.W, Keys.E, Keys.R,
+            Keys.A, Keys.S, Keys.D, Keys.F,
+            Keys.Z, Keys.X, Keys.C, Keys.V
+        };
+
+        private static readonly Keys[] GridKeysWasd =
+        {
+            Keys.R, Keys.T, Keys.Y, Keys.U,
+            Keys.F, Keys.G, Keys.H, Keys.J,
+            Keys.Z, Keys.X, Keys.C, Keys.V
+        };
 
         public PlaytestForm(PlaytestLaunchOptions opt = null)
         {
             _opt = opt ?? new PlaytestLaunchOptions();
 
-            BackColor = Color.FromArgb(17, 23, 33);
+            BackColor = Color.FromArgb(13, 18, 27);
             KeyPreview = true;
-            MinimumSize = new Size(520, 380);
+            MinimumSize = new Size(920, 600);
 
             if (_opt.IsNetworkMode)
             {
-                Text = $"LockstepKit 3D OpenGL [{_opt.PlayerName}] — DedicatedServer UDP {_opt.NetHost}:{_opt.NetPort}";
+                Text = $"LockstepKit 3D OpenGL HUD v3.1 [{_opt.PlayerName}] — UDP {_opt.NetHost}:{_opt.NetPort}";
                 _netSession = new NetworkPlaytestSession(_opt.NetHost, _opt.NetPort, _opt.PlayerName, _opt.StartAiVsAi, _opt.LogDir, _opt.ExpectedPlayers);
                 _netSession.SpeedMultiplier = Math.Max(1, _opt.InitialSpeed);
             }
             else
             {
-                Text = "LockstepKit 3D OpenGL Playtest — Quarter-View RTS & Replay Sandbox";
+                Text = "LockstepKit 3D OpenGL HUD v3.1 — Unit-Control & Auto-Ops RTS";
                 _localSession = new PlaytestSession();
                 _localSession.SpeedMultiplier = Math.Max(1, _opt.InitialSpeed);
             }
 
             ApplyWindowPlacement();
 
-            // ── 상단 HUD 패널 ──
-            var topPanel = new Panel
-            {
-                Dock = DockStyle.Top,
-                Height = 106,
-                BackColor = Color.FromArgb(24, 32, 46),
-                Padding = new Padding(8, 5, 8, 5)
-            };
-
-            var infoRow = new Panel { Dock = DockStyle.Top, Height = 26 };
-            _lblStatus = new Label
-            {
-                Dock = DockStyle.Left,
-                AutoSize = true,
-                ForeColor = Color.FromArgb(226, 232, 240),
-                Font = new Font("Malgun Gothic", 9f, FontStyle.Bold),
-                TextAlign = ContentAlignment.MiddleLeft
-            };
-            _lblSync = new Label
-            {
-                Dock = DockStyle.Right,
-                AutoSize = true,
-                ForeColor = Color.FromArgb(74, 222, 128),
-                Font = new Font("Consolas", 9f, FontStyle.Bold),
-                TextAlign = ContentAlignment.MiddleRight
-            };
-            infoRow.Controls.Add(_lblStatus);
-            infoRow.Controls.Add(_lblSync);
-
-            var btnRow = new FlowLayoutPanel
-            {
-                Dock = DockStyle.Fill,
-                FlowDirection = FlowDirection.LeftToRight,
-                WrapContents = true,
-                Padding = new Padding(0, 3, 0, 0)
-            };
-
-            var btnWorker = MakeButton("4:일꾼(40A·3s)", Color.FromArgb(202, 138, 4), () => IssueTrain(UnitKind.Worker));
-            var btnBase = MakeButton("N:멀티본진(280A)", Color.FromArgb(30, 64, 175), () => EnterBuildMode(UnitKind.Base));
-            var btnBks = MakeButton("B:병영(100A)", Color.FromArgb(15, 118, 110), () => EnterBuildMode(UnitKind.Barracks));
-            var btnRngB = MakeButton("R:사격장(110A/20B)", Color.FromArgb(14, 116, 144), () => EnterBuildMode(UnitKind.Range));
-            var btnFac = MakeButton("G:공장(110A/60B)", Color.FromArgb(109, 40, 217), () => EnterBuildMode(UnitKind.Factory));
-            var btnTur = MakeButton("T:포탑(70A/30B)", Color.FromArgb(180, 83, 9), () => EnterBuildMode(UnitKind.Turret));
-            var btnInf = MakeButton("1:보병(50A·2.5s)", Color.FromArgb(37, 99, 235), () => IssueTrain(UnitKind.Infantry));
-            var btnRng = MakeButton("2:원거리(65A/20B·3.3s)", Color.FromArgb(8, 145, 178), () => IssueTrain(UnitKind.Ranger));
-            var btnHvy = MakeButton("3:전차(50A/100B·5s)", Color.FromArgb(124, 58, 237), () => IssueTrain(UnitKind.Heavy));
-            var btnHeal = MakeButton("H:회복(40A)", Color.FromArgb(22, 163, 74), IssueHealSelected);
-            var btnCamReset = MakeButton("C:카메라", Color.FromArgb(71, 85, 105), () => _glView.ResetCamera());
-            _btnFlowDebug = MakeButton("V:FF표시:OFF", Color.FromArgb(51, 65, 85), ToggleFlowFieldDebug);
-
-            int curSpeed = _opt.IsNetworkMode ? _netSession.SpeedMultiplier : _localSession.SpeedMultiplier;
-            _btnSpeed = MakeButton($"배속:{curSpeed}x", Color.FromArgb(51, 65, 85), ToggleSpeed);
-            _btnPause = MakeButton("일시정지", Color.FromArgb(51, 65, 85), TogglePause);
-            _btnReplay = MakeButton("리플레이", Color.FromArgb(217, 119, 6), StartReplay);
-
-            if (_opt.IsNetworkMode)
-            {
-                _btnP1Ai = MakeButton(_netSession.AiEnabled ? "내 AI:ON" : "내 AI:OFF", Color.FromArgb(14, 165, 233), ToggleNetAi);
-                btnRow.Controls.AddRange(new Control[] { btnWorker, btnBase, btnBks, btnRngB, btnFac, btnTur, btnInf, btnRng, btnHvy, btnHeal, btnCamReset, _btnFlowDebug, _btnSpeed, _btnP1Ai, _btnReplay });
-            }
-            else
-            {
-                _btnView = MakeButton("시점:P1", Color.FromArgb(51, 65, 85), ToggleView);
-                _btnP1Ai = MakeButton("P1 AI:OFF", Color.FromArgb(51, 65, 85), ToggleP1Ai);
-                _btnP2Ai = MakeButton("P2 AI:ON", Color.FromArgb(51, 65, 85), ToggleP2Ai);
-                var btnAiVsAi = MakeButton("AI vs AI", Color.FromArgb(14, 165, 233), StartAiVsAiMatch);
-                var btnNew = MakeButton("새 판", Color.FromArgb(185, 28, 28), StartNewMatch);
-                btnRow.Controls.AddRange(new Control[] { btnWorker, btnBase, btnBks, btnRngB, btnFac, btnTur, btnInf, btnRng, btnHvy, btnHeal, btnCamReset, _btnFlowDebug, _btnSpeed, _btnPause, _btnView, _btnP1Ai, _btnP2Ai, btnAiVsAi, _btnReplay, btnNew });
-            }
-
-            topPanel.Controls.Add(btnRow);
-            topPanel.Controls.Add(infoRow);
-
-            // ── 하단 조작 안내 바 ──
-            var bottomBar = new Label
-            {
-                Dock = DockStyle.Bottom,
-                Height = 26,
-                BackColor = Color.FromArgb(20, 27, 39),
-                ForeColor = Color.FromArgb(148, 163, 184),
-                Font = new Font("Malgun Gothic", 8.5f),
-                TextAlign = ContentAlignment.MiddleCenter,
-                Text = "256x256 순수채집 RTS: A(시안/생체)·B(에메랄드/기계) 1자원1유닛 점유 | N 멀티본진 · B 병영(1보병) · R 사격장(2원거리) · G 공장(3전차) · T 포탑 · 4 일꾼 | WASD/휠/QE 카메라"
-            };
-
-            // ── 중앙 3D OpenGL 뷰포트 ──
+            // ── 전체 창을 채우는 3D OpenGL 뷰포트 + 2D 오소그래픽 플로팅 HUD ──
             _glView = new OpenGlViewport { Dock = DockStyle.Fill };
             _glView.MouseDown += OnViewMouseDown;
             _glView.MouseMove += OnViewMouseMove;
             _glView.MouseUp += OnViewMouseUp;
             _glView.MouseDoubleClick += OnViewDoubleClick;
             _glView.MouseWheel += OnViewMouseWheel;
-
-            // 접속 대기 / 승패 배너 (필요할 때만 표시)
-            _lblBanner = new Label
-            {
-                Visible = false,
-                AutoSize = false,
-                Height = 56,
-                Dock = DockStyle.Top,
-                BackColor = Color.FromArgb(30, 41, 59),
-                ForeColor = Color.Gold,
-                Font = new Font("Malgun Gothic", 12f, FontStyle.Bold),
-                TextAlign = ContentAlignment.MiddleCenter
-            };
-
             Controls.Add(_glView);
-            Controls.Add(_lblBanner);
-            Controls.Add(topPanel);
-            Controls.Add(bottomBar);
 
             KeyDown += OnFormKeyDown;
             KeyUp += OnFormKeyUp;
@@ -212,21 +117,32 @@ namespace LockstepKit.Playtest
             _frameTimer.Start();
         }
 
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            // Tab 키가 포커스 이동으로 먹히지 않고 HUD 컨텍스트 순환으로 직접 들어오도록 가로챔
+            if ((keyData & Keys.KeyCode) == Keys.Tab)
+            {
+                HandleContextTabCycle();
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
         private void ApplyWindowPlacement()
         {
-            var area = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1600, 900);
+            var area = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1920, 1080);
             if (string.Equals(_opt.WindowPos, "left", StringComparison.OrdinalIgnoreCase))
             {
                 StartPosition = FormStartPosition.Manual;
                 int w = Math.Max(640, area.Width / 2 - 8);
-                int h = Math.Min(820, area.Height - 40);
+                int h = Math.Min(900, area.Height - 40);
                 Bounds = new Rectangle(area.Left + 4, area.Top + (area.Height - h) / 2, w, h);
             }
             else if (string.Equals(_opt.WindowPos, "right", StringComparison.OrdinalIgnoreCase))
             {
                 StartPosition = FormStartPosition.Manual;
                 int w = Math.Max(640, area.Width / 2 - 8);
-                int h = Math.Min(820, area.Height - 40);
+                int h = Math.Min(900, area.Height - 40);
                 Bounds = new Rectangle(area.Left + area.Width / 2 + 4, area.Top + (area.Height - h) / 2, w, h);
             }
             else if (string.Equals(_opt.WindowPos, "tl", StringComparison.OrdinalIgnoreCase)
@@ -239,36 +155,14 @@ namespace LockstepKit.Playtest
                 int hh = Math.Max(380, area.Height / 2 - 4);
                 bool isRight = _opt.WindowPos.EndsWith("r", StringComparison.OrdinalIgnoreCase);
                 bool isBottom = _opt.WindowPos.StartsWith("b", StringComparison.OrdinalIgnoreCase);
-                Bounds = new Rectangle(
-                    area.Left + (isRight ? hw + 4 : 2),
-                    area.Top + (isBottom ? hh + 4 : 2),
-                    hw, hh);
+                Bounds = new Rectangle(area.Left + (isRight ? hw + 4 : 2), area.Top + (isBottom ? hh + 4 : 2), hw, hh);
             }
             else
             {
-                Width = 1280;
-                Height = 820;
+                Width = Math.Min(1600, area.Width - 40);
+                Height = Math.Min(940, area.Height - 40);
                 StartPosition = FormStartPosition.CenterScreen;
             }
-        }
-
-        private Button MakeButton(string text, Color bg, Action onClick)
-        {
-            var b = new Button
-            {
-                Text = text,
-                AutoSize = true,
-                Height = 28,
-                FlatStyle = FlatStyle.Flat,
-                BackColor = bg,
-                ForeColor = Color.White,
-                Font = new Font("Malgun Gothic", 8.5f, FontStyle.Bold),
-                Margin = new Padding(0, 0, 5, 0),
-                TabStop = false
-            };
-            b.FlatAppearance.BorderSize = 0;
-            b.Click += (_, __) => { onClick(); _glView.Focus(); };
-            return b;
         }
 
         #region 세션 통합 접근자
@@ -280,77 +174,495 @@ namespace LockstepKit.Playtest
         private int CurrentTick => _opt.IsNetworkMode ? _netSession.CurrentTick : _localSession.CurrentTick;
         private int DesyncCount => _opt.IsNetworkMode ? _netSession.DesyncCount : _localSession.DesyncCount;
 
-        private void IssueTrain(UnitKind kind)
-        {
-            if (_opt.IsNetworkMode) _netSession.IssueTrain(kind);
-            else _localSession.IssueTrain(kind);
-        }
-
-        private void IssueGather(int[] ids, int resourceNodeId)
-        {
-            if (_opt.IsNetworkMode) _netSession.IssueGather(ids, resourceNodeId);
-            else _localSession.IssueGather(ids, resourceNodeId);
-        }
-
-        private void IssueBuild(int[] ids, UnitKind kind, int xMm, int yMm)
-        {
-            if (_opt.IsNetworkMode) _netSession.IssueBuild(ids, kind, xMm, yMm);
-            else _localSession.IssueBuild(ids, kind, xMm, yMm);
-        }
-
-        private void IssueConstructAssist(int[] ids, int buildingId)
-        {
-            if (_opt.IsNetworkMode) _netSession.IssueConstructAssist(ids, buildingId);
-            else _localSession.IssueConstructAssist(ids, buildingId);
-        }
-
-        private void EnterBuildMode(UnitKind kind)
-        {
-            if (CurrentMode != SessionMode.Live) return;
-            _attackMoveMode = false;
-            _buildPlacementKind = kind;
-            _glView.Cursor = Cursors.Cross;
-        }
-
-        private void CancelBuildMode()
-        {
-            _buildPlacementKind = null;
-            if (!_attackMoveMode) _glView.Cursor = Cursors.Default;
-        }
-
-        private void IssueMove(int[] ids, int x, int y, bool attackMove)
-        {
-            if (_opt.IsNetworkMode) _netSession.IssueMove(ids, x, y, attackMove);
-            else _localSession.IssueMove(ids, x, y, attackMove);
-        }
-
-        private void IssueAttack(int[] ids, int targetId)
-        {
-            if (_opt.IsNetworkMode) _netSession.IssueAttack(ids, targetId);
-            else _localSession.IssueAttack(ids, targetId);
-        }
-
-        private void IssueStop(int[] ids)
-        {
-            if (_opt.IsNetworkMode) _netSession.IssueStop(ids);
-            else _localSession.IssueStop(ids);
-        }
-
-        private void IssueHeal(int[] ids)
-        {
-            if (_opt.IsNetworkMode) _netSession.IssueHeal(ids);
-            else _localSession.IssueHeal(ids);
-        }
+        private void IssueMove(int[] ids, int x, int y, bool attackMove) { if (_opt.IsNetworkMode) _netSession.IssueMove(ids, x, y, attackMove); else _localSession.IssueMove(ids, x, y, attackMove); }
+        private void IssueAttack(int[] ids, int targetId) { if (_opt.IsNetworkMode) _netSession.IssueAttack(ids, targetId); else _localSession.IssueAttack(ids, targetId); }
+        private void IssueStop(int[] ids) { if (_opt.IsNetworkMode) _netSession.IssueStop(ids); else _localSession.IssueStop(ids); }
+        private void IssueHoldPosition(int[] ids) { if (_opt.IsNetworkMode) _netSession.IssueHoldPosition(ids); else _localSession.IssueHoldPosition(ids); }
+        private void IssuePatrol(int[] ids, int x, int y) { if (_opt.IsNetworkMode) _netSession.IssuePatrol(ids, x, y); else _localSession.IssuePatrol(ids, x, y); }
+        private void IssueFormationOrRetreat(int[] ids, byte mode) { if (_opt.IsNetworkMode) _netSession.IssueFormationOrRetreat(ids, mode); else _localSession.IssueFormationOrRetreat(ids, mode); }
+        private void IssueSetRally(int x, int y) { if (_opt.IsNetworkMode) _netSession.IssueSetRally(x, y); else _localSession.IssueSetRally(x, y); }
+        private void IssueGather(int[] ids, int nodeId) { if (_opt.IsNetworkMode) _netSession.IssueGather(ids, nodeId); else _localSession.IssueGather(ids, nodeId); }
+        private void IssueBuild(int[] ids, UnitKind kind, int x, int y) { if (_opt.IsNetworkMode) _netSession.IssueBuild(ids, kind, x, y); else _localSession.IssueBuild(ids, kind, x, y); }
+        private void IssueConstructAssist(int[] ids, int bldgId) { if (_opt.IsNetworkMode) _netSession.IssueConstructAssist(ids, bldgId); else _localSession.IssueConstructAssist(ids, bldgId); }
+        private void IssueAutoConstructAssist(int bldgId) { if (_opt.IsNetworkMode) _netSession.IssueAutoConstructAssist(bldgId); else _localSession.IssueAutoConstructAssist(bldgId); }
+        private void IssueHeal(int[] ids) { if (_opt.IsNetworkMode) _netSession.IssueHeal(ids); else _localSession.IssueHeal(ids); }
+        private void IssueCancelOrDestroyBuilding(int bldgId) { if (_opt.IsNetworkMode) _netSession.IssueCancelOrDestroyBuilding(bldgId); else _localSession.IssueCancelOrDestroyBuilding(bldgId); }
+        private void IssueRepairBuilding(int bldgId) { if (_opt.IsNetworkMode) _netSession.IssueRepairBuilding(bldgId); else _localSession.IssueRepairBuilding(bldgId); }
+        private void IssueSetAutoPolicy(byte[] payload) { if (_opt.IsNetworkMode) _netSession.IssueSetAutoPolicy(payload); else _localSession.IssueSetAutoPolicy(payload); }
+        private void IssueResearchAction(byte action, byte kind) { if (_opt.IsNetworkMode) _netSession.IssueResearchAction(action, kind); else _localSession.IssueResearchAction(action, kind); }
+        private void IssueSetStance(int[] ids, UnitStance stance) { if (_opt.IsNetworkMode) _netSession.IssueSetStance(ids, stance); else _localSession.IssueSetStance(ids, stance); }
+        private void IssueToggleBuildingAutoProd(int bldgId) { if (_opt.IsNetworkMode) _netSession.IssueToggleBuildingAutoProd(bldgId); else _localSession.IssueToggleBuildingAutoProd(bldgId); }
+        private void IssueTrainAtBuilding(int bldgId) { if (_opt.IsNetworkMode) _netSession.IssueTrainAtBuilding(bldgId); else _localSession.IssueTrainAtBuilding(bldgId); }
 
         #endregion
 
-        #region 버튼 / 단축키
+        #region HUD 액션 & 커맨드 실행
 
-        private void ToggleFlowFieldDebug()
+        private void ShowToast(string msg)
         {
-            _glView.ShowFlowFieldDebug = !_glView.ShowFlowFieldDebug;
-            _btnFlowDebug.Text = _glView.ShowFlowFieldDebug ? "V:FF표시:ON" : "V:FF표시:OFF";
-            _btnFlowDebug.BackColor = _glView.ShowFlowFieldDebug ? Color.FromArgb(14, 116, 144) : Color.FromArgb(51, 65, 85);
+            _hud.ToastText = msg;
+            _hud.ToastTimer = 2.4f;
+        }
+
+        private void SwitchCentralTab(HudCentralTab tab, int buildingId = -1)
+        {
+            _hud.CentralTab = tab;
+            _hud.SelectedBuildingId = tab == HudCentralTab.Building ? buildingId : -1;
+            if (tab != HudCentralTab.Build && _hud.TargetMode == HudTargetMode.Build)
+                ClearTargetMode();
+            _hud.AutoReturnTimer = (tab == HudCentralTab.Prod || tab == HudCentralTab.Research) ? 5.0f : 0f;
+        }
+
+        private void ResetAutoReturn()
+        {
+            if (_hud.CentralTab == HudCentralTab.Prod || _hud.CentralTab == HudCentralTab.Research)
+                _hud.AutoReturnTimer = 5.0f;
+        }
+
+        private void EnterTargetMode(HudTargetMode mode, UnitKind? buildKind = null)
+        {
+            if (CurrentMode != SessionMode.Live) return;
+            _hud.TargetMode = mode;
+            _hud.BuildPlacementKind = buildKind;
+            _glView.Cursor = Cursors.Cross;
+        }
+
+        private void ClearTargetMode()
+        {
+            _hud.TargetMode = HudTargetMode.None;
+            _hud.BuildPlacementKind = null;
+            _glView.Cursor = Cursors.Default;
+        }
+
+        private int[] GetActiveCombatSelectionOrAll()
+        {
+            if (_selectedIds.Count > 0) return ToArray(_selectedIds);
+            var rts = ActiveSystem;
+            if (rts == null) return Array.Empty<int>();
+            int me = ControlledPlayerId;
+            var all = new List<int>(32);
+            for (int i = 0; i < rts.Units.Count; i++)
+            {
+                var u = rts.Units[i];
+                if (u.OwnerId == me && u.Hp > 0 && PlaytestRtsSystem.IsCombatUnit(u.Kind))
+                    all.Add(u.Id);
+            }
+            return all.ToArray();
+        }
+
+        private void SendPolicyUpdate(
+            bool? autoOps = null,
+            AutoGatherPolicy? gatherPolicy = null,
+            bool? saveMode = null,
+            bool? autoWorker = null,
+            bool? autoJoin = null,
+            int? infWt = null,
+            int? rngWt = null,
+            int? hvyWt = null)
+        {
+            var rts = ActiveSystem;
+            if (rts == null || CurrentMode != SessionMode.Live) return;
+            var cur = rts.GetPlayerAuto(ControlledPlayerId);
+            byte[] p =
+            {
+                (byte)((autoOps ?? cur.AutoOpsEnabled) ? 1 : 0),
+                (byte)(gatherPolicy ?? cur.GatherPolicy),
+                (byte)((saveMode ?? cur.SaveMode) ? 1 : 0),
+                (byte)((autoWorker ?? cur.AutoWorker) ? 1 : 0),
+                (byte)((autoJoin ?? cur.AutoJoin) ? 1 : 0),
+                (byte)(infWt ?? cur.InfantryWeight),
+                (byte)(rngWt ?? cur.RangerWeight),
+                (byte)(hvyWt ?? cur.HeavyWeight),
+            };
+            IssueSetAutoPolicy(p);
+            ResetAutoReturn();
+        }
+
+        private void HandleHudAction(HudActionKind action, int param)
+        {
+            switch (action)
+            {
+                case HudActionKind.SwitchTab:
+                    SwitchCentralTab((HudCentralTab)param);
+                    break;
+                case HudActionKind.SelectBucket:
+                    SelectRoleBucket(param);
+                    break;
+                case HudActionKind.SelectGroup:
+                    SelectCustomGroup(param);
+                    break;
+                case HudActionKind.SaveGroup:
+                    SaveCustomGroup(param);
+                    break;
+                case HudActionKind.FilterUnitKind:
+                    FilterByUnitKind((UnitKind)param);
+                    break;
+                case HudActionKind.DeckCell:
+                    ExecuteDeckCell(param);
+                    break;
+                case HudActionKind.CycleStance:
+                    CycleStance();
+                    break;
+                case HudActionKind.ToggleQueue:
+                    _hud.QueueMode = !_hud.QueueMode;
+                    break;
+                case HudActionKind.ApplyProdPreset:
+                    ApplyProdPreset(param);
+                    break;
+                case HudActionKind.SetBuildCat:
+                    _hud.BuildCat = param;
+                    break;
+                case HudActionKind.ToggleMonitor:
+                    _hud.MonitorCollapsed = !_hud.MonitorCollapsed;
+                    break;
+                case HudActionKind.InspectBuilding:
+                    SwitchCentralTab(HudCentralTab.Building, param);
+                    FocusCameraOnUnit(param);
+                    break;
+                case HudActionKind.CameraFocusSquad:
+                    FocusCameraOnSelectionOrBase();
+                    break;
+                case HudActionKind.CameraHome:
+                    FocusCameraOnBase();
+                    break;
+                case HudActionKind.CameraRotLeft:
+                    _glView.RotateYaw(-30f);
+                    break;
+                case HudActionKind.CameraRotRight:
+                    _glView.RotateYaw(30f);
+                    break;
+                case HudActionKind.CancelOrReturn:
+                    CancelOrReturn(clearSelection: false);
+                    break;
+                case HudActionKind.ToggleSessionPopup:
+                    _hud.SessionPopupOpen = !_hud.SessionPopupOpen;
+                    break;
+                case HudActionKind.SetPreset:
+                    _hud.Preset = (HudControlPreset)param;
+                    ShowToast(_hud.Preset == HudControlPreset.WasdCamera ? "프리셋: WASD 카메라 (명령 RTYU/FGHJ)" : "프리셋: 명령 중심 (QWER/ASDF · 탭 G·B·T)");
+                    break;
+                case HudActionKind.ToggleAutoReturn:
+                    _hud.AutoReturnEnabled = !_hud.AutoReturnEnabled;
+                    break;
+                case HudActionKind.ToggleSpeed:
+                    ToggleSpeed();
+                    break;
+                case HudActionKind.TogglePause:
+                    TogglePause();
+                    break;
+                case HudActionKind.StartReplay:
+                    StartReplay();
+                    _hud.SessionPopupOpen = false;
+                    break;
+                case HudActionKind.ToggleFlowField:
+                    _glView.ShowFlowFieldDebug = !_glView.ShowFlowFieldDebug;
+                    break;
+                case HudActionKind.ToggleView:
+                    if (!_opt.IsNetworkMode)
+                    {
+                        _localSession.ViewedPlayerId = _localSession.ViewedPlayerId == 1 ? 2 : 1;
+                        _selectedIds.Clear();
+                        ShowToast($"조작 시점 전환: P{_localSession.ViewedPlayerId}");
+                    }
+                    break;
+                case HudActionKind.ToggleP1Ai:
+                    if (!_opt.IsNetworkMode) _localSession.P1AiEnabled = !_localSession.P1AiEnabled;
+                    break;
+                case HudActionKind.ToggleP2Ai:
+                    if (!_opt.IsNetworkMode) _localSession.P2AiEnabled = !_localSession.P2AiEnabled;
+                    break;
+                case HudActionKind.ToggleNetAi:
+                    if (_opt.IsNetworkMode) _netSession.AiEnabled = !_netSession.AiEnabled;
+                    break;
+                case HudActionKind.StartAiVsAi:
+                    StartAiVsAiMatch();
+                    _hud.SessionPopupOpen = false;
+                    break;
+                case HudActionKind.StartNewMatch:
+                    StartNewMatch();
+                    _hud.SessionPopupOpen = false;
+                    break;
+            }
+        }
+
+        private void ExecuteDeckCell(int idx)
+        {
+            if (CurrentMode != SessionMode.Live) return;
+            var rts = ActiveSystem;
+            if (rts == null) return;
+
+            if (_hud.CentralTab == HudCentralTab.Combat)
+            {
+                var ids = GetActiveCombatSelectionOrAll();
+                switch (idx)
+                {
+                    case 0: EnterTargetMode(HudTargetMode.Move); break;
+                    case 1: EnterTargetMode(HudTargetMode.AttackMove); break;
+                    case 2: EnterTargetMode(HudTargetMode.Attack); break;
+                    case 3: EnterTargetMode(HudTargetMode.Patrol); break;
+                    case 4: if (ids.Length > 0) { IssueHoldPosition(ids); ShowToast($"위치 사수 ({ids.Length}기)"); } break;
+                    case 5: if (ids.Length > 0) { IssueStop(ids); ShowToast($"정지 ({ids.Length}기)"); } break;
+                    case 6: if (ids.Length > 0) { IssueFormationOrRetreat(ids, 2); ShowToast($"본진 긴급 후퇴 ({ids.Length}기)"); } break;
+                    case 7:
+                        _hud.FormationSpread = !_hud.FormationSpread;
+                        if (ids.Length > 0) IssueFormationOrRetreat(ids, _hud.FormationSpread ? (byte)0 : (byte)1);
+                        ShowToast(_hud.FormationSpread ? "대형: 산개 전개" : "대형: 전열 정렬");
+                        break;
+                    case 8: if (ids.Length > 0) { IssueHeal(ids); ShowToast("긴급 회복 발동 (-40A)"); } break;
+                    case 9: if (ids.Length > 0) { IssueFormationOrRetreat(ids, 0); ShowToast("산개 전개"); } break;
+                    case 10: if (ids.Length > 0) { IssueFormationOrRetreat(ids, 1); ShowToast("전열 정렬 (보병 앞·원거리 뒤)"); } break;
+                    case 11: CycleStance(); break;
+                }
+            }
+            else if (_hud.CentralTab == HudCentralTab.Prod)
+            {
+                var cur = rts.GetPlayerAuto(ControlledPlayerId);
+                switch (idx)
+                {
+                    case 0: SendPolicyUpdate(autoOps: true, gatherPolicy: AutoGatherPolicy.Auto); ShowToast("자동 채집: 생산비중 자동맞춤"); break;
+                    case 1: SendPolicyUpdate(autoOps: true, gatherPolicy: AutoGatherPolicy.FocusA); ShowToast("자동 채집: A자원 집중 (80:20)"); break;
+                    case 2: SendPolicyUpdate(autoOps: true, gatherPolicy: AutoGatherPolicy.Balanced); ShowToast("자동 채집: A/B 균형 (50:50)"); break;
+                    case 3: SendPolicyUpdate(autoOps: true, gatherPolicy: AutoGatherPolicy.FocusB); ShowToast("자동 채집: B자원 집중 (25:75)"); break;
+                    case 4: SendPolicyUpdate(autoOps: true, infWt: (cur.InfantryWeight + 1) % 4); break;
+                    case 5: SendPolicyUpdate(autoOps: true, rngWt: (cur.RangerWeight + 1) % 4); break;
+                    case 6: SendPolicyUpdate(autoOps: true, hvyWt: (cur.HeavyWeight + 1) % 4); break;
+                    case 7: SendPolicyUpdate(autoOps: !cur.AutoOpsEnabled); ShowToast(!cur.AutoOpsEnabled ? "자동 채집·생산 ON" : "자동 채집·생산 OFF"); break;
+                    case 8: SendPolicyUpdate(autoOps: true, autoWorker: !cur.AutoWorker); break;
+                    case 9: SendPolicyUpdate(autoOps: true, saveMode: !cur.SaveMode); ShowToast(!cur.SaveMode ? "자원 비축 ON (자동생산 일시정지)" : "자원 비축 OFF"); break;
+                    case 10: EnterTargetMode(HudTargetMode.Rally); ShowToast("전선 집결지 지점을 좌클릭하세요"); break;
+                    case 11: SendPolicyUpdate(autoOps: true, autoJoin: !cur.AutoJoin); break;
+                }
+            }
+            else if (_hud.CentralTab == HudCentralTab.Build)
+            {
+                if (idx == 11) { EnterTargetMode(HudTargetMode.Demolish); return; }
+                UnitKind? targetKind = null;
+                if (_hud.BuildCat == 0 || _hud.BuildCat == 1)
+                {
+                    if (idx == 0) targetKind = UnitKind.Barracks;
+                    else if (idx == 1) targetKind = UnitKind.Range;
+                    else if (idx == 2) targetKind = UnitKind.Factory;
+                }
+                if (_hud.BuildCat == 0)
+                {
+                    if (idx == 4) targetKind = UnitKind.Base;
+                    else if (idx == 5) targetKind = UnitKind.Turret;
+                }
+                else if (_hud.BuildCat == 2)
+                {
+                    if (idx == 0) targetKind = UnitKind.Base;
+                    else if (idx == 1) targetKind = UnitKind.Turret;
+                }
+                if (targetKind.HasValue)
+                    EnterTargetMode(HudTargetMode.Build, targetKind.Value);
+            }
+            else if (_hud.CentralTab == HudCentralTab.Research)
+            {
+                if (idx >= 0 && idx < 4)
+                {
+                    IssueResearchAction(0, (byte)idx);
+                    ShowToast($"연구 요청: {GlHudRenderer.GetResearchKoreanName((ResearchKind)idx)}");
+                    ResetAutoReturn();
+                }
+                else if (idx == 8) { IssueResearchAction(1, 0); ResetAutoReturn(); }
+                else if (idx == 9) { IssueResearchAction(2, 0); ResetAutoReturn(); }
+            }
+            else if (_hud.CentralTab == HudCentralTab.Building)
+            {
+                var b = rts.FindUnit(_hud.SelectedBuildingId);
+                if (b == null || b.Hp <= 0) { SwitchCentralTab(HudCentralTab.Combat); return; }
+
+                if (b.IsUnderConstruction)
+                {
+                    if (idx == 0) { IssueAutoConstructAssist(b.Id); ShowToast("가장 가까운 여유 일꾼 협동 건설 파견"); }
+                    else if (idx == 11) { IssueCancelOrDestroyBuilding(b.Id); SwitchCentralTab(HudCentralTab.Combat); ShowToast("건설 취소 (자원 75% 환급)"); }
+                }
+                else if (b.Kind == UnitKind.Turret)
+                {
+                    if (idx == 0) IssueToggleBuildingAutoProd(b.Id);
+                    else if (idx == 4) { IssueRepairBuilding(b.Id); ShowToast("포탑 긴급 수리 (-30A)"); }
+                    else if (idx == 11) { IssueCancelOrDestroyBuilding(b.Id); SwitchCentralTab(HudCentralTab.Combat); }
+                }
+                else
+                {
+                    if (idx == 0) IssueToggleBuildingAutoProd(b.Id);
+                    else if (idx == 1) { IssueTrainAtBuilding(b.Id); ShowToast($"{GlHudRenderer.GetBuildingKoreanName(b.Kind)} 수동 1기 생산 요청"); }
+                    else if (idx == 2) EnterTargetMode(HudTargetMode.Rally);
+                    else if (idx == 3) SwitchCentralTab(HudCentralTab.Prod);
+                    else if (idx == 4) { IssueRepairBuilding(b.Id); ShowToast("건물 긴급 수리 (-30A)"); }
+                    else if (idx == 11) { IssueCancelOrDestroyBuilding(b.Id); SwitchCentralTab(HudCentralTab.Combat); }
+                }
+            }
+        }
+
+        private void ApplyProdPreset(int presetIdx)
+        {
+            _prodPresetIdx = presetIdx % 3;
+            if (_prodPresetIdx == 0) { SendPolicyUpdate(autoOps: true, infWt: 2, rngWt: 2, hvyWt: 1); ShowToast("조합 프리셋: 균형 (보2 · 원2 · 전1)"); }
+            else if (_prodPresetIdx == 1) { SendPolicyUpdate(autoOps: true, infWt: 3, rngWt: 2, hvyWt: 0); ShowToast("조합 프리셋: 보병 돌격 (보3 · 원2)"); }
+            else { SendPolicyUpdate(autoOps: true, infWt: 1, rngWt: 1, hvyWt: 3); ShowToast("조합 프리셋: 기갑 화력 (보1 · 원1 · 전3)"); }
+        }
+
+        private void HandleContextTabCycle()
+        {
+            if (_hud.CentralTab == HudCentralTab.Combat)
+            {
+                var rts = ActiveSystem;
+                if (rts == null) return;
+                UnitKind[] order = { UnitKind.Infantry, UnitKind.Ranger, UnitKind.Heavy };
+                var alive = new List<UnitKind>(3);
+                for (int i = 0; i < order.Length; i++)
+                    if (rts.CountUnitsOfKind(ControlledPlayerId, order[i]) > 0) alive.Add(order[i]);
+                if (alive.Count == 0) return;
+
+                UnitKind? single = GetSingleSelectedKind(rts);
+                if (!single.HasValue) FilterByUnitKind(alive[0]);
+                else
+                {
+                    int next = alive.IndexOf(single.Value) + 1;
+                    if (next >= alive.Count) SelectRoleBucket(0);
+                    else FilterByUnitKind(alive[next]);
+                }
+            }
+            else if (_hud.CentralTab == HudCentralTab.Prod)
+            {
+                ApplyProdPreset((_prodPresetIdx + 1) % 3);
+            }
+            else if (_hud.CentralTab == HudCentralTab.Build)
+            {
+                _hud.BuildCat = (_hud.BuildCat + 1) % 3;
+            }
+        }
+
+        private UnitKind? GetSingleSelectedKind(PlaytestRtsSystem rts)
+        {
+            UnitKind? found = null;
+            foreach (int id in _selectedIds)
+            {
+                var u = rts.FindUnit(id);
+                if (u == null || u.Hp <= 0 || PlaytestRtsSystem.IsBuilding(u.Kind)) continue;
+                if (!found.HasValue) found = u.Kind;
+                else if (found.Value != u.Kind) return null;
+            }
+            return found;
+        }
+
+        private void CycleStance()
+        {
+            _hud.CurrentStance = (UnitStance)(((int)_hud.CurrentStance + 1) % 3);
+            var ids = GetActiveCombatSelectionOrAll();
+            if (ids.Length > 0) IssueSetStance(ids, _hud.CurrentStance);
+            ShowToast($"교전 태세 → {(_hud.CurrentStance == UnitStance.Aggressive ? "공격적" : (_hud.CurrentStance == UnitStance.Defensive ? "방어적" : "비공격"))}");
+        }
+
+        private void SelectRoleBucket(int bucket)
+        {
+            var rts = ActiveSystem;
+            if (rts == null) return;
+            _selectedIds.Clear();
+            int me = ControlledPlayerId;
+            for (int i = 0; i < rts.Units.Count; i++)
+            {
+                var u = rts.Units[i];
+                if (u.OwnerId != me || u.Hp <= 0 || !PlaytestRtsSystem.IsCombatUnit(u.Kind)) continue;
+                bool match = bucket == 0
+                    || (bucket == 1 && u.Kind == UnitKind.Infantry)
+                    || (bucket == 2 && u.Kind == UnitKind.Ranger)
+                    || (bucket == 3 && u.Kind == UnitKind.Heavy);
+                if (match) _selectedIds.Add(u.Id);
+            }
+            SwitchCentralTab(HudCentralTab.Combat);
+        }
+
+        private void FilterByUnitKind(UnitKind kind)
+        {
+            var rts = ActiveSystem;
+            if (rts == null) return;
+            _selectedIds.Clear();
+            int me = ControlledPlayerId;
+            for (int i = 0; i < rts.Units.Count; i++)
+            {
+                var u = rts.Units[i];
+                if (u.OwnerId == me && u.Hp > 0 && u.Kind == kind)
+                    _selectedIds.Add(u.Id);
+            }
+            SwitchCentralTab(HudCentralTab.Combat);
+        }
+
+        private void SaveCustomGroup(int slot)
+        {
+            if (slot < 0 || slot >= 4) return;
+            _customGroups[slot].Clear();
+            foreach (int id in _selectedIds) _customGroups[slot].Add(id);
+            _hud.HasGroup[slot] = _customGroups[slot].Count > 0;
+            ShowToast($"편대 {slot + 1} 등록 ({_customGroups[slot].Count}기)");
+        }
+
+        private void SelectCustomGroup(int slot)
+        {
+            if (slot < 0 || slot >= 4 || _customGroups[slot].Count == 0) return;
+            var rts = ActiveSystem;
+            if (rts == null) return;
+            _selectedIds.Clear();
+            foreach (int id in _customGroups[slot])
+            {
+                var u = rts.FindUnit(id);
+                if (u != null && u.Hp > 0) _selectedIds.Add(id);
+            }
+            SwitchCentralTab(HudCentralTab.Combat);
+        }
+
+        private void FocusCameraOnBase()
+        {
+            var rts = ActiveSystem;
+            var b = rts?.FindBase(ControlledPlayerId);
+            if (b != null)
+            {
+                _glView.CamX = b.Xmm / 1000f;
+                _glView.CamZ = b.Ymm / 1000f;
+                _glView.CamDist = 95f;
+                _glView.UpdateCameraMatrices();
+            }
+            else _glView.ResetCamera();
+        }
+
+        private void FocusCameraOnUnit(int unitId)
+        {
+            var u = ActiveSystem?.FindUnit(unitId);
+            if (u == null) return;
+            _glView.CamX = u.Xmm / 1000f;
+            _glView.CamZ = u.Ymm / 1000f;
+            _glView.UpdateCameraMatrices();
+        }
+
+        private void FocusCameraOnSelectionOrBase()
+        {
+            var rts = ActiveSystem;
+            if (rts != null && _selectedIds.Count > 0)
+            {
+                long sx = 0, sy = 0; int cnt = 0;
+                foreach (int id in _selectedIds)
+                {
+                    var u = rts.FindUnit(id);
+                    if (u != null && u.Hp > 0) { sx += u.Xmm; sy += u.Ymm; cnt++; }
+                }
+                if (cnt > 0)
+                {
+                    _glView.CamX = (sx / cnt) / 1000f;
+                    _glView.CamZ = (sy / cnt) / 1000f;
+                    _glView.UpdateCameraMatrices();
+                    return;
+                }
+            }
+            FocusCameraOnBase();
+        }
+
+        private void CancelOrReturn(bool clearSelection)
+        {
+            if (_hud.SessionPopupOpen) { _hud.SessionPopupOpen = false; return; }
+            if (_hud.TargetMode != HudTargetMode.None) { ClearTargetMode(); return; }
+            if (_hud.CentralTab != HudCentralTab.Combat) { SwitchCentralTab(HudCentralTab.Combat); return; }
+            if (clearSelection) _selectedIds.Clear();
         }
 
         private void ToggleSpeed()
@@ -359,61 +671,12 @@ namespace LockstepKit.Playtest
             int next = cur == 1 ? 2 : (cur == 2 ? 4 : (cur == 4 ? 8 : 1));
             if (_opt.IsNetworkMode) _netSession.SpeedMultiplier = next;
             else _localSession.SpeedMultiplier = next;
-            _btnSpeed.Text = $"배속:{next}x";
         }
 
         private void TogglePause()
         {
-            if (_opt.IsNetworkMode)
-            {
-                _netSession.IsPaused = !_netSession.IsPaused;
-                _btnPause.Text = _netSession.IsPaused ? "재개" : "일시정지";
-            }
-            else
-            {
-                _localSession.IsPaused = !_localSession.IsPaused;
-                _btnPause.Text = _localSession.IsPaused ? "재개" : "일시정지";
-            }
-        }
-
-        private void ToggleNetAi()
-        {
-            _netSession.AiEnabled = !_netSession.AiEnabled;
-            _btnP1Ai.Text = _netSession.AiEnabled ? "내 AI:ON" : "내 AI:OFF";
-        }
-
-        private void ToggleView()
-        {
-            _localSession.ViewedPlayerId = _localSession.ViewedPlayerId == 1 ? 2 : 1;
-            _selectedIds.Clear();
-            _btnView.Text = _localSession.ViewedPlayerId == 1 ? "시점:P1" : "시점:P2";
-        }
-
-        private void ToggleP1Ai()
-        {
-            _localSession.P1AiEnabled = !_localSession.P1AiEnabled;
-            _btnP1Ai.Text = _localSession.P1AiEnabled ? "P1 AI:ON" : "P1 AI:OFF";
-        }
-
-        private void ToggleP2Ai()
-        {
-            _localSession.P2AiEnabled = !_localSession.P2AiEnabled;
-            _btnP2Ai.Text = _localSession.P2AiEnabled ? "P2 AI:ON" : "P2 AI:OFF";
-        }
-
-        private void StartAiVsAiMatch()
-        {
-            if (_opt.IsNetworkMode) return;
-            _localSession.P1AiEnabled = true;
-            _localSession.P2AiEnabled = true;
-            _btnP1Ai.Text = "P1 AI:ON";
-            _btnP2Ai.Text = "P2 AI:ON";
-            if (_localSession.SpeedMultiplier < 2)
-            {
-                _localSession.SpeedMultiplier = 2;
-                _btnSpeed.Text = "배속:2x";
-            }
-            StartNewMatch();
+            if (_opt.IsNetworkMode) _netSession.IsPaused = !_netSession.IsPaused;
+            else _localSession.IsPaused = !_localSession.IsPaused;
         }
 
         private void StartReplay()
@@ -424,9 +687,18 @@ namespace LockstepKit.Playtest
             if (ok)
             {
                 _selectedIds.Clear();
-                _attackMoveMode = false;
-                _btnPause.Text = "일시정지";
+                ClearTargetMode();
+                SwitchCentralTab(HudCentralTab.Combat);
             }
+        }
+
+        private void StartAiVsAiMatch()
+        {
+            if (_opt.IsNetworkMode) return;
+            _localSession.P1AiEnabled = true;
+            _localSession.P2AiEnabled = true;
+            if (_localSession.SpeedMultiplier < 2) _localSession.SpeedMultiplier = 2;
+            StartNewMatch();
         }
 
         private void StartNewMatch()
@@ -434,86 +706,75 @@ namespace LockstepKit.Playtest
             if (_opt.IsNetworkMode) return;
             _localSession.StartNewLiveMatch();
             _selectedIds.Clear();
+            for (int i = 0; i < 4; i++) { _customGroups[i].Clear(); _hud.HasGroup[i] = false; }
             _pulses.Clear();
-            _attackMoveMode = false;
-            _btnPause.Text = "일시정지";
+            ClearTargetMode();
+            SwitchCentralTab(HudCentralTab.Combat);
+            _initialAutoPolicySent = false;
         }
 
-        private void IssueHealSelected()
-        {
-            if (_selectedIds.Count == 0) SelectAllMyUnits();
-            if (_selectedIds.Count > 0) IssueHeal(ToArray(_selectedIds));
-        }
+        #endregion
 
-        private void SelectAllMyUnits()
-        {
-            var rts = ActiveSystem;
-            if (rts == null) return;
-            _selectedIds.Clear();
-            int me = ControlledPlayerId;
-            for (int i = 0; i < rts.Units.Count; i++)
-            {
-                var u = rts.Units[i];
-                if (u.OwnerId == me && u.Hp > 0 && PlaytestRtsSystem.IsCombatUnit(u.Kind))
-                    _selectedIds.Add(u.Id);
-            }
-        }
+        #region 키보드 입력 (듀얼 프리셋 지원)
 
         private void OnFormKeyDown(object sender, KeyEventArgs e)
         {
             if (e.Control && e.KeyCode == Keys.A)
             {
-                SelectAllMyUnits();
+                SelectRoleBucket(0);
                 e.SuppressKeyPress = true;
                 return;
             }
 
             _heldKeys.Add(e.KeyCode);
 
-            switch (e.KeyCode)
+            if (e.KeyCode == Keys.F12) { _hud.SessionPopupOpen = !_hud.SessionPopupOpen; e.SuppressKeyPress = true; return; }
+            if (e.KeyCode == Keys.Escape) { CancelOrReturn(clearSelection: true); e.SuppressKeyPress = true; return; }
+            if (e.KeyCode == Keys.F9) { ToggleSpeed(); e.SuppressKeyPress = true; return; }
+            if (e.KeyCode == Keys.F10) { StartReplay(); e.SuppressKeyPress = true; return; }
+            if (e.KeyCode == Keys.F11) { _glView.ShowFlowFieldDebug = !_glView.ShowFlowFieldDebug; e.SuppressKeyPress = true; return; }
+            if (e.KeyCode == Keys.P) { TogglePause(); return; }
+            if (_hud.SessionPopupOpen) return;
+
+            // 중앙 덱 탭 직통 전환
+            if (e.KeyCode == Keys.F1) { SwitchCentralTab(HudCentralTab.Combat); e.SuppressKeyPress = true; return; }
+            if (e.KeyCode == Keys.F2) { SwitchCentralTab(HudCentralTab.Prod); e.SuppressKeyPress = true; return; }
+            if (e.KeyCode == Keys.F3) { SwitchCentralTab(HudCentralTab.Build); e.SuppressKeyPress = true; return; }
+            if (e.KeyCode == Keys.F4) { SwitchCentralTab(HudCentralTab.Research); e.SuppressKeyPress = true; return; }
+            if (_hud.Preset == HudControlPreset.CommandFirst)
             {
-                case Keys.D1: IssueTrain(UnitKind.Infantry); break;
-                case Keys.D2: IssueTrain(UnitKind.Ranger); break;
-                case Keys.D3: IssueTrain(UnitKind.Heavy); break;
-                case Keys.D4: IssueTrain(UnitKind.Worker); break;
-                case Keys.N: EnterBuildMode(UnitKind.Base); break;
-                case Keys.B: EnterBuildMode(UnitKind.Barracks); break;
-                case Keys.R: EnterBuildMode(UnitKind.Range); break;
-                case Keys.G: EnterBuildMode(UnitKind.Factory); break;
-                case Keys.T: EnterBuildMode(UnitKind.Turret); break;
-                case Keys.H: IssueHealSelected(); break;
-                case Keys.V: ToggleFlowFieldDebug(); break;
-                case Keys.C:
-                case Keys.Home:
-                    _glView.ResetCamera();
-                    break;
-                case Keys.X:
-                    if (_selectedIds.Count > 0) IssueStop(ToArray(_selectedIds));
-                    _attackMoveMode = false;
-                    _buildPlacementKind = null;
-                    _glView.Cursor = Cursors.Default;
-                    break;
-                case Keys.F:
-                    if (_selectedIds.Count > 0)
-                    {
-                        _buildPlacementKind = null;
-                        _attackMoveMode = true;
-                        _glView.Cursor = Cursors.Cross;
-                    }
-                    break;
-                case Keys.Escape:
-                    _attackMoveMode = false;
-                    _buildPlacementKind = null;
-                    _glView.Cursor = Cursors.Default;
-                    _selectedIds.Clear();
-                    break;
-                case Keys.Space:
-                    if (!_opt.IsNetworkMode)
-                    {
-                        TogglePause();
-                        e.SuppressKeyPress = true;
-                    }
-                    break;
+                if (e.KeyCode == Keys.G) { SwitchCentralTab(HudCentralTab.Prod); return; }
+                if (e.KeyCode == Keys.B) { SwitchCentralTab(HudCentralTab.Build); return; }
+                if (e.KeyCode == Keys.T) { SwitchCentralTab(HudCentralTab.Research); return; }
+            }
+
+            // 모니터 토글 & 카메라
+            if (e.KeyCode == Keys.O) { _hud.MonitorCollapsed = !_hud.MonitorCollapsed; return; }
+            if (e.KeyCode == Keys.Space) { FocusCameraOnSelectionOrBase(); e.SuppressKeyPress = true; return; }
+            if (e.KeyCode == Keys.Home) { FocusCameraOnBase(); return; }
+
+            // 역할군 & 편대 선택
+            if (e.KeyCode == Keys.Oemtilde) { SelectRoleBucket(0); return; }
+            if (e.KeyCode == Keys.D1) { SelectRoleBucket(1); return; }
+            if (e.KeyCode == Keys.D2) { SelectRoleBucket(2); return; }
+            if (e.KeyCode == Keys.D3) { SelectRoleBucket(3); return; }
+            if (e.KeyCode >= Keys.D4 && e.KeyCode <= Keys.D7)
+            {
+                int slot = (int)(e.KeyCode - Keys.D4);
+                if (e.Control) SaveCustomGroup(slot);
+                else SelectCustomGroup(slot);
+                return;
+            }
+
+            // 현재 조작 프리셋에 따른 3×4 커맨드 그리드 인덱스 매핑
+            Keys[] grid = _hud.Preset == HudControlPreset.WasdCamera ? GridKeysWasd : GridKeysCmd;
+            for (int i = 0; i < grid.Length; i++)
+            {
+                if (grid[i] == e.KeyCode)
+                {
+                    ExecuteDeckCell(i);
+                    return;
+                }
             }
         }
 
@@ -524,10 +785,11 @@ namespace LockstepKit.Playtest
 
         #endregion
 
-        #region 마우스 입력 (3D 레이캐스트)
+        #region 마우스 입력 (HUD 히트테스트 우선 → 3D 레이캐스트)
 
         private void OnViewMouseWheel(object sender, MouseEventArgs e)
         {
+            if (_hud.SessionPopupOpen) return;
             float step = Math.Max(3.5f, _glView.CamDist * 0.12f);
             _glView.Zoom(e.Delta > 0 ? -step : step);
         }
@@ -535,6 +797,8 @@ namespace LockstepKit.Playtest
         private void OnViewMouseDown(object sender, MouseEventArgs e)
         {
             _glView.Focus();
+            _lastMousePos = e.Location;
+            _hud.MousePos = e.Location;
 
             if (e.Button == MouseButtons.Middle)
             {
@@ -544,38 +808,40 @@ namespace LockstepKit.Playtest
                 return;
             }
 
-            if (CurrentMode != SessionMode.Live) return;
-
-            if (e.Button == MouseButtons.Left)
+            // 1) OpenGL HUD 히트테스트 우선 처리 (전장으로 클릭 관통 방지!)
+            if (_glView.HitTestHud(e.Location, out var hit))
             {
-                if (_buildPlacementKind.HasValue)
+                if (hit.Action == HudActionKind.Minimap)
                 {
-                    if (_glView.ScreenToWorldMm(e.Location, out int bx, out int by))
+                    if (_glView.MinimapScreenToWorldMm(e.Location, out int mx, out int my))
                     {
-                        var rts = ActiveSystem;
-                        if (rts != null && rts.CanPlaceBuilding(_buildPlacementKind.Value, bx, by))
+                        if (e.Button == MouseButtons.Right || _hud.TargetMode != HudTargetMode.None)
                         {
-                            IssueBuild(ToArray(_selectedIds), _buildPlacementKind.Value, bx, by);
-                            AddPulse(bx, by, 0.25f, 0.90f, 1.0f);
-                            CancelBuildMode();
+                            ExecuteWorldPointTarget(mx, my, isRightClick: e.Button == MouseButtons.Right);
                         }
                         else
                         {
-                            AddPulse(bx, by, 0.98f, 0.28f, 0.28f);
+                            _isMinimapDragging = true;
+                            _glView.CamX = mx / 1000f;
+                            _glView.CamZ = my / 1000f;
+                            _glView.UpdateCameraMatrices();
                         }
                     }
                     return;
                 }
+                if (e.Button == MouseButtons.Left && hit.Action != HudActionKind.BlockOnly)
+                    HandleHudAction(hit.Action, hit.Param);
+                return;
+            }
 
-                if (_attackMoveMode && _selectedIds.Count > 0)
+            if (CurrentMode != SessionMode.Live) return;
+
+            if (e.Button == MouseButtons.Left)
+            {
+                if (_hud.TargetMode != HudTargetMode.None)
                 {
                     if (_glView.ScreenToWorldMm(e.Location, out int wx, out int wy))
-                    {
-                        IssueMove(ToArray(_selectedIds), wx, wy, attackMove: true);
-                        AddPulse(wx, wy, 0.98f, 0.57f, 0.24f);
-                    }
-                    _attackMoveMode = false;
-                    _glView.Cursor = Cursors.Default;
+                        ExecuteWorldPointTarget(wx, wy, isRightClick: false);
                     return;
                 }
 
@@ -585,53 +851,158 @@ namespace LockstepKit.Playtest
             }
             else if (e.Button == MouseButtons.Right)
             {
-                if (_buildPlacementKind.HasValue)
+                if (_hud.TargetMode != HudTargetMode.None)
                 {
-                    CancelBuildMode();
+                    ClearTargetMode();
                     return;
                 }
-                if (_selectedIds.Count == 0) return;
 
-                _attackMoveMode = false;
-                _glView.Cursor = Cursors.Default;
+                // 안전장치: 비전투 탭에서도 전장 우클릭 시 즉시 전투 탭 복귀 + 이동/공격 동시 실행!
+                if (_hud.CentralTab != HudCentralTab.Combat)
+                    SwitchCentralTab(HudCentralTab.Combat);
+
                 if (!_glView.ScreenToWorldMm(e.Location, out int wx, out int wy)) return;
-
-                bool forceAttackMove = (ModifierKeys & Keys.Shift) != 0;
-                var hitEnemy = FindEnemyUnitAt(wx, wy, ControlledPlayerId);
-                if (hitEnemy != null)
-                {
-                    IssueAttack(ToArray(_selectedIds), hitEnemy.Id);
-                    AddPulse(hitEnemy.Xmm, hitEnemy.Ymm, 0.97f, 0.44f, 0.44f);
-                    return;
-                }
-
-                // 일꾼이 포함된 선택에서 광물 노드 우클릭 → 자동 채집!
-                var hitRes = FindResourceNodeAt(wx, wy);
-                if (hitRes != null && HasSelectedWorker())
-                {
-                    IssueGather(ToArray(_selectedIds), hitRes.Id);
-                    AddPulse(hitRes.Xmm, hitRes.Ymm, 0.25f, 0.90f, 1.0f);
-                    return;
-                }
-
-                // 일꾼이 포함된 선택에서 아군 미완공 건물 우클릭 → 협동 건설!
-                var hitFriendly = FindUnitAt(wx, wy, ControlledPlayerId);
-                if (hitFriendly != null && hitFriendly.IsUnderConstruction && HasSelectedWorker())
-                {
-                    IssueConstructAssist(ToArray(_selectedIds), hitFriendly.Id);
-                    AddPulse(hitFriendly.Xmm, hitFriendly.Ymm, 1.0f, 0.78f, 0.25f);
-                    return;
-                }
-
-                IssueMove(ToArray(_selectedIds), wx, wy, attackMove: forceAttackMove);
-                if (forceAttackMove) AddPulse(wx, wy, 0.98f, 0.57f, 0.24f);
-                else AddPulse(wx, wy, 0.29f, 0.87f, 0.50f);
+                ExecuteWorldPointTarget(wx, wy, isRightClick: true);
             }
+        }
+
+        private void ExecuteWorldPointTarget(int wx, int wy, bool isRightClick)
+        {
+            var rts = ActiveSystem;
+            if (rts == null) return;
+
+            if (!isRightClick && _hud.TargetMode == HudTargetMode.Build && _hud.BuildPlacementKind.HasValue)
+            {
+                var kind = _hud.BuildPlacementKind.Value;
+                if (rts.CanPlaceBuilding(kind, wx, wy) && rts.CanAfford(ControlledPlayerId, kind))
+                {
+                    IssueBuild(ToArray(_selectedIds), kind, wx, wy);
+                    AddPulse(wx, wy, 0.98f, 0.78f, 0.22f);
+                    if ((ModifierKeys & Keys.Shift) == 0)
+                    {
+                        ClearTargetMode();
+                        SwitchCentralTab(HudCentralTab.Combat);
+                    }
+                    ShowToast($"{GlHudRenderer.GetBuildingKoreanName(kind)} 건설 착수 (여유 일꾼 자동 파견)");
+                }
+                else
+                {
+                    AddPulse(wx, wy, 0.98f, 0.28f, 0.28f);
+                    ShowToast("배치 불가 지형 또는 자원 부족");
+                }
+                return;
+            }
+
+            if (!isRightClick && _hud.TargetMode == HudTargetMode.Rally)
+            {
+                IssueSetRally(wx, wy);
+                AddPulse(wx, wy, 0.25f, 0.84f, 1.0f);
+                ClearTargetMode();
+                SwitchCentralTab(HudCentralTab.Combat);
+                ShowToast("전선 집결지 설정 완료");
+                return;
+            }
+
+            if (!isRightClick && _hud.TargetMode == HudTargetMode.Demolish)
+            {
+                var hitBldg = FindUnitAt(wx, wy, ControlledPlayerId);
+                if (hitBldg != null && PlaytestRtsSystem.IsBuilding(hitBldg.Kind))
+                {
+                    IssueCancelOrDestroyBuilding(hitBldg.Id);
+                    AddPulse(hitBldg.Xmm, hitBldg.Ymm, 0.98f, 0.32f, 0.42f);
+                    ShowToast($"{GlHudRenderer.GetBuildingKoreanName(hitBldg.Kind)} 철거/취소");
+                }
+                ClearTargetMode();
+                SwitchCentralTab(HudCentralTab.Combat);
+                return;
+            }
+
+            var ids = GetActiveCombatSelectionOrAll();
+            if (ids.Length == 0) return;
+
+            if (!isRightClick && _hud.TargetMode == HudTargetMode.Move)
+            {
+                IssueMove(ids, wx, wy, attackMove: false);
+                AddPulse(wx, wy, 0.29f, 0.87f, 0.50f);
+                ClearTargetMode();
+                return;
+            }
+            if (!isRightClick && _hud.TargetMode == HudTargetMode.AttackMove)
+            {
+                IssueMove(ids, wx, wy, attackMove: true);
+                AddPulse(wx, wy, 0.98f, 0.57f, 0.24f);
+                ClearTargetMode();
+                return;
+            }
+            if (!isRightClick && _hud.TargetMode == HudTargetMode.Patrol)
+            {
+                IssuePatrol(ids, wx, wy);
+                AddPulse(wx, wy, 0.76f, 0.52f, 0.98f);
+                ClearTargetMode();
+                return;
+            }
+            if (!isRightClick && _hud.TargetMode == HudTargetMode.Attack)
+            {
+                var enemy = FindEnemyUnitAt(wx, wy, ControlledPlayerId);
+                if (enemy != null)
+                {
+                    IssueAttack(ids, enemy.Id);
+                    AddPulse(enemy.Xmm, enemy.Ymm, 0.97f, 0.44f, 0.44f);
+                }
+                else
+                {
+                    IssueMove(ids, wx, wy, attackMove: true);
+                    AddPulse(wx, wy, 0.98f, 0.57f, 0.24f);
+                }
+                ClearTargetMode();
+                return;
+            }
+
+            // 스마트 우클릭 보조
+            bool forceAttackMove = (ModifierKeys & Keys.Shift) != 0;
+            var hitEnemy = FindEnemyUnitAt(wx, wy, ControlledPlayerId);
+            if (hitEnemy != null)
+            {
+                IssueAttack(ids, hitEnemy.Id);
+                AddPulse(hitEnemy.Xmm, hitEnemy.Ymm, 0.97f, 0.44f, 0.44f);
+                return;
+            }
+            var hitRes = FindResourceNodeAt(wx, wy);
+            if (hitRes != null && HasSelectedWorker())
+            {
+                IssueGather(ToArray(_selectedIds), hitRes.Id);
+                AddPulse(hitRes.Xmm, hitRes.Ymm, 0.25f, 0.90f, 1.0f);
+                return;
+            }
+            var hitFriendly = FindUnitAt(wx, wy, ControlledPlayerId);
+            if (hitFriendly != null && hitFriendly.IsUnderConstruction && HasSelectedWorker())
+            {
+                IssueConstructAssist(ToArray(_selectedIds), hitFriendly.Id);
+                AddPulse(hitFriendly.Xmm, hitFriendly.Ymm, 1.0f, 0.78f, 0.25f);
+                return;
+            }
+
+            IssueMove(ids, wx, wy, attackMove: forceAttackMove);
+            if (forceAttackMove) AddPulse(wx, wy, 0.98f, 0.57f, 0.24f);
+            else AddPulse(wx, wy, 0.29f, 0.87f, 0.50f);
         }
 
         private void OnViewMouseMove(object sender, MouseEventArgs e)
         {
             _lastMousePos = e.Location;
+            _hud.MousePos = e.Location;
+
+            if (_isMinimapDragging)
+            {
+                if (_glView.MinimapScreenToWorldMm(e.Location, out int mx, out int my))
+                {
+                    _glView.CamX = mx / 1000f;
+                    _glView.CamZ = my / 1000f;
+                    _glView.UpdateCameraMatrices();
+                }
+                return;
+            }
+
             if (_isCameraPanning)
             {
                 float scale = _glView.CamDist * 0.0022f;
@@ -646,6 +1017,11 @@ namespace LockstepKit.Playtest
 
         private void OnViewMouseUp(object sender, MouseEventArgs e)
         {
+            if (e.Button == MouseButtons.Left && _isMinimapDragging)
+            {
+                _isMinimapDragging = false;
+                return;
+            }
             if (e.Button == MouseButtons.Middle && _isCameraPanning)
             {
                 _isCameraPanning = false;
@@ -662,20 +1038,28 @@ namespace LockstepKit.Playtest
             int dx = Math.Abs(e.X - _dragStart.X);
             int dy = Math.Abs(e.Y - _dragStart.Y);
             bool additive = (ModifierKeys & Keys.Shift) != 0;
-            if (!additive) _selectedIds.Clear();
-
             int me = ControlledPlayerId;
+
             if (dx < 6 && dy < 6)
             {
                 if (_glView.ScreenToWorldMm(e.Location, out int wx, out int wy))
                 {
                     var hit = FindUnitAt(wx, wy, ownerFilter: me);
-                    if (hit != null && !PlaytestRtsSystem.IsBuilding(hit.Kind))
-                        _selectedIds.Add(hit.Id);
+                    if (hit != null && PlaytestRtsSystem.IsBuilding(hit.Kind))
+                    {
+                        // 아군 건물 좌클릭 → 하단 중앙 건물 인스펙터 표시!
+                        SwitchCentralTab(HudCentralTab.Building, hit.Id);
+                        AddPulse(hit.Xmm, hit.Ymm, 0.96f, 0.45f, 0.72f);
+                        return;
+                    }
+                    if (!additive) _selectedIds.Clear();
+                    if (hit != null) _selectedIds.Add(hit.Id);
+                    SwitchCentralTab(HudCentralTab.Combat);
                 }
             }
             else
             {
+                if (!additive) _selectedIds.Clear();
                 var rect = NormalizeRect(_dragStart, e.Location);
                 float alpha = InterpFactor;
                 for (int i = 0; i < rts.Units.Count; i++)
@@ -688,27 +1072,22 @@ namespace LockstepKit.Playtest
                     if (_glView.WorldToScreen(ux, uy, uz, out var sp) && rect.Contains(Point.Round(sp)))
                         _selectedIds.Add(u.Id);
                 }
+                if (_selectedIds.Count > 0 || _hud.CentralTab == HudCentralTab.Building)
+                    SwitchCentralTab(HudCentralTab.Combat);
             }
         }
 
         private void OnViewDoubleClick(object sender, MouseEventArgs e)
         {
             if (e.Button != MouseButtons.Left || CurrentMode != SessionMode.Live) return;
+            if (_glView.HitTestHud(e.Location, out _)) return;
             var rts = ActiveSystem;
-            if (rts == null) return;
-            if (!_glView.ScreenToWorldMm(e.Location, out int wx, out int wy)) return;
+            if (rts == null || !_glView.ScreenToWorldMm(e.Location, out int wx, out int wy)) return;
 
             int me = ControlledPlayerId;
             var hit = FindUnitAt(wx, wy, ownerFilter: me);
-            if (hit == null || hit.Kind == UnitKind.Base) return;
-
-            _selectedIds.Clear();
-            for (int i = 0; i < rts.Units.Count; i++)
-            {
-                var u = rts.Units[i];
-                if (u.OwnerId == me && u.Hp > 0 && u.Kind == hit.Kind)
-                    _selectedIds.Add(u.Id);
-            }
+            if (hit == null || PlaytestRtsSystem.IsBuilding(hit.Kind)) return;
+            FilterByUnitKind(hit.Kind);
         }
 
         private bool HasSelectedWorker()
@@ -744,7 +1123,6 @@ namespace LockstepKit.Playtest
         {
             var rts = ActiveSystem;
             if (rts == null) return null;
-
             PlaytestRtsSystem.UnitState best = null;
             long bestDistSq = long.MaxValue;
             for (int i = 0; i < rts.Units.Count; i++)
@@ -752,14 +1130,9 @@ namespace LockstepKit.Playtest
                 var u = rts.Units[i];
                 if (u.Hp <= 0 || !PlaytestRtsSystem.IsEnemy(myPlayerId, u.OwnerId)) continue;
                 int hitR = u.RadiusMm + 1_100;
-                long dx = u.Xmm - wx;
-                long dy = u.Ymm - wy;
+                long dx = u.Xmm - wx, dy = u.Ymm - wy;
                 long d2 = dx * dx + dy * dy;
-                if (d2 <= (long)hitR * hitR && d2 < bestDistSq)
-                {
-                    bestDistSq = d2;
-                    best = u;
-                }
+                if (d2 <= (long)hitR * hitR && d2 < bestDistSq) { bestDistSq = d2; best = u; }
             }
             return best;
         }
@@ -768,7 +1141,6 @@ namespace LockstepKit.Playtest
         {
             var rts = ActiveSystem;
             if (rts == null) return null;
-
             PlaytestRtsSystem.UnitState best = null;
             long bestDistSq = long.MaxValue;
             for (int i = 0; i < rts.Units.Count; i++)
@@ -776,21 +1148,16 @@ namespace LockstepKit.Playtest
                 var u = rts.Units[i];
                 if (u.Hp <= 0 || u.OwnerId != ownerFilter) continue;
                 int hitR = u.RadiusMm + 1_100;
-                long dx = u.Xmm - wx;
-                long dy = u.Ymm - wy;
+                long dx = u.Xmm - wx, dy = u.Ymm - wy;
                 long d2 = dx * dx + dy * dy;
-                if (d2 <= (long)hitR * hitR && d2 < bestDistSq)
-                {
-                    bestDistSq = d2;
-                    best = u;
-                }
+                if (d2 <= (long)hitR * hitR && d2 < bestDistSq) { bestDistSq = d2; best = u; }
             }
             return best;
         }
 
         #endregion
 
-        #region 프레임 루프 & HUD
+        #region 프레임 루프 & HUD 동기화
 
         private void OnFrameTick(object sender, EventArgs e)
         {
@@ -800,8 +1167,31 @@ namespace LockstepKit.Playtest
 
             UpdateCameraFromKeyboard(dt);
 
+            if (_hud.ToastTimer > 0f) _hud.ToastTimer = Math.Max(0f, _hud.ToastTimer - dt);
+            if (_hud.AutoReturnEnabled && (_hud.CentralTab == HudCentralTab.Prod || _hud.CentralTab == HudCentralTab.Research))
+            {
+                _hud.AutoReturnTimer -= dt;
+                if (_hud.AutoReturnTimer <= 0f)
+                {
+                    SwitchCentralTab(HudCentralTab.Combat);
+                    ShowToast("5초 무조작 → 전투 탭 자동 복귀");
+                }
+            }
+
             if (_opt.IsNetworkMode) _netSession.Update(dt);
             else _localSession.Update(dt);
+
+            // 인간 플레이어 자동 채집·자동 생산 기본 활성화 (Lockstep 커맨드로 결정론적 1회 전송)
+            if (!_initialAutoPolicySent && CurrentMode == SessionMode.Live && ActiveSystem != null && CurrentTick >= 1)
+            {
+                bool humanControlled = _opt.IsNetworkMode ? !_netSession.AiEnabled : !_localSession.P1AiEnabled;
+                if (humanControlled)
+                {
+                    SendPolicyUpdate(autoOps: true, gatherPolicy: AutoGatherPolicy.Auto, saveMode: false, autoWorker: true, autoJoin: true, infWt: 2, rngWt: 1, hvyWt: 1);
+                    FocusCameraOnBase();
+                }
+                _initialAutoPolicySent = true;
+            }
 
             for (int i = _pulses.Count - 1; i >= 0; i--)
             {
@@ -815,27 +1205,19 @@ namespace LockstepKit.Playtest
             if (rts != null && _selectedIds.Count > 0)
                 _selectedIds.RemoveWhere(id => { var u = rts.FindUnit(id); return u == null || u.Hp <= 0; });
 
-            if (_opt.IsNetworkMode)
-            {
-                _glView.BorderAccent = _netSession.LocalPlayerId == 1 ? Color.FromArgb(59, 130, 246)
-                    : _netSession.LocalPlayerId == 2 ? Color.FromArgb(239, 68, 68)
-                    : _netSession.LocalPlayerId == 3 ? Color.FromArgb(6, 182, 212)
-                    : _netSession.LocalPlayerId == 4 ? Color.FromArgb(249, 115, 22)
-                    : Color.FromArgb(71, 85, 105);
-            }
+            SyncHudState(rts);
 
-            UpdateHudAndBanner();
             GlBuildGhost? ghost = null;
-            if (_buildPlacementKind.HasValue && rts != null && CurrentMode == SessionMode.Live &&
+            if (_hud.TargetMode == HudTargetMode.Build && _hud.BuildPlacementKind.HasValue && rts != null && CurrentMode == SessionMode.Live &&
                 _glView.ScreenToWorldMm(_lastMousePos, out int gx, out int gy))
             {
                 ghost = new GlBuildGhost
                 {
-                    Kind = _buildPlacementKind.Value,
+                    Kind = _hud.BuildPlacementKind.Value,
                     Xmm = gx,
                     Ymm = gy,
-                    CanPlace = rts.CanPlaceBuilding(_buildPlacementKind.Value, gx, gy) &&
-                               rts.CanAfford(ControlledPlayerId, _buildPlacementKind.Value)
+                    CanPlace = rts.CanPlaceBuilding(_hud.BuildPlacementKind.Value, gx, gy) &&
+                               rts.CanAfford(ControlledPlayerId, _hud.BuildPlacementKind.Value)
                 };
             }
 
@@ -847,175 +1229,123 @@ namespace LockstepKit.Playtest
                 _pulses,
                 _isDragging,
                 NormalizeRect(_dragStart, _dragCurrent),
-                ghost);
+                ghost,
+                _hud);
 
             if (!string.IsNullOrEmpty(_opt.CaptureDir) && rts != null)
                 StepAutoCapture(rts);
         }
 
-        private void StepAutoCapture(PlaytestRtsSystem rts)
+        private void SyncHudState(PlaytestRtsSystem rts)
         {
-            int tick = CurrentTick;
-            string syncInfo = $"Desync:{DesyncCount} | P1(A:{rts.GetResourceA(1)} B:{rts.GetResourceB(1)} {rts.CountUnits(1)}기 큐:{rts.CountQueuedUnits(1)} 본:{rts.CountUnitsOfKind(1, UnitKind.Base)}) vs P2(A:{rts.GetResourceA(2)} B:{rts.GetResourceB(2)} {rts.CountUnits(2)}기 큐:{rts.CountQueuedUnits(2)} 본:{rts.CountUnitsOfKind(2, UnitKind.Base)})";
+            _hud.ControlledPlayerId = ControlledPlayerId;
+            _hud.CurrentTick = CurrentTick;
+            _hud.SpeedMultiplier = _opt.IsNetworkMode ? _netSession.SpeedMultiplier : _localSession.SpeedMultiplier;
+            _hud.IsPaused = _opt.IsNetworkMode ? _netSession.IsPaused : _localSession.IsPaused;
+            _hud.ShowFlowField = _glView.ShowFlowFieldDebug;
+            _hud.IsNetworkMode = _opt.IsNetworkMode;
+            _hud.IsReplay = CurrentMode == SessionMode.Replay;
+            _hud.ReplayFinalTick = _opt.IsNetworkMode ? _netSession.ReplayFinalTick : _localSession.ReplayFinalTick;
+            _hud.HasRecordedReplay = _opt.IsNetworkMode ? _netSession.HasRecordedReplay : _localSession.HasRecordedReplay;
+            _hud.DesyncCount = DesyncCount;
+            _hud.PingMs = _opt.IsNetworkMode ? _netSession.PingMs : -1;
 
-            if (_captureStage == 0 && tick >= 450)
+            if (_opt.IsNetworkMode)
             {
-                // 샷 1: P1 본진+앞마당 클로즈업 (채집 진행 바, 생산 진행 바 + 대기열 핍, A/B 자원)
-                _glView.CamX = 44f;
-                _glView.CamZ = 30f;
-                _glView.CamDist = 62f;
-                _glView.CamPitchDeg = 52f;
-                _glView.ShowFlowFieldDebug = false;
-                _glView.UpdateCameraMatrices();
-                _glView.RequestScreenshot(
-                    System.IO.Path.Combine(_opt.CaptureDir, "shot1_economy_queue.png"),
-                    $"[Tick {tick}] 초반 경제 · 일꾼 채집 바 & 건물 생산 큐  |  {syncInfo}");
-                _captureStage = 1;
+                _hud.NetAiEnabled = _netSession.AiEnabled;
+                if (!_netSession.GameStarted)
+                {
+                    _hud.BannerText = _netSession.ConnectionState;
+                    _hud.SyncOk = true;
+                    _hud.SyncText = $"UDP {_opt.NetHost}:{_opt.NetPort} · Ping:{(_netSession.PingMs >= 0 ? _netSession.PingMs + "ms" : "-")}";
+                    return;
+                }
+                _hud.SyncOk = _netSession.DesyncCount == 0 && !_netSession.ServerReportedDesync;
+                _hud.SyncText = _hud.IsReplay
+                    ? $"REPLAY 0x{_netSession.ReplayHash:X8} · 일치:{_netSession.ReplayHashMatches}"
+                    : (_hud.SyncOk
+                        ? $"NET SYNC OK (Desync:0 · {_netSession.VerifiedHashChecks}회) Ping:{_netSession.PingMs}ms"
+                        : $"DESYNC ({_netSession.DesyncCount})! L:0x{_netSession.LocalHash:X8} R:0x{_netSession.RemoteHash:X8}");
             }
-            else if (_captureStage == 1 && tick >= 1500)
+            else
             {
-                // 샷 2: 256x256 전체 전장 · 멀티 확장 & 다중 채널 횡대 이동
-                _glView.CamX = 128f;
-                _glView.CamZ = 128f;
-                _glView.CamDist = 205f;
-                _glView.CamPitchDeg = 54f;
-                _glView.ShowFlowFieldDebug = false;
-                _glView.UpdateCameraMatrices();
-                _glView.RequestScreenshot(
-                    System.IO.Path.Combine(_opt.CaptureDir, "shot2_multichannel_battle.png"),
-                    $"[Tick {tick}] 중반 256x256 멀티 확장 & 다중 채널 교전  |  {syncInfo}");
-                _captureStage = 2;
+                _hud.ViewedPlayerId = _localSession.ViewedPlayerId;
+                _hud.P1AiEnabled = _localSession.P1AiEnabled;
+                _hud.P2AiEnabled = _localSession.P2AiEnabled;
+                _hud.SyncOk = _hud.IsReplay ? _localSession.ReplayHashMismatches == 0 : _localSession.DesyncCount == 0;
+                _hud.SyncText = _hud.IsReplay
+                    ? $"REPLAY 0x{_localSession.ReplayHash:X8} · 일치:{_localSession.ReplayHashMatches} 불일치:{_localSession.ReplayHashMismatches}"
+                    : (_hud.SyncOk
+                        ? $"SYNC OK (Desync:0 · {_localSession.VerifiedTicks}t) 0x{_localSession.P1Hash:X8}"
+                        : $"DESYNC ({_localSession.DesyncCount})! P1:0x{_localSession.P1Hash:X8} != P2:0x{_localSession.P2Hash:X8}");
             }
-            else if (_captureStage == 2 && tick >= 1650)
+
+            if (rts != null && rts.WinnerPlayerId != 0)
             {
-                // 샷 3: Flow Field 벡터 오버레이 + 횡대 행군 클로즈업
-                _glView.CamX = 116f;
-                _glView.CamZ = 82f;
-                _glView.CamDist = 115f;
-                _glView.CamPitchDeg = 54f;
-                _glView.ShowFlowFieldDebug = true;
-                _glView.UpdateCameraMatrices();
-                _glView.RequestScreenshot(
-                    System.IO.Path.Combine(_opt.CaptureDir, "shot3_flowfield_vectors.png"),
-                    $"[Tick {tick}] Flow Field 벡터 오버레이(V) & 횡대 행군  |  {syncInfo}");
-                _captureStage = 3;
+                string winner = rts.WinnerPlayerId > 0 ? $"PLAYER {rts.WinnerPlayerId} 최후 승리!" : "무승부!";
+                _hud.BannerText = $"{winner}  |  틱 {CurrentTick}  |  Desync:{DesyncCount}  |  F10 리플레이";
             }
-            else if (_captureStage == 3 && tick >= 1700)
+            else
             {
-                _captureStage = 4;
-                Close();
+                _hud.BannerText = null;
             }
         }
 
         private void UpdateCameraFromKeyboard(float dt)
         {
-            if (_heldKeys.Count == 0) return;
+            if (_heldKeys.Count == 0 || _hud.SessionPopupOpen) return;
             float moveSpeed = _glView.CamDist * 0.65f * dt;
             float right = 0f, forward = 0f;
 
-            if (_heldKeys.Contains(Keys.D) || _heldKeys.Contains(Keys.Right)) right += moveSpeed;
-            if (_heldKeys.Contains(Keys.A) || _heldKeys.Contains(Keys.Left)) right -= moveSpeed;
-            if (_heldKeys.Contains(Keys.W) || _heldKeys.Contains(Keys.Up)) forward += moveSpeed;
-            if (_heldKeys.Contains(Keys.S) || _heldKeys.Contains(Keys.Down)) forward -= moveSpeed;
+            if (_heldKeys.Contains(Keys.Right)) right += moveSpeed;
+            if (_heldKeys.Contains(Keys.Left)) right -= moveSpeed;
+            if (_heldKeys.Contains(Keys.Up)) forward += moveSpeed;
+            if (_heldKeys.Contains(Keys.Down)) forward -= moveSpeed;
+
+            if (_hud.Preset == HudControlPreset.WasdCamera)
+            {
+                if (_heldKeys.Contains(Keys.D)) right += moveSpeed;
+                if (_heldKeys.Contains(Keys.A)) right -= moveSpeed;
+                if (_heldKeys.Contains(Keys.W)) forward += moveSpeed;
+                if (_heldKeys.Contains(Keys.S)) forward -= moveSpeed;
+                if (_heldKeys.Contains(Keys.Q)) _glView.RotateYaw(-55f * dt);
+                if (_heldKeys.Contains(Keys.E)) _glView.RotateYaw(55f * dt);
+            }
+
+            if (_heldKeys.Contains(Keys.Oemcomma)) _glView.RotateYaw(-55f * dt);
+            if (_heldKeys.Contains(Keys.OemPeriod)) _glView.RotateYaw(55f * dt);
 
             if (right != 0f || forward != 0f)
                 _glView.Pan(right, forward);
-
-            if (_heldKeys.Contains(Keys.Q)) _glView.RotateYaw(-55f * dt);
-            if (_heldKeys.Contains(Keys.E)) _glView.RotateYaw(55f * dt);
         }
 
-        private void UpdateHudAndBanner()
+        private void StepAutoCapture(PlaytestRtsSystem rts)
         {
-            var rts = ActiveSystem;
-
-            if (_opt.IsNetworkMode && !_netSession.GameStarted)
+            int tick = CurrentTick;
+            if (_captureStage == 0 && tick >= 120)
             {
-                _lblStatus.Text = $"[OpenGL 3D · UDP {_opt.NetHost}:{_opt.NetPort}] {_netSession.ConnectionState}";
-                _lblSync.ForeColor = Color.FromArgb(251, 191, 36);
-                _lblSync.Text = $"Ping:{(_netSession.PingMs >= 0 ? _netSession.PingMs + "ms" : "-")}";
-                _lblBanner.Text = _netSession.ConnectionState;
-                _lblBanner.ForeColor = Color.LightSkyBlue;
-                _lblBanner.Visible = true;
-                _btnReplay.Enabled = false;
-                return;
+                _glView.CamX = 44f; _glView.CamZ = 34f; _glView.CamDist = 82f; _glView.CamPitchDeg = 52f;
+                _glView.UpdateCameraMatrices();
+                _glView.RequestScreenshot(System.IO.Path.Combine(_opt.CaptureDir, "hud_v3_1_combat.png"));
+                _captureStage = 1;
             }
-
-            if (rts == null) return;
-
-            if (rts.WinnerPlayerId != 0)
+            else if (_captureStage == 1 && tick >= 140)
             {
-                string title;
-                switch (rts.WinnerPlayerId)
-                {
-                    case 1: title = "PLAYER 1 (파랑) 최후 승리!"; break;
-                    case 2: title = "PLAYER 2 (빨강) 최후 승리!"; break;
-                    case 3: title = "PLAYER 3 (시안) 최후 승리!"; break;
-                    case 4: title = "PLAYER 4 (주황) 최후 승리!"; break;
-                    default: title = "무승부!"; break;
-                }
-                _lblBanner.Text = $"{title}   |   최종 틱: {CurrentTick}   |   Desync: {DesyncCount}   |   [리플레이] 검증 가능";
-                _lblBanner.ForeColor = Color.Gold;
-                _lblBanner.Visible = true;
+                SwitchCentralTab(HudCentralTab.Prod);
+                _glView.RequestScreenshot(System.IO.Path.Combine(_opt.CaptureDir, "hud_v3_1_prod.png"));
+                _captureStage = 2;
             }
-            else
+            else if (_captureStage == 2 && tick >= 160)
             {
-                _lblBanner.Visible = false;
+                _hud.SessionPopupOpen = true;
+                _glView.RequestScreenshot(System.IO.Path.Combine(_opt.CaptureDir, "hud_v3_1_popup.png"));
+                _captureStage = 3;
             }
-
-            if (_opt.IsNetworkMode)
+            else if (_captureStage == 3 && tick >= 180)
             {
-                string tag = _netSession.Mode == SessionMode.Replay
-                    ? $"[REPLAY {_netSession.CurrentTick}/{_netSession.ReplayFinalTick}]"
-                    : $"[FFA·P{_netSession.LocalPlayerId}·T{_netSession.CurrentTick}]";
-                string buildTag = _buildPlacementKind.HasValue ? $" ★건설:{_buildPlacementKind.Value}" : "";
-                int lp = _netSession.LocalPlayerId;
-                int queued = rts.CountQueuedUnits(lp);
-                _lblStatus.Text = rts.ActivePlayerCount >= 4
-                    ? $"{tag} P1:{rts.CountUnits(1)} P2:{rts.CountUnits(2)} P3:{rts.CountUnits(3)} P4:{rts.CountUnits(4)} | A:{rts.GetResourceA(lp)} B:{rts.GetResourceB(lp)} | 본진:{rts.CountUnitsOfKind(lp, UnitKind.Base)} 일꾼:{rts.CountUnitsOfKind(lp, UnitKind.Worker)} 큐:{queued} 병/사/공:{rts.CountUnitsOfKind(lp, UnitKind.Barracks, true)}/{rts.CountUnitsOfKind(lp, UnitKind.Range, true)}/{rts.CountUnitsOfKind(lp, UnitKind.Factory, true)}{buildTag}"
-                    : $"{tag} P1(A:{rts.GetResourceA(1)} B:{rts.GetResourceB(1)}/{rts.CountUnits(1)}기+{rts.CountQueuedUnits(1)}큐) | P2(A:{rts.GetResourceA(2)} B:{rts.GetResourceB(2)}/{rts.CountUnits(2)}기+{rts.CountQueuedUnits(2)}큐){buildTag}";
-
-                if (_netSession.Mode == SessionMode.Replay)
-                {
-                    bool ok = _netSession.ReplayHashMismatches == 0;
-                    _lblSync.ForeColor = ok ? Color.FromArgb(251, 191, 36) : Color.FromArgb(248, 113, 113);
-                    _lblSync.Text = $"REPLAY 0x{_netSession.ReplayHash:X8} 일치:{_netSession.ReplayHashMatches}";
-                }
-                else
-                {
-                    bool ok = _netSession.DesyncCount == 0 && !_netSession.ServerReportedDesync;
-                    _lblSync.ForeColor = ok ? Color.FromArgb(74, 222, 128) : Color.FromArgb(248, 113, 113);
-                    string pingText = _netSession.PingMs >= 0 ? $"{_netSession.PingMs}ms" : "-";
-                    _lblSync.Text = ok
-                        ? $"NET SYNC OK (Desync:0 · {_netSession.VerifiedHashChecks}회) Ping:{pingText} H:0x{_netSession.LocalHash:X8}"
-                        : $"DESYNC ({_netSession.DesyncCount})! L:0x{_netSession.LocalHash:X8} R:0x{_netSession.RemoteHash:X8}";
-                }
-                _btnReplay.Enabled = _netSession.HasRecordedReplay;
-                return;
+                _captureStage = 4;
+                Close();
             }
-
-            string modeTag = _localSession.Mode == SessionMode.Replay
-                ? $"[REPLAY {_localSession.CurrentTick}/{_localSession.ReplayFinalTick}]"
-                : $"[GL3D · Tick {_localSession.CurrentTick}]";
-            string atkTag = _attackMoveMode ? " ★어택땅" : (_buildPlacementKind.HasValue ? $" ★건설:{_buildPlacementKind.Value}" : "");
-            _lblStatus.Text =
-                $"{modeTag}  P1(파랑):A{rts.GetResourceA(1)}/B{rts.GetResourceB(1)}/{rts.CountUnits(1)}기(본{rts.CountUnitsOfKind(1, UnitKind.Base)})  |  P2(빨강):A{rts.GetResourceA(2)}/B{rts.GetResourceB(2)}/{rts.CountUnits(2)}기(본{rts.CountUnitsOfKind(2, UnitKind.Base)}){atkTag}";
-
-            if (_localSession.Mode == SessionMode.Replay)
-            {
-                bool ok = _localSession.ReplayHashMismatches == 0;
-                _lblSync.ForeColor = ok ? Color.FromArgb(251, 191, 36) : Color.FromArgb(248, 113, 113);
-                _lblSync.Text = $"REPLAY 0x{_localSession.ReplayHash:X8} | 일치:{_localSession.ReplayHashMatches} 불일치:{_localSession.ReplayHashMismatches}";
-            }
-            else
-            {
-                bool ok = _localSession.DesyncCount == 0;
-                _lblSync.ForeColor = ok ? Color.FromArgb(74, 222, 128) : Color.FromArgb(248, 113, 113);
-                _lblSync.Text = ok
-                    ? $"SYNC OK (Desync:0 · {_localSession.VerifiedTicks}t) P1:0x{_localSession.P1Hash:X8} == P2:0x{_localSession.P2Hash:X8}"
-                    : $"DESYNC ({_localSession.DesyncCount})! P1:0x{_localSession.P1Hash:X8} != P2:0x{_localSession.P2Hash:X8}";
-            }
-            _btnReplay.Enabled = _localSession.HasRecordedReplay;
         }
 
         private void AddPulse(int wx, int wy, float r, float g, float b)
@@ -1024,11 +1354,7 @@ namespace LockstepKit.Playtest
         private static float Lerp(int a, int b, float t) => a + (b - a) * t;
 
         private static Rectangle NormalizeRect(Point a, Point b)
-        {
-            int x = Math.Min(a.X, b.X);
-            int y = Math.Min(a.Y, b.Y);
-            return new Rectangle(x, y, Math.Abs(a.X - b.X), Math.Abs(a.Y - b.Y));
-        }
+            => new Rectangle(Math.Min(a.X, b.X), Math.Min(a.Y, b.Y), Math.Abs(a.X - b.X), Math.Abs(a.Y - b.Y));
 
         private static int[] ToArray(HashSet<int> set)
         {
