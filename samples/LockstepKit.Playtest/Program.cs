@@ -53,6 +53,7 @@ namespace LockstepKit.Playtest
                     else if (args[i] == "--logdir" && i + 1 < args.Length) opt.LogDir = args[++i];
                     else if (args[i] == "--players" && i + 1 < args.Length && int.TryParse(args[++i], out int pl) && pl >= 2) opt.ExpectedPlayers = pl;
                     else if (args[i] == "--headless-net") opt.HeadlessNet = true;
+                    else if (args[i] == "--capture" && i + 1 < args.Length) opt.CaptureDir = args[++i];
                 }
             }
 

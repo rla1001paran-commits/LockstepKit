@@ -46,6 +46,10 @@ namespace LockstepKit.Playtest.Rendering
         public const uint GL_FRONT_AND_BACK = 0x0408;
         public const uint GL_AMBIENT_AND_DIFFUSE = 0x1602;
         public const uint GL_COMPILE = 0x1300;
+        public const uint GL_PACK_ALIGNMENT = 0x0D05;
+        public const uint GL_BGRA_EXT = 0x80E1;
+        public const uint GL_UNSIGNED_BYTE = 0x1401;
+        public const uint GL_BACK = 0x0405;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct PIXELFORMATDESCRIPTOR
@@ -90,6 +94,10 @@ namespace LockstepKit.Playtest.Rendering
         [DllImport("opengl32.dll")] public static extern bool wglMakeCurrent(IntPtr hdc, IntPtr hglrc);
 
         [DllImport("opengl32.dll")] public static extern void glViewport(int x, int y, int width, int height);
+        [DllImport("opengl32.dll")] public static extern void glReadBuffer(uint mode);
+        [DllImport("opengl32.dll")] public static extern void glPixelStorei(uint pname, int param);
+        [DllImport("opengl32.dll")] public static extern void glReadPixels(int x, int y, int width, int height, uint format, uint type, byte[] pixels);
+        [DllImport("opengl32.dll")] public static extern void glFinish();
         [DllImport("opengl32.dll")] public static extern void glClearColor(float r, float g, float b, float a);
         [DllImport("opengl32.dll")] public static extern void glClear(uint mask);
         [DllImport("opengl32.dll")] public static extern void glEnable(uint cap);

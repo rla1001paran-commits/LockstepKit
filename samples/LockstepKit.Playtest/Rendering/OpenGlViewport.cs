@@ -63,6 +63,16 @@ namespace LockstepKit.Playtest.Rendering
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
         public bool ShowFlowFieldDebug { get; set; }
 
+        private string _pendingCapturePath;
+        private string _pendingCaptureBanner;
+
+        /// <summary>다음 RenderFrame 직후 OpenGL 백버퍼를 PNG로 직접 저장합니다 (화면 잠금 중에도 동작).</summary>
+        public void RequestScreenshot(string pngPath, string hudBanner = null)
+        {
+            _pendingCapturePath = pngPath;
+            _pendingCaptureBanner = hudBanner;
+        }
+
         public OpenGlViewport()
         {
             SetStyle(ControlStyles.Opaque | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
@@ -391,7 +401,57 @@ namespace LockstepKit.Playtest.Rendering
                 DrawDragBox2D(dragRect);
             EndOrtho2D();
 
+            if (!string.IsNullOrEmpty(_pendingCapturePath))
+            {
+                string savePath = _pendingCapturePath;
+                string banner = _pendingCaptureBanner;
+                _pendingCapturePath = null;
+                _pendingCaptureBanner = null;
+                SaveBackbufferPng(w, h, savePath, banner);
+            }
+
             GlNative.SwapBuffers(_hdc);
+        }
+
+        private static void SaveBackbufferPng(int w, int h, string path, string bannerText)
+        {
+            try
+            {
+                GlNative.glFinish();
+                GlNative.glReadBuffer(GlNative.GL_BACK);
+                GlNative.glPixelStorei(GlNative.GL_PACK_ALIGNMENT, 1);
+                byte[] pixels = new byte[w * h * 4];
+                GlNative.glReadPixels(0, 0, w, h, GlNative.GL_BGRA_EXT, GlNative.GL_UNSIGNED_BYTE, pixels);
+
+                using (var bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppRgb))
+                {
+                    var bd = bmp.LockBits(new Rectangle(0, 0, w, h), System.Drawing.Imaging.ImageLockMode.WriteOnly, bmp.PixelFormat);
+                    int stride = bd.Stride;
+                    for (int y = 0; y < h; y++)
+                    {
+                        int srcRow = (h - 1 - y) * w * 4;
+                        Marshal.Copy(pixels, srcRow, bd.Scan0 + y * stride, w * 4);
+                    }
+                    bmp.UnlockBits(bd);
+
+                    if (!string.IsNullOrEmpty(bannerText))
+                    {
+                        using (var g = Graphics.FromImage(bmp))
+                        using (var bg = new SolidBrush(Color.FromArgb(205, 15, 23, 42)))
+                        using (var fg = new SolidBrush(Color.FromArgb(241, 245, 249)))
+                        using (var font = new Font("Malgun Gothic", 11f, FontStyle.Bold))
+                        {
+                            g.FillRectangle(bg, 0, 0, w, 34);
+                            g.DrawString(bannerText, font, fg, 12f, 7f);
+                        }
+                    }
+
+                    string dir = System.IO.Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(dir)) System.IO.Directory.CreateDirectory(dir);
+                    bmp.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+                }
+            }
+            catch { }
         }
 
         private void RebuildTerrainCache(TerrainMap terrain)

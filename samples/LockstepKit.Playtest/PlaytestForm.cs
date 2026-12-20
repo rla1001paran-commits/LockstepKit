@@ -18,6 +18,7 @@ namespace LockstepKit.Playtest
         public string LogDir = "";
         public int ExpectedPlayers = 2;
         public bool HeadlessNet;
+        public string CaptureDir = "";
         public bool IsNetworkMode => !string.IsNullOrEmpty(NetHost);
     }
 
@@ -56,6 +57,7 @@ namespace LockstepKit.Playtest
         private UnitKind? _buildPlacementKind;
         private Point _lastMousePos;
         private readonly List<GlClickPulse> _pulses = new List<GlClickPulse>(16);
+        private int _captureStage;
 
         public PlaytestForm(PlaytestLaunchOptions opt = null)
         {
@@ -846,6 +848,63 @@ namespace LockstepKit.Playtest
                 _isDragging,
                 NormalizeRect(_dragStart, _dragCurrent),
                 ghost);
+
+            if (!string.IsNullOrEmpty(_opt.CaptureDir) && rts != null)
+                StepAutoCapture(rts);
+        }
+
+        private void StepAutoCapture(PlaytestRtsSystem rts)
+        {
+            int tick = CurrentTick;
+            string syncInfo = $"Desync:{DesyncCount} | P1(A:{rts.GetResourceA(1)} B:{rts.GetResourceB(1)} {rts.CountUnits(1)}기 큐:{rts.CountQueuedUnits(1)} 본:{rts.CountUnitsOfKind(1, UnitKind.Base)}) vs P2(A:{rts.GetResourceA(2)} B:{rts.GetResourceB(2)} {rts.CountUnits(2)}기 큐:{rts.CountQueuedUnits(2)} 본:{rts.CountUnitsOfKind(2, UnitKind.Base)})";
+
+            if (_captureStage == 0 && tick >= 450)
+            {
+                // 샷 1: P1 본진+앞마당 클로즈업 (채집 진행 바, 생산 진행 바 + 대기열 핍, A/B 자원)
+                _glView.CamX = 44f;
+                _glView.CamZ = 30f;
+                _glView.CamDist = 62f;
+                _glView.CamPitchDeg = 52f;
+                _glView.ShowFlowFieldDebug = false;
+                _glView.UpdateCameraMatrices();
+                _glView.RequestScreenshot(
+                    System.IO.Path.Combine(_opt.CaptureDir, "shot1_economy_queue.png"),
+                    $"[Tick {tick}] 초반 경제 · 일꾼 채집 바 & 건물 생산 큐  |  {syncInfo}");
+                _captureStage = 1;
+            }
+            else if (_captureStage == 1 && tick >= 1500)
+            {
+                // 샷 2: 256x256 전체 전장 · 멀티 확장 & 다중 채널 횡대 이동
+                _glView.CamX = 128f;
+                _glView.CamZ = 128f;
+                _glView.CamDist = 205f;
+                _glView.CamPitchDeg = 54f;
+                _glView.ShowFlowFieldDebug = false;
+                _glView.UpdateCameraMatrices();
+                _glView.RequestScreenshot(
+                    System.IO.Path.Combine(_opt.CaptureDir, "shot2_multichannel_battle.png"),
+                    $"[Tick {tick}] 중반 256x256 멀티 확장 & 다중 채널 교전  |  {syncInfo}");
+                _captureStage = 2;
+            }
+            else if (_captureStage == 2 && tick >= 1650)
+            {
+                // 샷 3: Flow Field 벡터 오버레이 + 횡대 행군 클로즈업
+                _glView.CamX = 116f;
+                _glView.CamZ = 82f;
+                _glView.CamDist = 115f;
+                _glView.CamPitchDeg = 54f;
+                _glView.ShowFlowFieldDebug = true;
+                _glView.UpdateCameraMatrices();
+                _glView.RequestScreenshot(
+                    System.IO.Path.Combine(_opt.CaptureDir, "shot3_flowfield_vectors.png"),
+                    $"[Tick {tick}] Flow Field 벡터 오버레이(V) & 횡대 행군  |  {syncInfo}");
+                _captureStage = 3;
+            }
+            else if (_captureStage == 3 && tick >= 1700)
+            {
+                _captureStage = 4;
+                Close();
+            }
         }
 
         private void UpdateCameraFromKeyboard(float dt)
