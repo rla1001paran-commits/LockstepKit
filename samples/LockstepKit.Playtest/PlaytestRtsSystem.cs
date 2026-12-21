@@ -10,21 +10,8 @@ namespace LockstepKit.Playtest
 {
     public enum ResourceType : byte
     {
-        TypeA = 0, // 생체 비중 높음 (미네랄 / 바이오 크리스탈)
-        TypeB = 1, // 기계 비중 높음 (에너지 코어 / 가스)
-    }
-
-    public enum UnitKind
-    {
-        Base = 0,
-        Infantry = 1,
-        Ranger = 2,
-        Heavy = 3,
-        Worker = 4,
-        Barracks = 5,
-        Turret = 6,
-        Range = 7,    // 생체 원거리(Ranger) 전용 생산 건물 (사격장)
-        Factory = 8,  // 기계 전차(Heavy) 전용 생산 건물 (군수공장)
+        TypeA = 0, // 미네랄 (Minerals)
+        TypeB = 1, // 베스핀 가스 (Vespene Gas)
     }
 
     public enum UnitOrder
@@ -57,20 +44,20 @@ namespace LockstepKit.Playtest
 
     public enum ResearchKind : byte
     {
-        Weapon = 0,          // 전투 화력 (+15%/Lv)
-        Armor = 1,           // 장갑 방어 (-12% 피해/Lv)
+        Weapon = 0,          // 무기 업그레이드 (Lv1~3, 유닛별 원작 계수 +1~+5)
+        Armor = 1,           // 장갑·쉴드 업그레이드 (Lv1~3, 고정 방어 +1~+2)
         GatherSpeed = 2,     // 채집 속도 (+18%/Lv)
         ProductionSpeed = 3, // 생산 속도 (+18%/Lv)
     }
 
     /// <summary>
-    /// 256x256 1:1:1:1(4인 FFA) 및 1:1(2인) 지원 결정론적 RTS 시뮬레이션 시스템 (<see cref="ISimSystem"/>).
-    /// - 이중 자원(A 생체 비중 / B 기계 비중), 1자원 1유닛 독점 점유, 빈 자원 없을 시 최단 완료 자원 대기
-    /// - 순수 채집 경제 (자동/처치 수입 없음), 본진 1개 + 일꾼 1기 시작, 본진 멀티 확장 가능
-    /// - 모든 전투/일꾼 유닛별 전용 생산 건물: Base→Worker, Barracks→Infantry, Range→Ranger, Factory→Heavy
+    /// 256x256 8인 FFA '더 헌터(The Hunters)' 스타크래프트 풀기믹 결정론적 RTS 시뮬레이션 시스템 (<see cref="ISimSystem"/>).
+    /// - 3종족(테란·프로토스·저그) 23종 전투 유닛 + 3종 일꾼 + 5종 건물 + 마인·인터셉터·투사체·스톰/플레이그
+    /// - 100% 정수 결정론 · 스냅샷 · 해시 · UI v4.0 동적 N각형 자동 조합/채집/예약건설 호환
     /// </summary>
-    public sealed class PlaytestRtsSystem : ISimSystem
+    public sealed partial class PlaytestRtsSystem : ISimSystem
     {
+        public const int MaxPlayers = StarCraftSpecs.MaxPlayers; // 8인 FFA
         public const int MapWidthMm = TerrainMap.Width * TerrainMap.TileSizeMm;
         public const int MapHeightMm = TerrainMap.Height * TerrainMap.TileSizeMm;
         public const int StartResourceA = 50;
@@ -78,17 +65,32 @@ namespace LockstepKit.Playtest
         public const int HealCostA = 40;
         public const int HealCostB = 0;
         public const int HealAmount = 35;
-        public const int GatherDurationTypeATicks = 40; // A타입(생체/미네랄) 기본 채집시간: 2.0초 (20Hz)
-        public const int GatherDurationTypeBTicks = 48; // B타입(기계/에너지코어) 기본 채집시간: 2.4초 (20Hz)
+        public const int GatherDurationTypeATicks = 56; // 미네랄 2.8초 채집 (+왕복 ≈ 5.0초 / 8M, 스타 브루드워 Fastest 기준)
+        public const int GatherDurationTypeBTicks = 46; // 가스 2.3초 채집 (+왕복 ≈ 4.5초 / 8G, 일꾼 3기 포화)
         public const int GatherDurationTicks = GatherDurationTypeATicks;
-        public const int MaxTrainQueue = 5;             // 생산 건물당 최대 대기열
-        public const int MaxUnitsPerPlayer = 64;
-        public const int MaxWorkersPerPlayer = 24;
+        public const int MaxTrainQueue = 5;
+        public const int MaxUnitsPerPlayer = 90;
+        public const int MaxWorkersPerPlayer = 26;
 
-        /// <summary>일꾼 채집 속도 배율(%, 100=기본, 200=2배 빠름). 100% 정수 결정론.</summary>
         public int GatherSpeedPercent { get; set; } = 100;
-        /// <summary>유닛 생산 속도 배율(%, 100=기본, 200=2배 빠름). 100% 정수 결정론.</summary>
         public int ProductionSpeedPercent { get; set; } = 100;
+
+        /// <summary>활성 플레이어 수 (2, 4, 또는 8 = 헌터 8인 FFA).</summary>
+        public int ActivePlayerCount { get; set; } = 8;
+
+        /// <summary>플레이어별 종족 설정 (인덱스 1..8). ResetForSimulation 전에 설정 가능.</summary>
+        public RaceKind[] ConfiguredRaces { get; } =
+        {
+            RaceKind.Terran, // 0 unused
+            RaceKind.Terran, RaceKind.Protoss, RaceKind.Zerg, RaceKind.Terran,
+            RaceKind.Protoss, RaceKind.Zerg, RaceKind.Terran, RaceKind.Protoss,
+        };
+
+        /// <summary>
+        /// 시뮬레이션 내장 결정론 AI 비트마스크 (bit p = playerId p).
+        /// 로컬 8인 FFA에서 P1/P2는 락스텝 2클라로 구동하고 P3..P8은 내장 결정론 AI로 돌려 2클라 해시 100% 일치 + 고성능 보장!
+        /// </summary>
+        public int SimAiPlayerMask { get; set; } = 0;
 
         public readonly struct ExpansionSite
         {
@@ -99,10 +101,7 @@ namespace LockstepKit.Playtest
 
             public ExpansionSite(int xMm, int yMm, bool isMain, bool isRich)
             {
-                Xmm = xMm;
-                Ymm = yMm;
-                IsMain = isMain;
-                IsRich = isRich;
+                Xmm = xMm; Ymm = yMm; IsMain = isMain; IsRich = isRich;
             }
         }
 
@@ -130,14 +129,33 @@ namespace LockstepKit.Playtest
             public int RadiusMm;
             public int Hp;
             public int MaxHp;
+            public int Shield;
+            public int MaxShield;
+            public int ShieldRegenDelayTicks;
+            public int Energy;     // x10 스케일 (2000 = 200)
+            public int MaxEnergy;
+            public int Armor;
             public int SpeedPerTickMm;
             public int AttackRangeMm;
             public int AttackDamage;
             public int AttackCooldownTicks;
             public int CooldownLeft;
-            public int FacingDeg;         // 0..359 (0=+Z, 90=+X, 180=-Z, 270=-X)
-            public int PrevFacingDeg;     // 프레임 보간용
+            public int FacingDeg;
+            public int PrevFacingDeg;
             public int TurnRateDegPerTick;
+
+            // 스타크래프트 기믹 상태 (모두 해시·스냅샷 포함!)
+            public bool IsFlying;
+            public bool IsSieged;
+            public bool IsBurrowed;
+            public int MorphTicksLeft;
+            public int StimTicksLeft;
+            public int MinesLeft;
+            public int MinePlaceCooldown;
+            public int ParentUnitId = -1;  // 인터셉터 → 캐리어 ID
+            public int CarrierSpawnTimer;  // 캐리어 인터셉터 자동 보충 타이머
+            public int PlagueTicksLeft;    // 디파일러 플레이그 지속 틱
+            public int RegenAccum;         // 저그 HP 자동 재생 카운터
 
             public UnitOrder Order;
             public int TargetXmm;
@@ -148,7 +166,7 @@ namespace LockstepKit.Playtest
             public UnitStance Stance;
             public bool AutoProductionDisabled;
 
-            // 경제·건설·생산 큐 상태 (결정론)
+            // 경제·건설·생산 큐 상태
             public int CarryAmount;
             public ResourceType CarryType;
             public ResourceType DesiredResourceType;
@@ -163,13 +181,13 @@ namespace LockstepKit.Playtest
             public int TrainProgress;
             public int TrainTotalTicks;
 
-            // 지형·고도·길찾기(하이브리드 FlowField + A*) 상태 (결정론)
+            // 지형·길찾기 상태
             public bool InShallowWater;
-            public int HeightLevel; // 0=물, 1=평지/경사로, 2=고지대
+            public int HeightLevel;
             public bool UseFlowField;
             public int FlowGoalX;
             public int FlowGoalY;
-            public sbyte FormationLane; // 행군 시 좌/우 추월·대형 선호 레인 (-2..+2)
+            public sbyte FormationLane;
             public List<Int2> Path = new List<Int2>(32);
             public int PathIndex;
             public int NextRepathTick;
@@ -179,12 +197,53 @@ namespace LockstepKit.Playtest
             public int ProgressTicks;
         }
 
+        public sealed class ProjectileState
+        {
+            public int Id;
+            public int OwnerId;
+            public int SourceUnitId;
+            public int TargetUnitId;
+            public int Xmm, Ymm;
+            public int PrevXmm, PrevYmm;
+            public int TargetXmm, TargetYmm;
+            public int SpeedPerTickMm;
+            public int Damage;
+            public DamageType DmgType;
+            public int SplashRadiusMm;
+            public bool AirOnly;
+            public bool GroundOnly;
+            public bool IsHoming;
+            public ProjectileKind Kind;
+            public int BouncesLeft;
+            public int HitId1 = -1;
+            public int HitId2 = -1;
+            public int LifeTicks;
+        }
+
+        public sealed class SpellZoneState
+        {
+            public int Id;
+            public int OwnerId;
+            public SpellZoneKind Kind;
+            public int Xmm, Ymm;
+            public int RadiusMm;
+            public int TicksLeft;
+            public int PulseCooldown;
+            public int DamagePerPulse;
+        }
+
         public struct AttackEffect
         {
             public int FromXmm, FromYmm, ToXmm, ToYmm;
             public int OwnerId;
             public int SpawnTick;
             public bool HighGroundBonus;
+            public byte EffectStyle; // 0=일반, 1=화염/스플래시, 2=힐링빔, 3=시즈/폭발, 4=러커가시, 5=스톰/사이오닉
+            public int RadiusMm;     // 스플래시 링 표시용
+            public bool FromAir;
+            public bool ToAir;
+            public byte HitSurface;  // 0=생체(적색), 1=저그유기체(녹/보라), 2=기계(금속스파크), 3=프로토스쉴드(시안육각), 4=건물(파편)
+            public DamageType DmgType;
         }
 
         public struct WorkEffect
@@ -196,25 +255,24 @@ namespace LockstepKit.Playtest
             public int SpawnTick;
         }
 
-        public string Name => "PlaytestRtsSystem";
-        public int Order => 10;
-
-        public TerrainMap Terrain { get; } = new TerrainMap();
-        public FlowFieldCache FlowFields { get; }
-
-        /// <summary>활성 플레이어 수 (2 = 1v1, 4 = 1:1:1:1 FFA). 게임 시작 시 명부 길이에 맞춰 설정됩니다.</summary>
-        public int ActivePlayerCount { get; set; } = 4;
+        public struct PlannedBuild
+        {
+            public UnitKind Kind;
+            public int Xmm;
+            public int Ymm;
+        }
 
         public sealed class PlayerAutoState
         {
+            public RaceKind Race = RaceKind.Terran;
             public bool AutoOpsEnabled;
             public AutoGatherPolicy GatherPolicy;
             public bool SaveMode;
             public bool AutoWorker = true;
             public bool AutoJoin = true;
-            public int InfantryWeight = 2;
-            public int RangerWeight = 1;
-            public int HeavyWeight = 1;
+            // 동적 N각형 방사 도형 꼭짓점 신장도 (0..100, 종족별 최대 8종 전투 유닛 대응)
+            public readonly int[] TargetMixPct = new int[StarCraftSpecs.MaxMixSlots];
+            public int FreeWorkerSpawnTimer;
             public bool HasRally;
             public int RallyXmm;
             public int RallyYmm;
@@ -226,17 +284,28 @@ namespace LockstepKit.Playtest
             public int ResearchProgress;
             public int ResearchTotalTicks;
             public List<int> ResearchQueue = new List<int>(4);
+            public List<PlannedBuild> PlannedBuilds = new List<PlannedBuild>(4);
 
-            public void Reset()
+            // 레거시 호환 접근자
+            public int TargetInfPct { get => TargetMixPct[0]; set => TargetMixPct[0] = value; }
+            public int TargetRngPct { get => TargetMixPct[1]; set => TargetMixPct[1] = value; }
+            public int TargetHvyPct { get => TargetMixPct[2]; set => TargetMixPct[2] = value; }
+
+            public bool HasActiveReservation => PlannedBuilds.Count > 0 || (ActiveResearchKind < 0 && ResearchQueue.Count > 0);
+
+            public void Reset(RaceKind race)
             {
+                Race = race;
                 AutoOpsEnabled = false;
                 GatherPolicy = AutoGatherPolicy.Auto;
                 SaveMode = false;
                 AutoWorker = true;
                 AutoJoin = true;
-                InfantryWeight = 2;
-                RangerWeight = 1;
-                HeavyWeight = 1;
+                // 기본 균형 신장도 (초반 병종 살짝 높게, 고급/공중 적당히)
+                int[] defaults = { 85, 65, 55, 70, 80, 65, 60, 50 };
+                for (int i = 0; i < StarCraftSpecs.MaxMixSlots; i++)
+                    TargetMixPct[i] = defaults[i];
+                FreeWorkerSpawnTimer = 0;
                 HasRally = false;
                 RallyXmm = 0;
                 RallyYmm = 0;
@@ -248,6 +317,7 @@ namespace LockstepKit.Playtest
                 ResearchProgress = 0;
                 ResearchTotalTicks = 0;
                 ResearchQueue.Clear();
+                PlannedBuilds.Clear();
             }
 
             public int GetResearchLevel(ResearchKind kind)
@@ -274,55 +344,79 @@ namespace LockstepKit.Playtest
             }
         }
 
+        public string Name => "PlaytestRtsSystem";
+        public int Order => 10;
+
+        public TerrainMap Terrain { get; } = new TerrainMap();
+        public FlowFieldCache FlowFields { get; }
+
         private readonly DeterministicRandom _rng;
-        private readonly List<UnitState> _units = new List<UnitState>(256);
-        private readonly List<ResourceNode> _resourceNodes = new List<ResourceNode>(128);
-        private readonly List<ExpansionSite> _expansionSites = new List<ExpansionSite>(16);
-        private readonly Dictionary<int, int> _resourceA = new Dictionary<int, int>();
-        private readonly Dictionary<int, int> _resourceB = new Dictionary<int, int>();
-        private readonly PlayerAutoState[] _playerAuto = { new PlayerAutoState(), new PlayerAutoState(), new PlayerAutoState(), new PlayerAutoState(), new PlayerAutoState() };
-        private readonly List<AttackEffect> _recentEffects = new List<AttackEffect>(64); // 표시 전용
-        private readonly List<WorkEffect> _recentWorkEffects = new List<WorkEffect>(64); // 표시 전용
+        private readonly List<UnitState> _units = new List<UnitState>(512);
+        private readonly List<ResourceNode> _resourceNodes = new List<ResourceNode>(192);
+        private readonly List<ExpansionSite> _expansionSites = new List<ExpansionSite>(24);
+        private readonly List<ProjectileState> _projectiles = new List<ProjectileState>(128);
+        private readonly List<SpellZoneState> _spellZones = new List<SpellZoneState>(32);
+        private readonly Dictionary<int, int> _resourceA = new Dictionary<int, int>(16);
+        private readonly Dictionary<int, int> _resourceB = new Dictionary<int, int>(16);
+        private readonly PlayerAutoState[] _playerAuto = new PlayerAutoState[MaxPlayers + 1];
+        private readonly int[] _simAiTrainIndex = new int[MaxPlayers + 1];
+        private readonly int[] _simAiWaveCounter = new int[MaxPlayers + 1];
+        private readonly List<AttackEffect> _recentEffects = new List<AttackEffect>(128);
+        private readonly List<WorkEffect> _recentWorkEffects = new List<WorkEffect>(96);
+        private readonly int[] _mixScratch = new int[StarCraftSpecs.MaxMixSlots];
+
+        // 8인 FFA 고속 공간 분할 분리 버퍼 (32x32 셀 = 각 8m x 8m, Zero-GC)
+        private const int SepGridDim = 32;
+        private const int SepCellShiftMm = 8_000;
+        private readonly int[] _sepCellHead = new int[SepGridDim * SepGridDim];
+        private readonly int[] _sepNext = new int[2048];
+
         private int _nextUnitId = 1;
         private int _nextResourceId = 1;
+        private int _nextProjectileId = 1;
+        private int _nextSpellZoneId = 1;
         private int _trainSpawnCursor;
-        private int _winnerPlayerId; // 0=진행중, 1~4=최후 생존 플레이어 승, -1=무승부
+        private int _winnerPlayerId;
 
         public IReadOnlyList<UnitState> Units => _units;
         public IReadOnlyList<ResourceNode> ResourceNodes => _resourceNodes;
         public IReadOnlyList<ExpansionSite> ExpansionSites => _expansionSites;
+        public IReadOnlyList<ProjectileState> Projectiles => _projectiles;
+        public IReadOnlyList<SpellZoneState> SpellZones => _spellZones;
         public IReadOnlyList<AttackEffect> RecentEffects => _recentEffects;
         public IReadOnlyList<WorkEffect> RecentWorkEffects => _recentWorkEffects;
-        /// <summary>0=진행 중, 1~4=해당 플레이어 승리(1:1:1:1 FFA / 1:1), -1=무승부.</summary>
         public int WinnerPlayerId => _winnerPlayerId;
 
         public PlaytestRtsSystem(DeterministicRandom rng)
         {
             _rng = rng;
             FlowFields = new FlowFieldCache(Terrain);
+            for (int i = 0; i <= MaxPlayers; i++)
+                _playerAuto[i] = new PlayerAutoState();
         }
 
         public static bool IsBuilding(UnitKind kind)
             => kind == UnitKind.Base || kind == UnitKind.Barracks || kind == UnitKind.Turret
-            || kind == UnitKind.Range || kind == UnitKind.Factory;
+            || kind == UnitKind.Starport || kind == UnitKind.Factory;
 
         public static bool IsCombatUnit(UnitKind kind)
-            => kind == UnitKind.Infantry || kind == UnitKind.Ranger || kind == UnitKind.Heavy;
+            => StarCraftSpecs.IsPlayableCombatUnit(kind);
 
         public static UnitKind GetProducerBuilding(UnitKind unitKind)
         {
-            switch (unitKind)
-            {
-                case UnitKind.Worker: return UnitKind.Base;
-                case UnitKind.Infantry: return UnitKind.Barracks;
-                case UnitKind.Ranger: return UnitKind.Range;
-                case UnitKind.Heavy: return UnitKind.Factory;
-                default: return UnitKind.Base;
-            }
+            if (unitKind == UnitKind.Worker) return UnitKind.Base;
+            if (StarCraftSpecs.HasCombatSpec(unitKind)) return StarCraftSpecs.GetSpec(unitKind).ProducerBuilding;
+            return UnitKind.Base;
         }
 
         public static int GetTeamId(int playerId) => playerId;
         public static bool IsEnemy(int pA, int pB) => pA != pB;
+
+        public RaceKind GetPlayerRace(int playerId)
+            => (playerId >= 1 && playerId <= MaxPlayers) ? _playerAuto[playerId].Race : RaceKind.Terran;
+
+        public PlayerAutoState GetPlayerAuto(int playerId)
+            => (playerId >= 1 && playerId <= MaxPlayers) ? _playerAuto[playerId] : _playerAuto[0];
 
         public int GetResourceA(int playerId) => _resourceA.TryGetValue(playerId, out int v) ? v : 0;
         public int GetResourceB(int playerId) => _resourceB.TryGetValue(playerId, out int v) ? v : 0;
@@ -349,8 +443,9 @@ namespace LockstepKit.Playtest
             for (int i = 0; i < _units.Count; i++)
             {
                 var u = _units[i];
-                if (u.Hp > 0 && u.OwnerId == playerId && (includeBase || !IsBuilding(u.Kind)))
-                    c++;
+                if (u.Hp <= 0 || u.OwnerId != playerId) continue;
+                if (StarCraftSpecs.IsSubEntity(u.Kind)) continue;
+                if (includeBase || !IsBuilding(u.Kind)) c++;
             }
             return c;
         }
@@ -392,7 +487,6 @@ namespace LockstepKit.Playtest
         public int CountUnitsOfKindIncludingQueued(int playerId, UnitKind kind)
             => CountUnitsOfKind(playerId, kind) + CountQueuedUnits(playerId, kind);
 
-        /// <summary>지정 생산 건물 중 현재 생산 큐에 여유가 있는(대기열 &lt; maxQueue) 완공 건물이 있는지 확인합니다.</summary>
         public bool HasProducerWithCapacity(int playerId, UnitKind producerKind, int maxQueue = MaxTrainQueue)
         {
             for (int i = 0; i < _units.Count; i++)
@@ -404,26 +498,23 @@ namespace LockstepKit.Playtest
             return false;
         }
 
-        public PlayerAutoState GetPlayerAuto(int playerId)
-            => (playerId >= 1 && playerId <= 4) ? _playerAuto[playerId] : _playerAuto[0];
-
         public static void GetResearchInfo(ResearchKind kind, int nextLv, out int costA, out int costB, out int durationTicks)
         {
             int scale = Math.Max(1, nextLv);
             switch (kind)
             {
-                case ResearchKind.Weapon:          costA = 80 + scale * 30;  costB = 20 + scale * 15; durationTicks = 160; break;
-                case ResearchKind.Armor:           costA = 70 + scale * 25;  costB = 35 + scale * 20; durationTicks = 160; break;
-                case ResearchKind.GatherSpeed:     costA = 90 + scale * 30;  costB = 0;               durationTicks = 140; break;
-                case ResearchKind.ProductionSpeed: costA = 85 + scale * 25;  costB = 25 + scale * 15; durationTicks = 150; break;
-                default:                           costA = 100;              costB = 0;               durationTicks = 150; break;
+                case ResearchKind.Weapon:          costA = 100 + (scale - 1) * 75; costB = 100 + (scale - 1) * 75; durationTicks = 700 + (scale - 1) * 200; break;
+                case ResearchKind.Armor:           costA = 100 + (scale - 1) * 75; costB = 100 + (scale - 1) * 75; durationTicks = 700 + (scale - 1) * 200; break;
+                case ResearchKind.GatherSpeed:     costA = 100 + (scale - 1) * 50; costB = 0;                      durationTicks = 600 + (scale - 1) * 150; break;
+                case ResearchKind.ProductionSpeed: costA = 100 + (scale - 1) * 50; costB = 50 + (scale - 1) * 25;  durationTicks = 600 + (scale - 1) * 150; break;
+                default:                           costA = 100;                    costB = 0;                      durationTicks = 600; break;
             }
         }
 
         public int GetGatherDurationTicks(ResourceType type, int ownerId = 0)
         {
             int baseTicks = type == ResourceType.TypeB ? GatherDurationTypeBTicks : GatherDurationTypeATicks;
-            int bonus = (ownerId >= 1 && ownerId <= 4) ? _playerAuto[ownerId].GatherLv * 18 : 0;
+            int bonus = (ownerId >= 1 && ownerId <= MaxPlayers) ? _playerAuto[ownerId].GatherLv * 18 : 0;
             int pct = GatherSpeedPercent + bonus;
             if (pct < 10) pct = 10;
             return Math.Max(5, baseTicks * 100 / pct);
@@ -431,20 +522,15 @@ namespace LockstepKit.Playtest
 
         public static int GetBaseUnitTrainTicks(UnitKind kind)
         {
-            switch (kind)
-            {
-                case UnitKind.Worker:   return 60;  // 3.0초
-                case UnitKind.Infantry: return 50;  // 2.5초
-                case UnitKind.Ranger:   return 65;  // 3.25초
-                case UnitKind.Heavy:    return 100; // 5.0초 (대형 기계 전차)
-                default:                return 50;
-            }
+            if (kind == UnitKind.Worker) return 260; // 13.0초 (스타 SCV/프로브/드론 Fastest 기준)
+            if (StarCraftSpecs.HasCombatSpec(kind)) return StarCraftSpecs.GetSpec(kind).TrainTicks;
+            return 260;
         }
 
         public int GetUnitTrainTicks(UnitKind kind, int ownerId = 0)
         {
             int baseTicks = GetBaseUnitTrainTicks(kind);
-            int bonus = (ownerId >= 1 && ownerId <= 4) ? _playerAuto[ownerId].ProdLv * 18 : 0;
+            int bonus = (ownerId >= 1 && ownerId <= MaxPlayers) ? _playerAuto[ownerId].ProdLv * 18 : 0;
             int pct = ProductionSpeedPercent + bonus;
             if (pct < 10) pct = 10;
             return Math.Max(5, baseTicks * 100 / pct);
@@ -471,34 +557,23 @@ namespace LockstepKit.Playtest
             return c;
         }
 
-        public int CountTeamUnits(int teamId, bool includeBase = false)
-        {
-            int c = 0;
-            for (int i = 0; i < _units.Count; i++)
-            {
-                var u = _units[i];
-                if (u.Hp > 0 && GetTeamId(u.OwnerId) == teamId && (includeBase || !IsBuilding(u.Kind)))
-                    c++;
-            }
-            return c;
-        }
-
-        /// <summary>
-        /// 자원 비용: A타입(생체/기본 인프라 비중 높음), B타입(기계/하이테크 비중 높음).
-        /// </summary>
         public static void GetUnitCost(UnitKind kind, out int costA, out int costB)
         {
+            if (StarCraftSpecs.HasCombatSpec(kind))
+            {
+                ref readonly var sp = ref StarCraftSpecs.GetSpec(kind);
+                costA = sp.CostA;
+                costB = sp.CostB;
+                return;
+            }
             switch (kind)
             {
-                case UnitKind.Worker:   costA = 40;  costB = 0;   break; // 본진 생산
-                case UnitKind.Infantry: costA = 50;  costB = 0;   break; // 생체 보병 (A 100%)
-                case UnitKind.Ranger:   costA = 65;  costB = 20;  break; // 생체 원거리 (A 높음, B 소량)
-                case UnitKind.Heavy:    costA = 50;  costB = 100; break; // 기계 중전차 (B 비중 높음!)
-                case UnitKind.Base:     costA = 280; costB = 0;   break; // 멀티 확장 본진
-                case UnitKind.Barracks: costA = 100; costB = 0;   break; // 보병 생산 건물
-                case UnitKind.Range:    costA = 110; costB = 20;  break; // 원거리 생산 건물
-                case UnitKind.Factory:  costA = 110; costB = 60;  break; // 기계 생산 건물
-                case UnitKind.Turret:   costA = 70;  costB = 30;  break; // 방어 포탑
+                case UnitKind.Worker:   costA = 50;  costB = 0;   break;
+                case UnitKind.Base:     costA = 400; costB = 0;   break;
+                case UnitKind.Barracks: costA = 150; costB = 0;   break;
+                case UnitKind.Factory:  costA = 200; costB = 100; break;
+                case UnitKind.Starport: costA = 150; costB = 100; break;
+                case UnitKind.Turret:   costA = 100; costB = 0;   break;
                 default:                costA = 0;   costB = 0;   break;
             }
         }
@@ -511,174 +586,154 @@ namespace LockstepKit.Playtest
 
         public static int GetBuildingBuildTicks(UnitKind kind)
         {
+            // 스타크래프트 브루드워 Fastest 기준 건설 시간 (20Hz 틱)
             switch (kind)
             {
-                case UnitKind.Base: return 95;
-                case UnitKind.Barracks: return 55;
-                case UnitKind.Range: return 60;
-                case UnitKind.Factory: return 70;
-                case UnitKind.Turret: return 45;
-                default: return 50;
+                case UnitKind.Base:     return 1100; // 55.0초 (커맨드센터·넥서스·해처리)
+                case UnitKind.Barracks: return 720;  // 36.0초 (배럭·게이트웨이·스포닝풀)
+                case UnitKind.Factory:  return 840;  // 42.0초 (팩토리·로보틱스·진화굴)
+                case UnitKind.Starport: return 840;  // 42.0초 (스타포트·스타게이트·스파이어)
+                case UnitKind.Turret:   return 400;  // 20.0초 (미사일터렛·포톤캐논·콜로니)
+                default:                return 600;
             }
         }
 
         public static int GetUnitRadiusMm(UnitKind kind)
         {
+            if (StarCraftSpecs.HasCombatSpec(kind)) return StarCraftSpecs.GetSpec(kind).RadiusMm;
             switch (kind)
             {
-                case UnitKind.Base: return 2_400;
-                case UnitKind.Barracks: return 2_050;
-                case UnitKind.Range: return 2_000;
-                case UnitKind.Factory: return 2_200;
-                case UnitKind.Turret: return 1_350;
-                case UnitKind.Heavy: return 1_150;
-                case UnitKind.Infantry: return 850;
-                case UnitKind.Ranger: return 800;
-                case UnitKind.Worker: return 720;
-                default: return 850;
+                case UnitKind.Base:     return 2_400;
+                case UnitKind.Barracks: return 2_000;
+                case UnitKind.Factory:  return 2_150;
+                case UnitKind.Starport: return 2_050;
+                case UnitKind.Turret:   return 1_300;
+                case UnitKind.Worker:   return 720;
+                default:                return 850;
             }
         }
 
         public void ResetForSimulation()
         {
-            Terrain.BuildDefault2v2RiverMap();
+            Terrain.BuildHuntersMap();
             Terrain.ResetDiagnostics();
             FlowFields.Clear(resetStats: true);
             _units.Clear();
             _resourceNodes.Clear();
             _expansionSites.Clear();
+            _projectiles.Clear();
+            _spellZones.Clear();
             _resourceA.Clear();
             _resourceB.Clear();
-            for (int p = 0; p < _playerAuto.Length; p++)
-                _playerAuto[p].Reset();
+            for (int p = 0; p <= MaxPlayers; p++)
+            {
+                var r = (p >= 1 && p <= MaxPlayers) ? ConfiguredRaces[p] : RaceKind.Terran;
+                _playerAuto[p].Reset(r);
+                _simAiTrainIndex[p] = 0;
+                _simAiWaveCounter[p] = 0;
+            }
             _recentEffects.Clear();
             _recentWorkEffects.Clear();
             _nextUnitId = 1;
             _nextResourceId = 1;
+            _nextProjectileId = 1;
+            _nextSpellZoneId = 1;
             _trainSpawnCursor = 0;
             _winnerPlayerId = 0;
 
-            SpawnMapResourceNodes();
+            SpawnHuntersResourceNodes();
 
-            int players = ActivePlayerCount >= 4 ? 4 : 2;
+            int players = Clamp(ActivePlayerCount, 2, MaxPlayers);
             for (int p = 1; p <= players; p++)
             {
                 _resourceA[p] = StartResourceA;
                 _resourceB[p] = StartResourceB;
             }
 
-            if (players == 2)
+            // 2인 = 대각/맞은편(12시 vs 6시), 4인 = 십자(12·3·6·9시), 8인 = 헌터 8방 풀배치!
+            int[] slotIndices;
+            if (players <= 2) slotIndices = new[] { 0, 4 };
+            else if (players <= 4) slotIndices = new[] { 0, 2, 4, 6 };
+            else slotIndices = new[] { 0, 1, 2, 3, 4, 5, 6, 7 };
+
+            for (int i = 0; i < players; i++)
             {
-                SpawnStartingForce(1, 24_000, 24_000, dirX: 1, dirY: 1);
-                SpawnStartingForce(2, MapWidthMm - 24_000, MapHeightMm - 24_000, dirX: -1, dirY: -1);
-            }
-            else
-            {
-                // 256x256 4코너 1:1:1:1 FFA 배치
-                SpawnStartingForce(1, 24_000, 24_000, dirX: 1, dirY: 1);
-                SpawnStartingForce(2, MapWidthMm - 24_000, 24_000, dirX: -1, dirY: 1);
-                SpawnStartingForce(3, 24_000, MapHeightMm - 24_000, dirX: 1, dirY: -1);
-                SpawnStartingForce(4, MapWidthMm - 24_000, MapHeightMm - 24_000, dirX: -1, dirY: -1);
+                int pid = i + 1;
+                var hb = TerrainMap.HuntersBases[slotIndices[i % slotIndices.Length]];
+                int bx = hb.MainX * TerrainMap.TileSizeMm;
+                int by = hb.MainY * TerrainMap.TileSizeMm;
+                SpawnStartingForce(pid, bx, by, hb.OutDirX, hb.OutDirY);
             }
         }
 
-        private void SpawnMapResourceNodes()
+        private void SpawnHuntersResourceNodes()
         {
-            // ── 1) 4개 모서리 본진 (각 6 A × 2,500 + 3 B × 2,500 = 22,500 자원) ──
-            AddMainBaseCluster(24_000, 24_000, mirrorX: false, mirrorY: false);
-            AddMainBaseCluster(MapWidthMm - 24_000, 24_000, mirrorX: true, mirrorY: false);
-            AddMainBaseCluster(24_000, MapHeightMm - 24_000, mirrorX: false, mirrorY: true);
-            AddMainBaseCluster(MapWidthMm - 24_000, MapHeightMm - 24_000, mirrorX: true, mirrorY: true);
+            // 1) 8개 헌터 본진 (각 7 미네랄 × 1,500 + 2 가스 × 5,000) & 8개 앞마당 (각 5 미네랄 × 1,500 + 2 가스 × 5,000)
+            for (int i = 0; i < TerrainMap.HuntersBases.Length; i++)
+            {
+                var hb = TerrainMap.HuntersBases[i];
+                int mx = hb.MainX * TerrainMap.TileSizeMm;
+                int my = hb.MainY * TerrainMap.TileSizeMm;
+                AddHuntersCluster(mx, my, hb.OutDirX, hb.OutDirY, isMain: true, isRich: false);
 
-            // ── 2) 4개 앞마당 멀티 평지 (각 5 A × 2,500 + 3 B × 2,500 = 20,000 자원) ──
-            AddNaturalCluster(76_000, 30_000, mirrorX: false, mirrorY: false);
-            AddNaturalCluster(MapWidthMm - 76_000, 30_000, mirrorX: true, mirrorY: false);
-            AddNaturalCluster(76_000, MapHeightMm - 30_000, mirrorX: false, mirrorY: true);
-            AddNaturalCluster(MapWidthMm - 76_000, MapHeightMm - 30_000, mirrorX: true, mirrorY: true);
+                int nx = hb.NatX * TerrainMap.TileSizeMm;
+                int ny = hb.NatY * TerrainMap.TileSizeMm;
+                // 앞마당 자원은 경사로 반대쪽 측면(접선 방향)에 호형 배치해 입구를 막지 않음
+                int sideX = -hb.OutDirY;
+                int sideY = hb.OutDirX;
+                AddHuntersCluster(nx, ny, sideX, sideY, isMain: false, isRich: false);
+            }
 
-            // ── 3) 4개 외곽 방면(북·남·서·동) 전략 멀티 고지대 (각 4 Rich A × 3,000 + 3 Rich B × 3,000) ──
-            AddHorizontalMidCluster(128_000, 26_000, isSouth: false);
-            AddHorizontalMidCluster(128_000, MapHeightMm - 26_000, isSouth: true);
-            AddVerticalMidCluster(26_000, 128_000, isEast: false);
-            AddVerticalMidCluster(MapWidthMm - 26_000, 128_000, isEast: true);
-
-            // ── 4) 정중앙 "왕좌의 고지" (6 Rich A × 3,500 + 4 Rich B × 3,500 = 35,000 자원!) ──
+            // 2) 정중앙 고지대 (풍부한 미네랄 6 × 3,000 + 풍부한 가스 3 × 5,000)
             _expansionSites.Add(new ExpansionSite(128_000, 128_000, isMain: false, isRich: true));
-            AddResourceNode(117_000, 124_000, 3500, isRich: true, ResourceType.TypeA);
-            AddResourceNode(117_000, 132_000, 3500, isRich: true, ResourceType.TypeA);
-            AddResourceNode(139_000, 124_000, 3500, isRich: true, ResourceType.TypeA);
-            AddResourceNode(139_000, 132_000, 3500, isRich: true, ResourceType.TypeA);
-            AddResourceNode(128_000, 116_000, 3500, isRich: true, ResourceType.TypeA);
-            AddResourceNode(128_000, 140_000, 3500, isRich: true, ResourceType.TypeA);
-
-            AddResourceNode(121_500, 118_500, 3500, isRich: true, ResourceType.TypeB);
-            AddResourceNode(134_500, 118_500, 3500, isRich: true, ResourceType.TypeB);
-            AddResourceNode(121_500, 137_500, 3500, isRich: true, ResourceType.TypeB);
-            AddResourceNode(134_500, 137_500, 3500, isRich: true, ResourceType.TypeB);
+            AddResourceNode(120_000, 122_000, 3000, true, ResourceType.TypeA);
+            AddResourceNode(120_000, 128_000, 3000, true, ResourceType.TypeA);
+            AddResourceNode(120_000, 134_000, 3000, true, ResourceType.TypeA);
+            AddResourceNode(136_000, 122_000, 3000, true, ResourceType.TypeA);
+            AddResourceNode(136_000, 128_000, 3000, true, ResourceType.TypeA);
+            AddResourceNode(136_000, 134_000, 3000, true, ResourceType.TypeA);
+            AddResourceNode(128_000, 119_000, 5000, true, ResourceType.TypeB);
+            AddResourceNode(128_000, 137_000, 5000, true, ResourceType.TypeB);
+            AddResourceNode(123_000, 136_000, 5000, true, ResourceType.TypeB);
         }
 
-        private void AddMainBaseCluster(int baseX, int baseY, bool mirrorX, bool mirrorY)
+        private void AddHuntersCluster(int siteX, int siteY, int outX, int outY, bool isMain, bool isRich)
         {
-            _expansionSites.Add(new ExpansionSite(baseX, baseY, isMain: true, isRich: false));
-            int sx = mirrorX ? -1 : 1;
-            int sy = mirrorY ? -1 : 1;
+            _expansionSites.Add(new ExpansionSite(siteX, siteY, isMain, isRich));
 
-            // 6 Type-A (생체/미네랄) 호형 배치
-            int[,] aOffsets = { { -12_500, -1_000 }, { -12_500, -5_500 }, { -10_500, -10_000 }, { -5_500, -12_500 }, { -1_000, -12_500 }, { 3_500, -12_500 } };
-            for (int i = 0; i < aOffsets.GetLength(0); i++)
-                AddResourceNode(baseX + sx * aOffsets[i, 0], baseY + sy * aOffsets[i, 1], 2500, false, ResourceType.TypeA);
+            // 정수 정규화 외곽 방향(fx, fy)과 수직 방향(px, py) (길이 1000)
+            int len = IntSqrt((long)outX * outX * 1_000_000L + (long)outY * outY * 1_000_000L);
+            if (len <= 0) len = 1000;
+            int fx = outX * 1_000_000 / len;
+            int fy = outY * 1_000_000 / len;
+            int px = -fy;
+            int py = fx;
 
-            // 3 Type-B (기계/에너지 코어) 양측면 배치
-            int[,] bOffsets = { { -12_500, 4_500 }, { -12_500, 9_500 }, { 8_500, -12_500 } };
-            for (int i = 0; i < bOffsets.GetLength(0); i++)
-                AddResourceNode(baseX + sx * bOffsets[i, 0], baseY + sy * bOffsets[i, 1], 2500, false, ResourceType.TypeB);
-        }
+            int minCount = isMain ? 7 : 5;
+            int spread = isMain ? 3_400 : 3_200;
+            int distOut = isMain ? 11_000 : 10_200;
+            int half = minCount / 2;
 
-        private void AddNaturalCluster(int siteX, int siteY, bool mirrorX, bool mirrorY)
-        {
-            _expansionSites.Add(new ExpansionSite(siteX, siteY, isMain: false, isRich: false));
-            int sx = mirrorX ? -1 : 1;
-            int sy = mirrorY ? -1 : 1;
+            for (int k = 0; k < minCount; k++)
+            {
+                int slot = k - half;
+                int curveBack = Math.Abs(slot) * Math.Abs(slot) * 420;
+                int d = distOut - curveBack;
+                int s = slot * spread;
+                int rx = Clamp(siteX + (fx * d + px * s) / 1000, 4_000, MapWidthMm - 4_000);
+                int ry = Clamp(siteY + (fy * d + py * s) / 1000, 4_000, MapHeightMm - 4_000);
+                AddResourceNode(rx, ry, isRich ? 3000 : 1500, isRich, ResourceType.TypeA);
+            }
 
-            // 5 Type-A 외곽 호형
-            int[,] aOffsets = { { -9_500, -10_500 }, { -5_000, -12_500 }, { 0, -13_000 }, { 5_000, -12_500 }, { 9_500, -10_500 } };
-            for (int i = 0; i < aOffsets.GetLength(0); i++)
-                AddResourceNode(siteX + sx * aOffsets[i, 0], siteY + sy * aOffsets[i, 1], 2500, false, ResourceType.TypeA);
-
-            // 3 Type-B 측면
-            int[,] bOffsets = { { -11_500, -5_000 }, { 11_500, -5_000 }, { -11_500, 1_000 } };
-            for (int i = 0; i < bOffsets.GetLength(0); i++)
-                AddResourceNode(siteX + sx * bOffsets[i, 0], siteY + sy * bOffsets[i, 1], 2500, false, ResourceType.TypeB);
-        }
-
-        private void AddHorizontalMidCluster(int siteX, int siteY, bool isSouth)
-        {
-            _expansionSites.Add(new ExpansionSite(siteX, siteY, isMain: false, isRich: true));
-            int sy = isSouth ? -1 : 1;
-
-            // 북/남 멀티 고지대 [114..141, 11..38] 내부 외곽선
-            int[,] aOffsets = { { -7_500, -10_000 }, { -2_500, -11_000 }, { 2_500, -11_000 }, { 7_500, -10_000 } };
-            for (int i = 0; i < aOffsets.GetLength(0); i++)
-                AddResourceNode(siteX + aOffsets[i, 0], siteY + sy * aOffsets[i, 1], 3000, true, ResourceType.TypeA);
-
-            int[,] bOffsets = { { -10_500, -5_000 }, { 10_500, -5_000 }, { -10_500, 6_500 } };
-            for (int i = 0; i < bOffsets.GetLength(0); i++)
-                AddResourceNode(siteX + bOffsets[i, 0], siteY + sy * bOffsets[i, 1], 3000, true, ResourceType.TypeB);
-        }
-
-        private void AddVerticalMidCluster(int siteX, int siteY, bool isEast)
-        {
-            _expansionSites.Add(new ExpansionSite(siteX, siteY, isMain: false, isRich: true));
-            int sx = isEast ? -1 : 1;
-
-            // 서/동 멀티 고지대 [11..38, 114..141] 내부 외곽선
-            int[,] aOffsets = { { -10_000, -7_500 }, { -11_000, -2_500 }, { -11_000, 2_500 }, { -10_000, 7_500 } };
-            for (int i = 0; i < aOffsets.GetLength(0); i++)
-                AddResourceNode(siteX + sx * aOffsets[i, 0], siteY + aOffsets[i, 1], 3000, true, ResourceType.TypeA);
-
-            int[,] bOffsets = { { -5_000, -10_500 }, { -5_000, 10_500 }, { 6_500, -10_500 } };
-            for (int i = 0; i < bOffsets.GetLength(0); i++)
-                AddResourceNode(siteX + sx * bOffsets[i, 0], siteY + bOffsets[i, 1], 3000, true, ResourceType.TypeB);
+            // 베스핀 가스(TypeB) 2개 — 미네랄 라인 양쪽 측면
+            int gasDist = isMain ? 9_500 : 8_800;
+            int gasSide = isMain ? 10_500 : 9_200;
+            int gx1 = Clamp(siteX + (fx * gasDist + px * gasSide) / 1000, 4_000, MapWidthMm - 4_000);
+            int gy1 = Clamp(siteY + (fy * gasDist + py * gasSide) / 1000, 4_000, MapHeightMm - 4_000);
+            int gx2 = Clamp(siteX + (fx * gasDist - px * gasSide) / 1000, 4_000, MapWidthMm - 4_000);
+            int gy2 = Clamp(siteY + (fy * gasDist - py * gasSide) / 1000, 4_000, MapHeightMm - 4_000);
+            AddResourceNode(gx1, gy1, 5000, isRich, ResourceType.TypeB);
+            AddResourceNode(gx2, gy2, 5000, isRich, ResourceType.TypeB);
         }
 
         private void AddResourceNode(int xMm, int yMm, int amount, bool isRich, ResourceType type)
@@ -696,20 +751,26 @@ namespace LockstepKit.Playtest
             });
         }
 
-        /// <summary>규칙 7: 본진 건물 1개와 일꾼 유닛 1기로 시작합니다.</summary>
-        private void SpawnStartingForce(int playerId, int baseX, int baseY, int dirX, int dirY)
+        /// <summary>스타크래프트 정통 시작: 본진 1개 + 초기 일꾼 4기(SCV/프로브/드론) 미네랄 자동 투입!</summary>
+        private void SpawnStartingForce(int playerId, int baseX, int baseY, int outX, int outY)
         {
             SpawnUnit(playerId, UnitKind.Base, baseX, baseY);
 
-            // 초기 일꾼 1기 → 가장 가까운 A타입 자원 노드로 자동 채집 시작
-            var w1 = SpawnUnit(playerId, UnitKind.Worker, baseX - dirX * 3_800, baseY - dirY * 1_600);
-            AssignWorkerToBestResource(w1, ResourceType.TypeA, baseX, baseY);
+            int[,] offsets = { { -3_200, -1_400 }, { 3_200, -1_400 }, { -3_200, 1_400 }, { 3_200, 1_400 } };
+            for (int i = 0; i < 4; i++)
+            {
+                int wx = baseX + outX * 3_200 + offsets[i, 0] / 2;
+                int wy = baseY + outY * 3_200 + offsets[i, 1] / 2;
+                var w = SpawnUnit(playerId, UnitKind.Worker, wx, wy);
+                AssignWorkerToBestResource(w, ResourceType.TypeA, baseX, baseY);
+            }
         }
 
         public UnitState SpawnUnit(int ownerId, UnitKind kind, int xMm, int yMm, bool underConstruction = false, bool ejectOverlapping = true)
         {
             bool isBldg = IsBuilding(kind);
-            if (!isBldg && !Terrain.IsPassableAtMm(xMm, yMm))
+            bool isFlying = StarCraftSpecs.IsFlying(kind);
+            if (!isBldg && !isFlying && !Terrain.IsPassableAtMm(xMm, yMm))
             {
                 var safe = Terrain.FindNearestPassableTile(xMm / TerrainMap.TileSizeMm, yMm / TerrainMap.TileSizeMm);
                 xMm = safe.X * TerrainMap.TileSizeMm + 500;
@@ -721,30 +782,39 @@ namespace LockstepKit.Playtest
                 xMm = safe.X * TerrainMap.TileSizeMm + 500;
                 yMm = safe.Y * TerrainMap.TileSizeMm + 500;
             }
-            xMm = Clamp(xMm, 1_500, MapWidthMm - 1_500);
-            yMm = Clamp(yMm, 1_500, MapHeightMm - 1_500);
+            xMm = Clamp(xMm, 2_500, MapWidthMm - 2_500);
+            yMm = Clamp(yMm, 2_500, MapHeightMm - 2_500);
 
-            int hp, speed, range, dmg, cd, radius, turnRate;
-            switch (kind)
+            var race = GetPlayerRace(ownerId);
+            int hp, shield = 0, energy = 0, maxEnergy = 0, armor = 0;
+            int speed = 0, range = 0, dmg = 0, cd = 0, radius = GetUnitRadiusMm(kind), turnRate = 18;
+            int mines = 0;
+
+            if (isBldg)
             {
-                case UnitKind.Base:
-                    hp = 1600; speed = 0; range = 10_500; dmg = 16; cd = 14; radius = GetUnitRadiusMm(kind); turnRate = 0; break;
-                case UnitKind.Barracks:
-                    hp = 750; speed = 0; range = 0; dmg = 0; cd = 0; radius = GetUnitRadiusMm(kind); turnRate = 0; break;
-                case UnitKind.Range:
-                    hp = 700; speed = 0; range = 0; dmg = 0; cd = 0; radius = GetUnitRadiusMm(kind); turnRate = 0; break;
-                case UnitKind.Factory:
-                    hp = 900; speed = 0; range = 0; dmg = 0; cd = 0; radius = GetUnitRadiusMm(kind); turnRate = 0; break;
-                case UnitKind.Turret:
-                    hp = 480; speed = 0; range = 12_000; dmg = 20; cd = 12; radius = GetUnitRadiusMm(kind); turnRate = 18; break;
-                case UnitKind.Worker:
-                    hp = 65; speed = 410; range = 2_600; dmg = 5; cd = 16; radius = GetUnitRadiusMm(kind); turnRate = 24; break;
-                case UnitKind.Ranger:
-                    hp = 80; speed = 380; range = 11_000; dmg = 13; cd = 14; radius = GetUnitRadiusMm(kind); turnRate = 20; break;
-                case UnitKind.Heavy:
-                    hp = 330; speed = 250; range = 6_400; dmg = 34; cd = 18; radius = GetUnitRadiusMm(kind); turnRate = 11; break;
-                default: // Infantry (생체 돌격병)
-                    hp = 120; speed = 430; range = 3_800; dmg = 13; cd = 11; radius = GetUnitRadiusMm(kind); turnRate = 24; break;
+                StarCraftSpecs.GetBuildingStats(kind, race, out hp, out shield, out armor, out int gDmg, out int aDmg, out range, out cd, out _);
+                dmg = Math.Max(gDmg, aDmg);
+                turnRate = kind == UnitKind.Turret ? 22 : 0;
+            }
+            else if (kind == UnitKind.Worker)
+            {
+                StarCraftSpecs.GetWorkerStats(race, out hp, out shield, out armor, out dmg);
+                speed = 270; range = 2_600; cd = 16; turnRate = 24;
+            }
+            else
+            {
+                ref readonly var sp = ref StarCraftSpecs.GetSpec(kind);
+                hp = sp.MaxHp;
+                shield = sp.MaxShield;
+                maxEnergy = sp.MaxEnergy;
+                energy = maxEnergy > 0 ? Math.Min(maxEnergy, 750) : 0; // 시작 에너지 75
+                armor = sp.Armor;
+                speed = sp.SpeedPerTickMm;
+                range = Math.Max(sp.GroundRangeMm, sp.AirRangeMm);
+                dmg = Math.Max(sp.GroundDamage, sp.AirDamage);
+                cd = sp.GroundCooldownTicks > 0 ? sp.GroundCooldownTicks : sp.AirCooldownTicks;
+                turnRate = sp.TurnRateDeg;
+                mines = sp.HasMines ? 3 : 0;
             }
 
             int initFacing = (isBldg && kind != UnitKind.Turret) ? 0 : IntAtan2Deg(MapWidthMm / 2 - xMm, MapHeightMm / 2 - yMm);
@@ -762,6 +832,11 @@ namespace LockstepKit.Playtest
                 RadiusMm = radius,
                 Hp = underConstruction ? Math.Max(20, hp / 10) : hp,
                 MaxHp = hp,
+                Shield = underConstruction ? Math.Max(0, shield / 10) : shield,
+                MaxShield = shield,
+                Energy = energy,
+                MaxEnergy = maxEnergy,
+                Armor = armor,
                 SpeedPerTickMm = speed,
                 AttackRangeMm = range,
                 AttackDamage = dmg,
@@ -770,6 +845,9 @@ namespace LockstepKit.Playtest
                 FacingDeg = initFacing,
                 PrevFacingDeg = initFacing,
                 TurnRateDegPerTick = turnRate,
+                IsFlying = isFlying,
+                MinesLeft = mines,
+                ParentUnitId = -1,
                 Order = UnitOrder.Idle,
                 TargetXmm = xMm,
                 TargetYmm = yMm,
@@ -777,12 +855,11 @@ namespace LockstepKit.Playtest
                 TargetResourceId = -1,
                 CarryType = ResourceType.TypeA,
                 DesiredResourceType = ResourceType.TypeA,
-                IsWaitingForResource = false,
                 IsUnderConstruction = underConstruction,
                 BuildProgress = 0,
                 BuildTotalTicks = buildTotal,
-                InShallowWater = Terrain.GetTerrainAtMm(xMm, yMm) == TileTerrain.ShallowWater,
-                HeightLevel = Terrain.GetHeightAtMm(xMm, yMm),
+                InShallowWater = !isFlying && Terrain.GetTerrainAtMm(xMm, yMm) == TileTerrain.ShallowWater,
+                HeightLevel = isFlying ? 3 : Terrain.GetHeightAtMm(xMm, yMm),
                 ProgressAnchorXmm = xMm,
                 ProgressAnchorYmm = yMm,
                 ProgressTicks = 0,
@@ -803,7 +880,7 @@ namespace LockstepKit.Playtest
             for (int i = 0; i < _units.Count; i++)
             {
                 var other = _units[i];
-                if (other.Id == bldg.Id || other.Hp <= 0 || IsBuilding(other.Kind)) continue;
+                if (other.Id == bldg.Id || other.Hp <= 0 || IsBuilding(other.Kind) || other.IsFlying) continue;
                 int minD = bldg.RadiusMm + other.RadiusMm + 250;
                 long dx = other.Xmm - bldg.Xmm;
                 long dy = other.Ymm - bldg.Ymm;
@@ -815,8 +892,8 @@ namespace LockstepKit.Playtest
                     other.HeightLevel,
                     other.Xmm / TerrainMap.TileSizeMm,
                     other.Ymm / TerrainMap.TileSizeMm);
-                other.Xmm = Clamp(safe.X * TerrainMap.TileSizeMm + 500, 1_000, MapWidthMm - 1_000);
-                other.Ymm = Clamp(safe.Y * TerrainMap.TileSizeMm + 500, 1_000, MapHeightMm - 1_000);
+                other.Xmm = Clamp(safe.X * TerrainMap.TileSizeMm + 500, 2_000, MapWidthMm - 2_000);
+                other.Ymm = Clamp(safe.Y * TerrainMap.TileSizeMm + 500, 2_000, MapHeightMm - 2_000);
                 other.HeightLevel = Terrain.GetHeightAtMm(other.Xmm, other.Ymm);
                 other.ProgressAnchorXmm = other.Xmm;
                 other.ProgressAnchorYmm = other.Ymm;
@@ -838,10 +915,7 @@ namespace LockstepKit.Playtest
         {
             if (u == null) return;
             for (int i = 0; i < _resourceNodes.Count; i++)
-            {
-                if (_resourceNodes[i].OccupiedByUnitId == u.Id)
-                    _resourceNodes[i].OccupiedByUnitId = -1;
-            }
+                if (_resourceNodes[i].OccupiedByUnitId == u.Id) _resourceNodes[i].OccupiedByUnitId = -1;
         }
 
         private void ValidateResourceOccupancy()
@@ -850,18 +924,11 @@ namespace LockstepKit.Playtest
             {
                 var node = _resourceNodes[i];
                 if (node.OccupiedByUnitId < 0) continue;
-                if (node.Remaining <= 0)
-                {
-                    node.OccupiedByUnitId = -1;
-                    continue;
-                }
+                if (node.Remaining <= 0) { node.OccupiedByUnitId = -1; continue; }
                 var occ = FindUnit(node.OccupiedByUnitId);
                 if (occ == null || occ.Hp <= 0 || occ.Kind != UnitKind.Worker ||
-                    occ.Order != UnitOrder.Gather || occ.TargetResourceId != node.Id ||
-                    occ.CarryAmount > 0)
-                {
+                    occ.Order != UnitOrder.Gather || occ.TargetResourceId != node.Id || occ.CarryAmount > 0)
                     node.OccupiedByUnitId = -1;
-                }
             }
         }
 
@@ -870,45 +937,23 @@ namespace LockstepKit.Playtest
             if (node == null || node.OccupiedByUnitId < 0) return 0;
             var occ = FindUnit(node.OccupiedByUnitId);
             if (occ == null || occ.Hp <= 0) return 0;
-            int total = GetGatherDurationTicks(node.Type);
+            int total = GetGatherDurationTicks(node.Type, occ.OwnerId);
             int rem = total - occ.GatherWorkTicks;
             return rem < 1 ? 1 : rem;
         }
 
-        /// <summary>
-        /// 규칙 1·2 핵심 탐색기:
-        /// 1) 지정 반경(또는 전역)에서 지정 타입의 미점유(빈) 자원 중 가장 가까운 안전 자원을 우선 선택.
-        /// 2) 빈 자원이 없다면 해당 클러스터/범위에서 채집이 가장 일찍 끝나는(남은 틱 최소) 자원을 선택.
-        /// </summary>
         public ResourceNode FindBestResourceNode(
-            int fromXmm,
-            int fromYmm,
-            ResourceType? requiredType = null,
-            int maxDistMm = 400_000,
-            int ownerIdForSafety = 0,
-            int workerId = -1,
-            int clusterLimitMm = 30_000)
+            int fromXmm, int fromYmm, ResourceType? requiredType = null,
+            int maxDistMm = 400_000, int ownerIdForSafety = 0, int workerId = -1, int clusterLimitMm = 30_000)
         {
             long maxD2 = (long)maxDistMm * maxDistMm;
             long clusterD2 = (long)clusterLimitMm * clusterLimitMm;
 
-            // 1단계: 현재 거점(클러스터 반경 내)에서 빈 자원 우선 탐색
-            ResourceNode bestFreeLocal = null;
-            long bestFreeLocalD2 = long.MaxValue;
-            ResourceNode bestEarliestLocal = null;
-            int bestEarliestLocalRem = int.MaxValue;
-            long bestEarliestLocalD2 = long.MaxValue;
-
-            // 2단계: 전역 안전 빈 자원 / 전역 최단 완료 자원 (로컬 고갈 시 멀티로 확장)
-            ResourceNode bestFreeGlobal = null;
-            long bestFreeGlobalD2 = long.MaxValue;
-            ResourceNode bestEarliestGlobal = null;
-            int bestEarliestGlobalRem = int.MaxValue;
-            long bestEarliestGlobalD2 = long.MaxValue;
-
-            // 3단계: 안전하지 않더라도 존재하는 최후 폴백
-            ResourceNode bestFallback = null;
-            long bestFallbackD2 = long.MaxValue;
+            ResourceNode bestFreeLocal = null; long bestFreeLocalD2 = long.MaxValue;
+            ResourceNode bestEarliestLocal = null; int bestEarliestLocalRem = int.MaxValue; long bestEarliestLocalD2 = long.MaxValue;
+            ResourceNode bestFreeGlobal = null; long bestFreeGlobalD2 = long.MaxValue;
+            ResourceNode bestEarliestGlobal = null; int bestEarliestGlobalRem = int.MaxValue; long bestEarliestGlobalD2 = long.MaxValue;
+            ResourceNode bestFallback = null; long bestFallbackD2 = long.MaxValue;
 
             for (int i = 0; i < _resourceNodes.Count; i++)
             {
@@ -916,19 +961,14 @@ namespace LockstepKit.Playtest
                 if (n.Remaining <= 0) continue;
                 if (requiredType.HasValue && n.Type != requiredType.Value) continue;
 
-                long dx = n.Xmm - fromXmm;
-                long dy = n.Ymm - fromYmm;
+                long dx = n.Xmm - fromXmm, dy = n.Ymm - fromYmm;
                 long d2 = dx * dx + dy * dy;
                 if (d2 > maxD2) continue;
 
                 if (d2 < bestFallbackD2 || (d2 == bestFallbackD2 && bestFallback != null && n.Id < bestFallback.Id))
-                {
-                    bestFallbackD2 = d2;
-                    bestFallback = n;
-                }
+                { bestFallbackD2 = d2; bestFallback = n; }
 
-                if (ownerIdForSafety > 0 && IsNearEnemyBase(ownerIdForSafety, n.Xmm, n.Ymm))
-                    continue;
+                if (ownerIdForSafety > 0 && IsNearEnemyBase(ownerIdForSafety, n.Xmm, n.Ymm)) continue;
 
                 bool isFree = n.OccupiedByUnitId < 0 || (workerId > 0 && n.OccupiedByUnitId == workerId);
                 int remTicks = isFree ? 0 : GetNodeRemainingWorkTicks(n);
@@ -938,44 +978,21 @@ namespace LockstepKit.Playtest
                     if (isFree)
                     {
                         if (d2 < bestFreeLocalD2 || (d2 == bestFreeLocalD2 && bestFreeLocal != null && n.Id < bestFreeLocal.Id))
-                        {
-                            bestFreeLocalD2 = d2;
-                            bestFreeLocal = n;
-                        }
+                        { bestFreeLocalD2 = d2; bestFreeLocal = n; }
                     }
-                    else
-                    {
-                        if (remTicks < bestEarliestLocalRem ||
-                            (remTicks == bestEarliestLocalRem && (d2 < bestEarliestLocalD2 || (d2 == bestEarliestLocalD2 && bestEarliestLocal != null && n.Id < bestEarliestLocal.Id))))
-                        {
-                            bestEarliestLocalRem = remTicks;
-                            bestEarliestLocalD2 = d2;
-                            bestEarliestLocal = n;
-                        }
-                    }
+                    else if (remTicks < bestEarliestLocalRem || (remTicks == bestEarliestLocalRem && (d2 < bestEarliestLocalD2 || (d2 == bestEarliestLocalD2 && bestEarliestLocal != null && n.Id < bestEarliestLocal.Id))))
+                    { bestEarliestLocalRem = remTicks; bestEarliestLocalD2 = d2; bestEarliestLocal = n; }
                 }
 
                 if (isFree)
                 {
                     if (d2 < bestFreeGlobalD2 || (d2 == bestFreeGlobalD2 && bestFreeGlobal != null && n.Id < bestFreeGlobal.Id))
-                    {
-                        bestFreeGlobalD2 = d2;
-                        bestFreeGlobal = n;
-                    }
+                    { bestFreeGlobalD2 = d2; bestFreeGlobal = n; }
                 }
-                else
-                {
-                    if (remTicks < bestEarliestGlobalRem ||
-                        (remTicks == bestEarliestGlobalRem && (d2 < bestEarliestGlobalD2 || (d2 == bestEarliestGlobalD2 && bestEarliestGlobal != null && n.Id < bestEarliestGlobal.Id))))
-                    {
-                        bestEarliestGlobalRem = remTicks;
-                        bestEarliestGlobalD2 = d2;
-                        bestEarliestGlobal = n;
-                    }
-                }
+                else if (remTicks < bestEarliestGlobalRem || (remTicks == bestEarliestGlobalRem && (d2 < bestEarliestGlobalD2 || (d2 == bestEarliestGlobalD2 && bestEarliestGlobal != null && n.Id < bestEarliestGlobal.Id))))
+                { bestEarliestGlobalRem = remTicks; bestEarliestGlobalD2 = d2; bestEarliestGlobal = n; }
             }
 
-            // 로컬 클러스터에 빈 자원이 있으면 즉시 채집, 모두 점유 중이면 로컬에서 가장 일찍 끝나는 자원 근처 대기!
             if (bestFreeLocal != null) return bestFreeLocal;
             if (bestEarliestLocal != null) return bestEarliestLocal;
             if (bestFreeGlobal != null) return bestFreeGlobal;
@@ -983,14 +1000,9 @@ namespace LockstepKit.Playtest
             return bestFallback;
         }
 
-        public ResourceNode FindNearestResourceNode(int fromXmm, int fromYmm, int maxDistMm = 400_000, int ownerIdForSafety = 0, ResourceType? requiredType = null)
-        {
-            return FindBestResourceNode(fromXmm, fromYmm, requiredType, maxDistMm, ownerIdForSafety, workerId: -1, clusterLimitMm: 30_000);
-        }
-
         private bool IsNearEnemyBase(int myPlayerId, int xMm, int yMm)
         {
-            const long dangerR2 = 28_000L * 28_000L;
+            const long dangerR2 = 25_000L * 25_000L;
             for (int i = 0; i < _units.Count; i++)
             {
                 var u = _units[i];
@@ -1005,7 +1017,7 @@ namespace LockstepKit.Playtest
         {
             if (!IsBuilding(kind)) return false;
             int radius = GetUnitRadiusMm(kind);
-            if (xMm < 4_500 || xMm > MapWidthMm - 4_500 || yMm < 4_500 || yMm > MapHeightMm - 4_500)
+            if (xMm < 5_000 || xMm > MapWidthMm - 5_000 || yMm < 5_000 || yMm > MapHeightMm - 5_000)
                 return false;
 
             int baseH = Terrain.GetHeightAtMm(xMm, yMm);
@@ -1026,7 +1038,7 @@ namespace LockstepKit.Playtest
             {
                 var u = _units[i];
                 if (u.Hp <= 0 || !IsBuilding(u.Kind)) continue;
-                long minD = radius + u.RadiusMm + 2_400;
+                long minD = radius + u.RadiusMm + 2_200;
                 long dx = u.Xmm - xMm, dy = u.Ymm - yMm;
                 if (dx * dx + dy * dy < minD * minD) return false;
             }
@@ -1035,7 +1047,7 @@ namespace LockstepKit.Playtest
             {
                 var n = _resourceNodes[i];
                 if (n.Remaining <= 0) continue;
-                long minD = radius + 2_000;
+                long minD = radius + 1_900;
                 long dx = n.Xmm - xMm, dy = n.Ymm - yMm;
                 if (dx * dx + dy * dy < minD * minD) return false;
             }
@@ -1050,12 +1062,8 @@ namespace LockstepKit.Playtest
 
             var node = FindBestResourceNode(refXmm, refYmm, preferredType, 400_000, w.OwnerId, w.Id)
                     ?? FindBestResourceNode(refXmm, refYmm, null, 400_000, w.OwnerId, w.Id);
-            if (node == null)
-            {
-                w.Order = UnitOrder.Idle;
-                w.TargetResourceId = -1;
-                return;
-            }
+            if (node == null) { w.Order = UnitOrder.Idle; w.TargetResourceId = -1; return; }
+
             w.Order = UnitOrder.Gather;
             w.UseFlowField = false;
             w.TargetResourceId = node.Id;
@@ -1072,9 +1080,7 @@ namespace LockstepKit.Playtest
         {
             if (w == null || w.Kind != UnitKind.Worker || w.Hp <= 0) return;
             var myBase = FindNearestBase(w.OwnerId, w.Xmm, w.Ymm, completedOnly: true) ?? FindBase(w.OwnerId);
-            int refX = myBase != null ? myBase.Xmm : w.Xmm;
-            int refY = myBase != null ? myBase.Ymm : w.Ymm;
-            AssignWorkerToBestResource(w, w.DesiredResourceType, refX, refY);
+            AssignWorkerToBestResource(w, w.DesiredResourceType, myBase != null ? myBase.Xmm : w.Xmm, myBase != null ? myBase.Ymm : w.Ymm);
         }
 
         public UnitState FindUnit(int id)
@@ -1092,6 +1098,40 @@ namespace LockstepKit.Playtest
             return null;
         }
 
+        /// <summary>특정 좌표 반경 내 아군 일꾼 수를 결정론적으로 계산합니다.</summary>
+        public int CountNearbyWorkers(int ownerId, int xMm, int yMm, int radiusMm = 22_000)
+        {
+            int wCnt = 0;
+            long r2 = (long)radiusMm * radiusMm;
+            for (int j = 0; j < _units.Count; j++)
+            {
+                var w = _units[j];
+                if (w.OwnerId != ownerId || w.Kind != UnitKind.Worker || w.Hp <= 0) continue;
+                long dx = w.Xmm - xMm, dy = w.Ymm - yMm;
+                if (dx * dx + dy * dy <= r2) wCnt++;
+            }
+            return wCnt;
+        }
+
+        /// <summary>완공된 아군 본진/멀티 중 인근 일꾼 수가 가장 적은 기지를 결정론적으로 반환합니다.</summary>
+        public UnitState FindLeastSaturatedBase(int ownerId)
+        {
+            UnitState best = null;
+            int bestWorkers = int.MaxValue;
+            for (int i = 0; i < _units.Count; i++)
+            {
+                var b = _units[i];
+                if (b.OwnerId != ownerId || b.Kind != UnitKind.Base || b.Hp <= 0 || b.IsUnderConstruction) continue;
+                int wCnt = CountNearbyWorkers(ownerId, b.Xmm, b.Ymm, 22_000);
+                if (wCnt < bestWorkers || (wCnt == bestWorkers && best != null && b.Id < best.Id))
+                {
+                    bestWorkers = wCnt;
+                    best = b;
+                }
+            }
+            return best;
+        }
+
         public UnitState FindNearestBase(int ownerId, int fromXmm, int fromYmm, bool completedOnly = true)
         {
             UnitState best = null;
@@ -1101,14 +1141,9 @@ namespace LockstepKit.Playtest
                 var u = _units[i];
                 if (u.OwnerId != ownerId || u.Kind != UnitKind.Base || u.Hp <= 0) continue;
                 if (completedOnly && u.IsUnderConstruction) continue;
-                long dx = u.Xmm - fromXmm;
-                long dy = u.Ymm - fromYmm;
+                long dx = u.Xmm - fromXmm, dy = u.Ymm - fromYmm;
                 long d2 = dx * dx + dy * dy;
-                if (d2 < bestD2 || (d2 == bestD2 && best != null && u.Id < best.Id))
-                {
-                    bestD2 = d2;
-                    best = u;
-                }
+                if (d2 < bestD2 || (d2 == bestD2 && best != null && u.Id < best.Id)) { bestD2 = d2; best = u; }
             }
             return best;
         }
@@ -1121,14 +1156,9 @@ namespace LockstepKit.Playtest
             {
                 var u = _units[i];
                 if (u.Kind != UnitKind.Base || u.Hp <= 0 || !IsEnemy(myPlayerId, u.OwnerId)) continue;
-                long dx = u.Xmm - fromXmm;
-                long dy = u.Ymm - fromYmm;
+                long dx = u.Xmm - fromXmm, dy = u.Ymm - fromYmm;
                 long d2 = dx * dx + dy * dy;
-                if (d2 < bestD2 || (d2 == bestD2 && best != null && u.Id < best.Id))
-                {
-                    bestD2 = d2;
-                    best = u;
-                }
+                if (d2 < bestD2 || (d2 == bestD2 && best != null && u.Id < best.Id)) { bestD2 = d2; best = u; }
             }
             return best;
         }
@@ -1138,19 +1168,16 @@ namespace LockstepKit.Playtest
         public void IssueMove(int playerId, int[] unitIds, int targetX, int targetY, bool attackMove)
         {
             if (unitIds == null || unitIds.Length == 0) return;
-            targetX = Clamp(targetX, 1_000, MapWidthMm - 1_000);
-            targetY = Clamp(targetY, 1_000, MapHeightMm - 1_000);
+            targetX = Clamp(targetX, 2_500, MapWidthMm - 2_500);
+            targetY = Clamp(targetY, 2_500, MapHeightMm - 2_500);
 
-            // 하이브리드 분기: 중·장거리 이동(분대 >=22m, 단독 >=36m)은 공유 Flow Field, 근거리 전술 기동은 직선/국소 A*
             long sumX = 0, sumY = 0;
             int validCount = 0;
             for (int i = 0; i < unitIds.Length; i++)
             {
                 var u = FindUnit(unitIds[i]);
-                if (u == null || u.OwnerId != playerId || u.Hp <= 0 || IsBuilding(u.Kind)) continue;
-                sumX += u.Xmm;
-                sumY += u.Ymm;
-                validCount++;
+                if (u == null || u.OwnerId != playerId || u.Hp <= 0 || IsBuilding(u.Kind) || StarCraftSpecs.IsSubEntity(u.Kind)) continue;
+                sumX += u.Xmm; sumY += u.Ymm; validCount++;
             }
             if (validCount == 0) return;
 
@@ -1169,19 +1196,33 @@ namespace LockstepKit.Playtest
             for (int i = 0; i < unitIds.Length; i++)
             {
                 var u = FindUnit(unitIds[i]);
-                if (u == null || u.OwnerId != playerId || u.Hp <= 0 || IsBuilding(u.Kind)) continue;
+                if (u == null || u.OwnerId != playerId || u.Hp <= 0 || IsBuilding(u.Kind) || StarCraftSpecs.IsSubEntity(u.Kind)) continue;
                 ReleaseWorkerResourceLock(u);
                 u.IsWaitingForResource = false;
 
-                int row = i / cols;
-                int col = i % cols;
+                // 시즈모드/버로우 상태에서 이동 명령 시 자동 해제 시작!
+                if ((u.IsSieged || u.IsBurrowed) && u.MorphTicksLeft <= 0)
+                    u.MorphTicksLeft = StarCraftSpecs.MorphDurationTicks;
+
+                int row = i / cols, col = i % cols;
                 int ox = (col - cols / 2) * spacing;
                 int oy = (row - (unitIds.Length / cols) / 2) * spacing;
+                int gx = Clamp(targetX + ox, 2_500, MapWidthMm - 2_500);
+                int gy = Clamp(targetY + oy, 2_500, MapHeightMm - 2_500);
 
-                int gx = Clamp(targetX + ox, 1_000, MapWidthMm - 1_000);
-                int gy = Clamp(targetY + oy, 1_000, MapHeightMm - 1_000);
+                if (u.IsFlying)
+                {
+                    u.Order = attackMove ? UnitOrder.AttackMove : UnitOrder.Move;
+                    u.TargetXmm = gx;
+                    u.TargetYmm = gy;
+                    u.TargetUnitId = -1;
+                    u.UseFlowField = false;
+                    u.Path.Clear();
+                    u.PathIndex = 0;
+                    continue;
+                }
+
                 var safeTile = Terrain.FindNearestPassableTile(gx / TerrainMap.TileSizeMm, gy / TerrainMap.TileSizeMm);
-
                 u.Order = attackMove ? UnitOrder.AttackMove : UnitOrder.Move;
                 u.TargetXmm = safeTile.X * TerrainMap.TileSizeMm + 500;
                 u.TargetYmm = safeTile.Y * TerrainMap.TileSizeMm + 500;
@@ -1193,8 +1234,7 @@ namespace LockstepKit.Playtest
                     u.UseFlowField = true;
                     u.FlowGoalX = sharedGoalTile.X;
                     u.FlowGoalY = sharedGoalTile.Y;
-                    int lane = col - cols / 2;
-                    u.FormationLane = (sbyte)Clamp(lane, -2, 2);
+                    u.FormationLane = (sbyte)Clamp(col - cols / 2, -2, 2);
                     u.Path.Clear();
                     u.PathIndex = 0;
                     u.NextRepathTick = 0;
@@ -1218,16 +1258,19 @@ namespace LockstepKit.Playtest
             for (int i = 0; i < unitIds.Length; i++)
             {
                 var u = FindUnit(unitIds[i]);
-                if (u == null || u.OwnerId != playerId || u.Hp <= 0 || IsBuilding(u.Kind)) continue;
+                if (u == null || u.OwnerId != playerId || u.Hp <= 0 || IsBuilding(u.Kind) || StarCraftSpecs.IsSubEntity(u.Kind)) continue;
                 ReleaseWorkerResourceLock(u);
                 u.IsWaitingForResource = false;
                 u.UseFlowField = false;
                 u.Order = UnitOrder.AttackUnit;
                 u.TargetUnitId = targetEntityId;
                 u.GatherWorkTicks = 0;
-                Terrain.FindPath(u.Xmm, u.Ymm, target.Xmm, target.Ymm, u.Path);
-                u.PathIndex = 0;
-                u.NextRepathTick = 0;
+                if (!u.IsFlying)
+                {
+                    Terrain.FindPath(u.Xmm, u.Ymm, target.Xmm, target.Ymm, u.Path);
+                    u.PathIndex = 0;
+                    u.NextRepathTick = 0;
+                }
             }
         }
 
@@ -1256,7 +1299,6 @@ namespace LockstepKit.Playtest
             if (primaryNode == null || primaryNode.Remaining <= 0) return;
 
             HashSet<int> batchAssigned = unitIds.Length > 1 ? new HashSet<int>() : null;
-
             for (int i = 0; i < unitIds.Length; i++)
             {
                 var u = FindUnit(unitIds[i]);
@@ -1265,7 +1307,6 @@ namespace LockstepKit.Playtest
                 ResourceNode targetNode = primaryNode;
                 if (batchAssigned != null && i > 0)
                 {
-                    // 다수 일꾼을 한 자원에 우클릭 시 동일 클러스터 내 빈 자원으로 자연 분산 (모두 점유면 최단 완료 자원 선택)
                     ResourceNode freeInCluster = null;
                     long bestD2 = long.MaxValue;
                     for (int ni = 0; ni < _resourceNodes.Count; ni++)
@@ -1279,21 +1320,13 @@ namespace LockstepKit.Playtest
                         long udx = n.Xmm - u.Xmm, udy = n.Ymm - u.Ymm;
                         long d2 = udx * udx + udy * udy;
                         if (d2 < bestD2 || (d2 == bestD2 && freeInCluster != null && n.Id < freeInCluster.Id))
-                        {
-                            bestD2 = d2;
-                            freeInCluster = n;
-                        }
+                        { bestD2 = d2; freeInCluster = n; }
                     }
-                    if (freeInCluster != null)
-                        targetNode = freeInCluster;
-                    else
-                        targetNode = FindBestResourceNode(primaryNode.Xmm, primaryNode.Ymm, primaryNode.Type, 400_000, playerId, u.Id, 28_000) ?? primaryNode;
+                    targetNode = freeInCluster ?? FindBestResourceNode(primaryNode.Xmm, primaryNode.Ymm, primaryNode.Type, 400_000, playerId, u.Id, 28_000) ?? primaryNode;
                 }
 
                 batchAssigned?.Add(targetNode.Id);
-
-                if (u.TargetResourceId != targetNode.Id)
-                    ReleaseWorkerResourceLock(u);
+                if (u.TargetResourceId != targetNode.Id) ReleaseWorkerResourceLock(u);
                 u.IsWaitingForResource = false;
                 u.UseFlowField = false;
                 u.Order = UnitOrder.Gather;
@@ -1314,8 +1347,24 @@ namespace LockstepKit.Playtest
             if (!IsBuilding(kind)) return;
 
             GetUnitCost(kind, out int costA, out int costB);
-            if (!CanAfford(playerId, costA, costB)) return;
             if (!CanPlaceBuilding(kind, targetXmm, targetYmm)) return;
+            if (!CanAfford(playerId, costA, costB))
+            {
+                if (playerId >= 1 && playerId <= MaxPlayers && _playerAuto[playerId].AutoOpsEnabled && _playerAuto[playerId].PlannedBuilds.Count < 3)
+                {
+                    var plans = _playerAuto[playerId].PlannedBuilds;
+                    bool overlap = false;
+                    int rNew = GetUnitRadiusMm(kind);
+                    for (int i = 0; i < plans.Count; i++)
+                    {
+                        long minD = rNew + GetUnitRadiusMm(plans[i].Kind) + 2_000;
+                        long pdx = plans[i].Xmm - targetXmm, pdy = plans[i].Ymm - targetYmm;
+                        if (pdx * pdx + pdy * pdy < minD * minD) { overlap = true; break; }
+                    }
+                    if (!overlap) plans.Add(new PlannedBuild { Kind = kind, Xmm = targetXmm, Ymm = targetYmm });
+                }
+                return;
+            }
 
             var builders = new List<UnitState>(4);
             if (unitIds != null)
@@ -1336,13 +1385,8 @@ namespace LockstepKit.Playtest
                     var u = _units[i];
                     if (u.OwnerId != playerId || u.Hp <= 0 || u.Kind != UnitKind.Worker) continue;
                     long dx = u.Xmm - targetXmm, dy = u.Ymm - targetYmm;
-                    long d2 = dx * dx + dy * dy;
-                    if (u.Order == UnitOrder.Construct) d2 += 5_000_000_000L;
-                    if (d2 < bestD2 || (d2 == bestD2 && best != null && u.Id < best.Id))
-                    {
-                        bestD2 = d2;
-                        best = u;
-                    }
+                    long d2 = dx * dx + dy * dy + (u.Order == UnitOrder.Construct ? 5_000_000_000L : 0L);
+                    if (d2 < bestD2 || (d2 == bestD2 && best != null && u.Id < best.Id)) { bestD2 = d2; best = u; }
                 }
                 if (best != null) builders.Add(best);
             }
@@ -1371,7 +1415,6 @@ namespace LockstepKit.Playtest
             if (_winnerPlayerId != 0 || unitIds == null) return;
             var bldg = FindUnit(buildingId);
             if (bldg == null || bldg.Hp <= 0 || bldg.OwnerId != playerId || !bldg.IsUnderConstruction) return;
-
             for (int i = 0; i < unitIds.Length; i++)
             {
                 var u = FindUnit(unitIds[i]);
@@ -1392,34 +1435,31 @@ namespace LockstepKit.Playtest
         {
             if (_winnerPlayerId != 0) return;
             var kind = (UnitKind)unitTypeId;
-            if (kind != UnitKind.Worker && kind != UnitKind.Infantry && kind != UnitKind.Ranger && kind != UnitKind.Heavy) return;
+            if (kind != UnitKind.Worker && !StarCraftSpecs.IsPlayableCombatUnit(kind)) return;
+            if (kind != UnitKind.Worker && StarCraftSpecs.GetSpec(kind).Race != GetPlayerRace(playerId)) return;
 
             GetUnitCost(kind, out int costA, out int costB);
             if (!CanAfford(playerId, costA, costB)) return;
             if (CountUnitsIncludingQueued(playerId) >= MaxUnitsPerPlayer) return;
             if (kind == UnitKind.Worker && CountUnitsOfKindIncludingQueued(playerId, UnitKind.Worker) >= MaxWorkersPerPlayer) return;
 
-            // 규칙 5·8: 전용 완공 생산 건물 중 대기열이 가장 짧은 건물을 결정론적으로 선택해 생산 큐에 등록
             UnitKind producerKind = GetProducerBuilding(kind);
             UnitState bestProducer = null;
-            int bestQueueLen = int.MaxValue;
-            int bestRemTicks = int.MaxValue;
+            int bestQueueLen = int.MaxValue, bestRemTicks = int.MaxValue, bestNearWorkers = int.MaxValue;
 
             for (int i = 0; i < _units.Count; i++)
             {
                 var u = _units[i];
-                if (u.OwnerId != playerId || u.Hp <= 0 || u.Kind != producerKind || u.IsUnderConstruction) continue;
-                if (u.TrainQueue.Count >= MaxTrainQueue) continue;
-
+                if (u.OwnerId != playerId || u.Hp <= 0 || u.Kind != producerKind || u.IsUnderConstruction || u.TrainQueue.Count >= MaxTrainQueue) continue;
                 int qLen = u.TrainQueue.Count;
                 int rem = qLen > 0 ? Math.Max(0, u.TrainTotalTicks - u.TrainProgress) : 0;
-                if (qLen < bestQueueLen ||
-                    (qLen == bestQueueLen && (rem < bestRemTicks || (rem == bestRemTicks && bestProducer != null && u.Id < bestProducer.Id))))
-                {
-                    bestQueueLen = qLen;
-                    bestRemTicks = rem;
-                    bestProducer = u;
-                }
+                int nearW = kind == UnitKind.Worker ? CountNearbyWorkers(playerId, u.Xmm, u.Ymm, 22_000) : 0;
+                bool better = qLen < bestQueueLen
+                    || (qLen == bestQueueLen && rem < bestRemTicks)
+                    || (qLen == bestQueueLen && rem == bestRemTicks && nearW < bestNearWorkers)
+                    || (qLen == bestQueueLen && rem == bestRemTicks && nearW == bestNearWorkers && bestProducer != null && u.Id < bestProducer.Id);
+                if (better)
+                { bestQueueLen = qLen; bestRemTicks = rem; bestNearWorkers = nearW; bestProducer = u; }
             }
             if (bestProducer == null) return;
 
@@ -1436,17 +1476,21 @@ namespace LockstepKit.Playtest
         {
             if (_winnerPlayerId != 0) return;
             var b = FindUnit(buildingId);
-            if (b == null || b.Hp <= 0 || b.OwnerId != playerId || b.IsUnderConstruction) return;
-            if (b.TrainQueue.Count >= MaxTrainQueue) return;
+            if (b == null || b.Hp <= 0 || b.OwnerId != playerId || b.IsUnderConstruction || b.TrainQueue.Count >= MaxTrainQueue) return;
 
             UnitKind kind;
-            switch (b.Kind)
+            if (b.Kind == UnitKind.Base) kind = UnitKind.Worker;
+            else
             {
-                case UnitKind.Base: kind = UnitKind.Worker; break;
-                case UnitKind.Barracks: kind = UnitKind.Infantry; break;
-                case UnitKind.Range: kind = UnitKind.Ranger; break;
-                case UnitKind.Factory: kind = UnitKind.Heavy; break;
-                default: return;
+                var race = GetPlayerRace(playerId);
+                var roster = StarCraftSpecs.GetRaceCombatUnits(race);
+                kind = UnitKind.Worker;
+                for (int i = 0; i < roster.Length; i++)
+                {
+                    if (StarCraftSpecs.GetSpec(roster[i]).ProducerBuilding == b.Kind)
+                    { kind = roster[i]; break; }
+                }
+                if (kind == UnitKind.Worker) return;
             }
 
             GetUnitCost(kind, out int costA, out int costB);
@@ -1475,65 +1519,57 @@ namespace LockstepKit.Playtest
             var kind = spawner.TrainQueue[0];
             spawner.TrainQueue.RemoveAt(0);
 
+            int spawnCount = StarCraftSpecs.HasCombatSpec(kind) ? StarCraftSpecs.GetSpec(kind).SpawnCount : 1;
             int dirX = spawner.Xmm < MapWidthMm / 2 ? 1 : -1;
             int dirY = spawner.Ymm < MapHeightMm / 2 ? 1 : -1;
             int unitRad = GetUnitRadiusMm(kind);
             int spawnDist = spawner.RadiusMm + unitRad + 950;
-            int sx = spawner.Xmm + dirX * spawnDist + _rng.Range(-700, 701);
-            int sy = spawner.Ymm + dirY * spawnDist + _rng.Range(-700, 701);
+            bool isFlying = StarCraftSpecs.IsFlying(kind);
 
-            if (!IsSafeSpawnSpot(sx, sy, unitRad, spawner.HeightLevel))
+            for (int sc = 0; sc < spawnCount; sc++)
             {
-                int[,] fallbacks = { { dirX, dirY }, { dirX, 0 }, { 0, dirY }, { -dirX, dirY }, { dirX, -dirY }, { -dirX, 0 }, { 0, -dirY }, { -dirX, -dirY } };
-                bool foundSpot = false;
-                for (int ring = 0; ring < 2 && !foundSpot; ring++)
+                int sx = spawner.Xmm + dirX * spawnDist + _rng.Range(-900, 901);
+                int sy = spawner.Ymm + dirY * spawnDist + _rng.Range(-900, 901);
+
+                if (!isFlying && !IsSafeSpawnSpot(sx, sy, unitRad, spawner.HeightLevel))
                 {
-                    int dist = spawnDist + ring * 1_200;
-                    for (int f = 0; f < fallbacks.GetLength(0); f++)
+                    int[,] fallbacks = { { dirX, dirY }, { dirX, 0 }, { 0, dirY }, { -dirX, dirY }, { dirX, -dirY }, { -dirX, 0 }, { 0, -dirY }, { -dirX, -dirY } };
+                    bool foundSpot = false;
+                    for (int ring = 0; ring < 2 && !foundSpot; ring++)
                     {
-                        int fx = spawner.Xmm + fallbacks[f, 0] * dist;
-                        int fy = spawner.Ymm + fallbacks[f, 1] * dist;
-                        if (IsSafeSpawnSpot(fx, fy, unitRad, spawner.HeightLevel))
+                        int dist = spawnDist + ring * 1_200;
+                        for (int f = 0; f < fallbacks.GetLength(0); f++)
                         {
-                            sx = fx; sy = fy;
-                            foundSpot = true;
-                            break;
+                            int fx = spawner.Xmm + fallbacks[f, 0] * dist;
+                            int fy = spawner.Ymm + fallbacks[f, 1] * dist;
+                            if (IsSafeSpawnSpot(fx, fy, unitRad, spawner.HeightLevel))
+                            { sx = fx; sy = fy; foundSpot = true; break; }
                         }
                     }
                 }
-            }
-            var spawned = SpawnUnit(spawner.OwnerId, kind, sx, sy);
+                var spawned = SpawnUnit(spawner.OwnerId, kind, sx, sy);
 
-            if (kind == UnitKind.Worker)
-            {
-                // 새로 생산된 일꾼은 정책에 맞춰 A/B 자동 채집 투입
-                var wantType = GetDesiredGatherTypeForPlayer(spawner.OwnerId);
-                AssignWorkerToBestResource(spawned, wantType, spawner.Xmm, spawner.Ymm);
-            }
-            else if (IsCombatUnit(kind) && spawner.OwnerId >= 1 && spawner.OwnerId <= 4)
-            {
-                var auto = _playerAuto[spawner.OwnerId];
-                if (auto.HasRally)
+                if (kind == UnitKind.Worker)
                 {
-                    IssueMove(spawner.OwnerId, new[] { spawned.Id }, auto.RallyXmm, auto.RallyYmm, attackMove: true);
+                    AssignWorkerToBestResource(spawned, GetDesiredGatherTypeForPlayer(spawner.OwnerId), spawner.Xmm, spawner.Ymm);
                 }
-                else if (auto.AutoOpsEnabled && auto.AutoJoin)
+                else if (IsCombatUnit(kind) && spawner.OwnerId >= 1 && spawner.OwnerId <= MaxPlayers)
                 {
-                    // 주력 전투 부대 중심으로 자동 합류
-                    long sxSum = 0, sySum = 0;
-                    int cnt = 0;
-                    for (int i = 0; i < _units.Count; i++)
+                    var auto = _playerAuto[spawner.OwnerId];
+                    if (auto.HasRally)
+                        IssueMove(spawner.OwnerId, new[] { spawned.Id }, auto.RallyXmm, auto.RallyYmm, attackMove: true);
+                    else if (auto.AutoOpsEnabled && auto.AutoJoin)
                     {
-                        var other = _units[i];
-                        if (other.Id != spawned.Id && other.OwnerId == spawner.OwnerId && other.Hp > 0 && IsCombatUnit(other.Kind))
+                        long sxSum = 0, sySum = 0; int cnt = 0;
+                        for (int i = 0; i < _units.Count; i++)
                         {
-                            sxSum += other.Xmm;
-                            sySum += other.Ymm;
-                            cnt++;
+                            var other = _units[i];
+                            if (other.Id != spawned.Id && other.OwnerId == spawner.OwnerId && other.Hp > 0 && IsCombatUnit(other.Kind))
+                            { sxSum += other.Xmm; sySum += other.Ymm; cnt++; }
                         }
+                        if (cnt > 0)
+                            IssueMove(spawner.OwnerId, new[] { spawned.Id }, (int)(sxSum / cnt), (int)(sySum / cnt), attackMove: true);
                     }
-                    if (cnt > 0)
-                        IssueMove(spawner.OwnerId, new[] { spawned.Id }, (int)(sxSum / cnt), (int)(sySum / cnt), attackMove: true);
                 }
             }
 
@@ -1547,26 +1583,6 @@ namespace LockstepKit.Playtest
                 spawner.TrainProgress = 0;
                 spawner.TrainTotalTicks = 0;
             }
-        }
-
-        public void IssueHealAbility(int playerId, int[] unitIds)
-        {
-            if (_winnerPlayerId != 0 || unitIds == null || unitIds.Length == 0) return;
-            if (!CanAfford(playerId, HealCostA, HealCostB)) return;
-
-            bool anyHealed = false;
-            for (int i = 0; i < unitIds.Length; i++)
-            {
-                var u = FindUnit(unitIds[i]);
-                if (u == null || u.OwnerId != playerId || u.Hp <= 0 || IsBuilding(u.Kind)) continue;
-                if (u.Hp < u.MaxHp)
-                {
-                    u.Hp = Math.Min(u.MaxHp, u.Hp + HealAmount);
-                    anyHealed = true;
-                }
-            }
-            if (anyHealed)
-                SpendResources(playerId, HealCostA, HealCostB);
         }
 
         public void IssueHoldPosition(int playerId, int[] unitIds)
@@ -1589,8 +1605,8 @@ namespace LockstepKit.Playtest
         public void IssuePatrol(int playerId, int[] unitIds, int targetX, int targetY)
         {
             if (unitIds == null || unitIds.Length == 0) return;
-            targetX = Clamp(targetX, 1_000, MapWidthMm - 1_000);
-            targetY = Clamp(targetY, 1_000, MapHeightMm - 1_000);
+            targetX = Clamp(targetX, 2_500, MapWidthMm - 2_500);
+            targetY = Clamp(targetY, 2_500, MapHeightMm - 2_500);
             var safeTile = Terrain.FindNearestPassableTile(targetX / TerrainMap.TileSizeMm, targetY / TerrainMap.TileSizeMm);
             int gx = safeTile.X * TerrainMap.TileSizeMm + 500;
             int gy = safeTile.Y * TerrainMap.TileSizeMm + 500;
@@ -1605,12 +1621,15 @@ namespace LockstepKit.Playtest
                 u.Order = UnitOrder.Patrol;
                 u.PatrolAnchorXmm = u.Xmm;
                 u.PatrolAnchorYmm = u.Ymm;
-                u.TargetXmm = gx;
-                u.TargetYmm = gy;
+                u.TargetXmm = u.IsFlying ? targetX : gx;
+                u.TargetYmm = u.IsFlying ? targetY : gy;
                 u.TargetUnitId = -1;
-                Terrain.FindPath(u.Xmm, u.Ymm, gx, gy, u.Path);
-                u.PathIndex = 0;
-                u.NextRepathTick = 0;
+                if (!u.IsFlying)
+                {
+                    Terrain.FindPath(u.Xmm, u.Ymm, gx, gy, u.Path);
+                    u.PathIndex = 0;
+                    u.NextRepathTick = 0;
+                }
             }
         }
 
@@ -1622,63 +1641,43 @@ namespace LockstepKit.Playtest
             for (int i = 0; i < unitIds.Length; i++)
             {
                 var u = FindUnit(unitIds[i]);
-                if (u == null || u.OwnerId != playerId || u.Hp <= 0 || IsBuilding(u.Kind)) continue;
-                list.Add(u);
-                sumX += u.Xmm;
-                sumY += u.Ymm;
+                if (u == null || u.OwnerId != playerId || u.Hp <= 0 || IsBuilding(u.Kind) || StarCraftSpecs.IsSubEntity(u.Kind)) continue;
+                list.Add(u); sumX += u.Xmm; sumY += u.Ymm;
             }
             if (list.Count == 0) return;
 
             int cx = (int)(sumX / list.Count);
             int cy = (int)(sumY / list.Count);
 
-            if (mode == 2) // 후퇴: 최인접 아군 본진으로 안전 이탈
+            if (mode == 2)
             {
                 var b = FindNearestBase(playerId, cx, cy, completedOnly: true) ?? FindBase(playerId);
                 if (b == null) return;
-                int rx = Clamp(b.Xmm + (cx >= b.Xmm ? 5_000 : -5_000), 2_000, MapWidthMm - 2_000);
-                int ry = Clamp(b.Ymm + (cy >= b.Ymm ? 5_000 : -5_000), 2_000, MapHeightMm - 2_000);
+                int rx = Clamp(b.Xmm + (cx >= b.Xmm ? 5_000 : -5_000), 3_000, MapWidthMm - 3_000);
+                int ry = Clamp(b.Ymm + (cy >= b.Ymm ? 5_000 : -5_000), 3_000, MapHeightMm - 3_000);
                 IssueMove(playerId, unitIds, rx, ry, attackMove: false);
                 return;
             }
 
-            if (mode == 0) // 산개: 중심에서 방사형 확장
+            if (mode == 0) // 산개 (스톰·시즈·스플래시 회피!)
             {
                 for (int i = 0; i < list.Count; i++)
                 {
                     var u = list[i];
-                    long dx = u.Xmm - cx;
-                    long dy = u.Ymm - cy;
+                    long dx = u.Xmm - cx, dy = u.Ymm - cy;
                     int d = IntSqrt(dx * dx + dy * dy);
                     int tx, ty;
                     if (d < 400)
                     {
                         int[,] dirs = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 }, { 1, 1 }, { -1, 1 }, { 1, -1 }, { -1, -1 } };
-                        tx = cx + dirs[i % 8, 0] * 7_500;
-                        ty = cy + dirs[i % 8, 1] * 7_500;
+                        tx = cx + dirs[i % 8, 0] * 8_000;
+                        ty = cy + dirs[i % 8, 1] * 8_000;
                     }
                     else
                     {
-                        tx = cx + (int)(dx * 8_500 / d);
-                        ty = cy + (int)(dy * 8_500 / d);
+                        tx = cx + (int)(dx * 9_000 / d);
+                        ty = cy + (int)(dy * 9_000 / d);
                     }
-                    IssueMove(playerId, new[] { u.Id }, tx, ty, attackMove: false);
-                }
-            }
-            else // 전열 정렬: 보병 앞 · 전차 중 · 원거리 뒤
-            {
-                var enemyBase = FindNearestEnemyBase(playerId, cx, cy);
-                int fx = enemyBase != null ? (enemyBase.Xmm >= cx ? 1 : -1) : 1;
-                int fy = enemyBase != null ? (enemyBase.Ymm >= cy ? 1 : -1) : 1;
-                int iInf = 0, iHvy = 0, iRng = 0;
-                for (int i = 0; i < list.Count; i++)
-                {
-                    var u = list[i];
-                    int rankOffset = u.Kind == UnitKind.Infantry ? 4_200 : (u.Kind == UnitKind.Heavy ? 600 : -3_800);
-                    int slot = u.Kind == UnitKind.Infantry ? iInf++ : (u.Kind == UnitKind.Heavy ? iHvy++ : iRng++);
-                    int side = ((slot % 2 == 0) ? 1 : -1) * ((slot + 1) / 2) * 2_400;
-                    int tx = cx + fx * rankOffset - fy * side;
-                    int ty = cy + fy * rankOffset + fx * side;
                     IssueMove(playerId, new[] { u.Id }, tx, ty, attackMove: false);
                 }
             }
@@ -1686,11 +1685,11 @@ namespace LockstepKit.Playtest
 
         public void IssueSetRally(int playerId, int targetXmm, int targetYmm)
         {
-            if (playerId < 1 || playerId > 4) return;
+            if (playerId < 1 || playerId > MaxPlayers) return;
             var auto = _playerAuto[playerId];
             auto.HasRally = true;
-            auto.RallyXmm = Clamp(targetXmm, 2_000, MapWidthMm - 2_000);
-            auto.RallyYmm = Clamp(targetYmm, 2_000, MapHeightMm - 2_000);
+            auto.RallyXmm = Clamp(targetXmm, 2_500, MapWidthMm - 2_500);
+            auto.RallyYmm = Clamp(targetYmm, 2_500, MapHeightMm - 2_500);
         }
 
         public void IssueCancelOrDestroyBuilding(int playerId, int buildingId)
@@ -1706,7 +1705,6 @@ namespace LockstepKit.Playtest
                 _resourceA[playerId] = GetResourceA(playerId) + (cA * 75 / 100);
                 _resourceB[playerId] = GetResourceB(playerId) + (cB * 75 / 100);
             }
-
             b.Hp = 0;
             Terrain.SetBuildingBlocked(b.Xmm, b.Ymm, b.RadiusMm, false);
         }
@@ -1716,19 +1714,19 @@ namespace LockstepKit.Playtest
             if (_winnerPlayerId != 0) return;
             var b = FindUnit(buildingId);
             if (b == null || b.Hp <= 0 || b.OwnerId != playerId || !IsBuilding(b.Kind) || b.IsUnderConstruction) return;
-            if (b.Hp >= b.MaxHp) return;
+            if (b.Hp >= b.MaxHp && b.Shield >= b.MaxShield) return;
             const int repairCostA = 30;
             if (!CanAfford(playerId, repairCostA, 0)) return;
             SpendResources(playerId, repairCostA, 0);
             b.Hp = Math.Min(b.MaxHp, b.Hp + 250);
+            if (b.MaxShield > 0) b.Shield = Math.Min(b.MaxShield, b.Shield + 150);
         }
 
         public void IssueAutoConstructAssist(int playerId, int buildingId)
         {
             var b = FindUnit(buildingId);
             if (b == null || b.Hp <= 0 || b.OwnerId != playerId || !b.IsUnderConstruction) return;
-            UnitState best = null;
-            long bestD2 = long.MaxValue;
+            UnitState best = null; long bestD2 = long.MaxValue;
             for (int i = 0; i < _units.Count; i++)
             {
                 var u = _units[i];
@@ -1736,14 +1734,9 @@ namespace LockstepKit.Playtest
                 if (u.Order == UnitOrder.Construct && u.TargetUnitId == buildingId) continue;
                 long dx = u.Xmm - b.Xmm, dy = u.Ymm - b.Ymm;
                 long d2 = dx * dx + dy * dy;
-                if (d2 < bestD2 || (d2 == bestD2 && best != null && u.Id < best.Id))
-                {
-                    bestD2 = d2;
-                    best = u;
-                }
+                if (d2 < bestD2 || (d2 == bestD2 && best != null && u.Id < best.Id)) { bestD2 = d2; best = u; }
             }
-            if (best != null)
-                IssueConstructAssist(playerId, new[] { best.Id }, buildingId);
+            if (best != null) IssueConstructAssist(playerId, new[] { best.Id }, buildingId);
         }
 
         public void IssueToggleBuildingAutoProd(int playerId, int buildingId)
@@ -1753,41 +1746,18 @@ namespace LockstepKit.Playtest
             b.AutoProductionDisabled = !b.AutoProductionDisabled;
         }
 
-        public void IssueSetAutoPolicy(int playerId, byte[] payload)
-        {
-            if (playerId < 1 || playerId > 4 || payload == null || payload.Length < 8) return;
-            var a = _playerAuto[playerId];
-            a.AutoOpsEnabled = payload[0] != 0;
-            a.GatherPolicy = (AutoGatherPolicy)Clamp(payload[1], 0, 3);
-            a.SaveMode = payload[2] != 0;
-            a.AutoWorker = payload[3] != 0;
-            a.AutoJoin = payload[4] != 0;
-            a.InfantryWeight = Clamp(payload[5], 0, 3);
-            a.RangerWeight = Clamp(payload[6], 0, 3);
-            a.HeavyWeight = Clamp(payload[7], 0, 3);
-        }
-
         public void IssueResearchAction(int playerId, byte[] payload)
         {
-            if (_winnerPlayerId != 0 || playerId < 1 || playerId > 4 || payload == null || payload.Length < 2) return;
+            if (_winnerPlayerId != 0 || playerId < 1 || playerId > MaxPlayers || payload == null || payload.Length < 2) return;
             var a = _playerAuto[playerId];
             byte action = payload[0];
-            if (action == 1)
-            {
-                if (a.ResearchQueue.Count > 0) a.ResearchQueue.RemoveAt(a.ResearchQueue.Count - 1);
-                return;
-            }
-            if (action == 2)
-            {
-                a.ResearchQueue.Clear();
-                return;
-            }
+            if (action == 1) { if (a.ResearchQueue.Count > 0) a.ResearchQueue.RemoveAt(a.ResearchQueue.Count - 1); return; }
+            if (action == 2) { a.ResearchQueue.Clear(); return; }
 
             int kindInt = Clamp(payload[1], 0, 3);
             var kind = (ResearchKind)kindInt;
             int curLv = a.GetResearchLevel(kind);
-            if (curLv >= 3) return;
-            if (a.ActiveResearchKind == kindInt || a.ResearchQueue.Contains(kindInt)) return;
+            if (curLv >= 3 || a.ActiveResearchKind == kindInt || a.ResearchQueue.Contains(kindInt)) return;
 
             if (a.ActiveResearchKind < 0)
             {
@@ -1801,8 +1771,7 @@ namespace LockstepKit.Playtest
                     return;
                 }
             }
-            if (a.ResearchQueue.Count < 3)
-                a.ResearchQueue.Add(kindInt);
+            if (a.ResearchQueue.Count < 3) a.ResearchQueue.Add(kindInt);
         }
 
         public void IssueSetStance(int playerId, int[] unitIds, UnitStance stance)
@@ -1816,42 +1785,190 @@ namespace LockstepKit.Playtest
             }
         }
 
+        /// <summary>v4.0 동적 N각형 방사 도형 조합 비율 설정 (최대 8종 병종 지원).</summary>
+        public void IssueSetRadialMix(int playerId, byte[] payload)
+        {
+            if (playerId < 1 || playerId > MaxPlayers || payload == null || payload.Length < 4) return;
+            var a = _playerAuto[playerId];
+            a.AutoOpsEnabled = payload[0] != 0;
+            a.AutoJoin = payload[1] != 0;
+            int count = Math.Min(StarCraftSpecs.MaxMixSlots, (int)payload[2]);
+            for (int i = 0; i < count && 3 + i < payload.Length; i++)
+                a.TargetMixPct[i] = Clamp(payload[3 + i], 0, 100);
+            a.GatherPolicy = AutoGatherPolicy.Auto;
+            a.SaveMode = false;
+            a.AutoWorker = true;
+        }
+
+        public void IssueCancelPlannedBuild(int playerId, byte index)
+        {
+            if (playerId < 1 || playerId > MaxPlayers) return;
+            var plans = _playerAuto[playerId].PlannedBuilds;
+            if (index == 255) plans.Clear();
+            else if (index < plans.Count) plans.RemoveAt(index);
+        }
+
+        /// <summary>완공된 생산 건물 기준 해금 병종 비트마스크 (bit i = 종족 로스터 i번 유닛 해금).</summary>
+        public int GetUnlockedCombatMask(int playerId)
+        {
+            if (playerId < 1 || playerId > MaxPlayers) return 0;
+            bool hasBks = false, hasFac = false, hasAir = false;
+            for (int i = 0; i < _units.Count; i++)
+            {
+                var u = _units[i];
+                if (u.OwnerId != playerId || u.Hp <= 0 || u.IsUnderConstruction) continue;
+                if (u.Kind == UnitKind.Barracks) hasBks = true;
+                else if (u.Kind == UnitKind.Factory) hasFac = true;
+                else if (u.Kind == UnitKind.Starport) hasAir = true;
+                if (hasBks && hasFac && hasAir) break;
+            }
+
+            var roster = StarCraftSpecs.GetRaceCombatUnits(_playerAuto[playerId].Race);
+            int mask = 0;
+            for (int i = 0; i < roster.Length; i++)
+            {
+                var prod = StarCraftSpecs.GetSpec(roster[i]).ProducerBuilding;
+                if ((prod == UnitKind.Barracks && hasBks) || (prod == UnitKind.Factory && hasFac) || (prod == UnitKind.Starport && hasAir))
+                    mask |= (1 << i);
+            }
+            return mask;
+        }
+
+        public void GetEffectiveMixPct(int playerId, int[] outPcts)
+        {
+            Array.Clear(outPcts, 0, outPcts.Length);
+            if (playerId < 1 || playerId > MaxPlayers) return;
+            var a = _playerAuto[playerId];
+            var roster = StarCraftSpecs.GetRaceCombatUnits(a.Race);
+            int mask = GetUnlockedCombatMask(playerId);
+
+            int unlockedCount = 0;
+            int lastUnlocked = -1;
+            int sum = 0;
+            for (int i = 0; i < roster.Length && i < outPcts.Length; i++)
+            {
+                if ((mask & (1 << i)) == 0) continue;
+                unlockedCount++;
+                lastUnlocked = i;
+                sum += a.TargetMixPct[i];
+            }
+            if (unlockedCount == 0) return;
+            if (unlockedCount == 1) { outPcts[lastUnlocked] = 100; return; }
+            if (sum <= 0) return;
+
+            int assigned = 0;
+            int lastPositive = -1;
+            for (int i = 0; i < roster.Length && i < outPcts.Length; i++)
+            {
+                if ((mask & (1 << i)) == 0) continue;
+                int p = a.TargetMixPct[i] * 100 / sum;
+                outPcts[i] = p;
+                assigned += p;
+                if (a.TargetMixPct[i] > 0) lastPositive = i;
+            }
+            int rem = 100 - assigned;
+            if (rem != 0 && lastPositive >= 0) outPcts[lastPositive] += rem;
+        }
+
+        public bool TryGetMostDeficitCombatKind(int playerId, out UnitKind kind)
+        {
+            kind = UnitKind.Marine;
+            if (playerId < 1 || playerId > MaxPlayers) return false;
+            var roster = StarCraftSpecs.GetRaceCombatUnits(_playerAuto[playerId].Race);
+            GetEffectiveMixPct(playerId, _mixScratch);
+
+            int totalP = 0;
+            int totalUnits = 0;
+            for (int i = 0; i < roster.Length; i++)
+            {
+                totalP += _mixScratch[i];
+                if (_mixScratch[i] > 0) totalUnits += CountUnitsOfKindIncludingQueued(playerId, roster[i]);
+            }
+            if (totalP <= 0) return false;
+            int denom = Math.Max(1, totalUnits);
+
+            int bestIdx = -1;
+            int bestDef = int.MinValue;
+            for (int i = 0; i < roster.Length; i++)
+            {
+                if (_mixScratch[i] <= 0) continue;
+                int c = CountUnitsOfKindIncludingQueued(playerId, roster[i]);
+                int def = _mixScratch[i] * denom - c * 100;
+                if (bestIdx < 0 || def > bestDef) { bestDef = def; bestIdx = i; }
+            }
+            if (bestIdx < 0) return false;
+            kind = roster[bestIdx];
+            return true;
+        }
+
+        public int GetAutoGatherRatioAPct(int playerId)
+        {
+            if (playerId < 1 || playerId > MaxPlayers) return 100;
+            var a = _playerAuto[playerId];
+            var roster = StarCraftSpecs.GetRaceCombatUnits(a.Race);
+            GetEffectiveMixPct(playerId, _mixScratch);
+
+            int sumA = 0, sumB = 0;
+            for (int i = 0; i < roster.Length; i++)
+            {
+                if (_mixScratch[i] <= 0) continue;
+                ref readonly var sp = ref StarCraftSpecs.GetSpec(roster[i]);
+                sumA += _mixScratch[i] * sp.CostA;
+                sumB += _mixScratch[i] * sp.CostB;
+            }
+
+            if (a.PlannedBuilds.Count > 0)
+            {
+                GetUnitCost(a.PlannedBuilds[0].Kind, out int cA, out int cB);
+                if (cB > GetResourceB(playerId)) { sumA += Math.Max(1000, cA * 40); sumB += cB * 120; }
+            }
+            else if (a.ActiveResearchKind < 0 && a.ResearchQueue.Count > 0)
+            {
+                var rk = (ResearchKind)a.ResearchQueue[0];
+                int nextLv = a.GetResearchLevel(rk) + 1;
+                if (nextLv <= 3)
+                {
+                    GetResearchInfo(rk, nextLv, out int cA, out int cB, out _);
+                    if (cB > GetResourceB(playerId)) { sumA += Math.Max(1000, cA * 40); sumB += cB * 120; }
+                }
+            }
+
+            if (sumB <= 0) return 100;
+            if (sumA <= 0) return 30;
+            return Clamp(sumA * 100 / Math.Max(1, sumA + sumB), 32, 86);
+        }
+
         private ResourceType GetDesiredGatherTypeForPlayer(int playerId)
         {
             int aWorkers = CountWorkersByResourceType(playerId, ResourceType.TypeA);
             int bWorkers = CountWorkersByResourceType(playerId, ResourceType.TypeB);
             int total = aWorkers + bWorkers + 1;
 
-            int targetAPct = 67;
-            if (playerId >= 1 && playerId <= 4)
+            int targetAPct = 68;
+            if (playerId >= 1 && playerId <= MaxPlayers)
             {
                 var auto = _playerAuto[playerId];
                 switch (auto.GatherPolicy)
                 {
                     case AutoGatherPolicy.FocusA: targetAPct = 80; break;
                     case AutoGatherPolicy.Balanced: targetAPct = 50; break;
-                    case AutoGatherPolicy.FocusB: targetAPct = 28; break;
+                    case AutoGatherPolicy.FocusB: targetAPct = 32; break;
                     default:
-                        if (auto.AutoOpsEnabled)
-                        {
-                            int sumA = 40 + auto.InfantryWeight * 50 + auto.RangerWeight * 65 + auto.HeavyWeight * 50;
-                            int sumB = 5 + auto.RangerWeight * 20 + auto.HeavyWeight * 100;
-                            targetAPct = Clamp(sumA * 100 / Math.Max(1, sumA + sumB), 28, 85);
-                        }
+                        if (auto.AutoOpsEnabled) targetAPct = GetAutoGatherRatioAPct(playerId);
                         break;
                 }
             }
-
             return (aWorkers * 100 / total) < targetAPct ? ResourceType.TypeA : ResourceType.TypeB;
         }
 
         private void UpdateResearchAndAutoOps(int tick)
         {
-            for (int p = 1; p <= 4; p++)
+            int players = Clamp(ActivePlayerCount, 2, MaxPlayers);
+            for (int p = 1; p <= players; p++)
             {
                 var a = _playerAuto[p];
 
-                // 1) 진행 중인 연구 업데이트
+                // 1) 연구 진행
                 if (a.ActiveResearchKind >= 0)
                 {
                     a.ResearchProgress++;
@@ -1867,10 +1984,7 @@ namespace LockstepKit.Playtest
                 {
                     var nextKind = (ResearchKind)a.ResearchQueue[0];
                     int curLv = a.GetResearchLevel(nextKind);
-                    if (curLv >= 3)
-                    {
-                        a.ResearchQueue.RemoveAt(0);
-                    }
+                    if (curLv >= 3) a.ResearchQueue.RemoveAt(0);
                     else
                     {
                         GetResearchInfo(nextKind, curLv + 1, out int cA, out int cB, out int dur);
@@ -1885,10 +1999,48 @@ namespace LockstepKit.Playtest
                     }
                 }
 
-                // 2) 자동 채집/자동 생산 정책 (10틱=0.5초마다 결정론적 1회 평가)
+                // 2) v4.0 자동 일꾼 생성 (스타 Fastest 일꾼 생산속도: 본진당 13.5초마다 무료 1기, 본진당 최대 10기 · 총 26기, 덜 포화된 멀티 본진 우선 스폰!)
+                if (a.AutoOpsEnabled)
+                {
+                    int completedBases = CountUnitsOfKind(p, UnitKind.Base, completedOnly: true);
+                    int targetWorkers = Math.Min(MaxWorkersPerPlayer, completedBases * 10);
+                    int curWorkers = CountUnitsOfKind(p, UnitKind.Worker);
+                    if (completedBases > 0 && curWorkers < targetWorkers && CountUnits(p) < MaxUnitsPerPlayer)
+                    {
+                        a.FreeWorkerSpawnTimer += completedBases;
+                        const int freeSpawnTicks = 270; // 13.5초 (스타 SCV/프로브 Fastest 속도)
+                        if (a.FreeWorkerSpawnTimer >= freeSpawnTicks)
+                        {
+                            a.FreeWorkerSpawnTimer -= freeSpawnTicks;
+                            var spawnBase = FindLeastSaturatedBase(p) ?? FindBase(p);
+                            if (spawnBase != null)
+                            {
+                                int dirX = spawnBase.Xmm < MapWidthMm / 2 ? 1 : -1;
+                                int dirY = spawnBase.Ymm < MapHeightMm / 2 ? 1 : -1;
+                                var spawnedW = SpawnUnit(p, UnitKind.Worker, spawnBase.Xmm + dirX * 3_500, spawnBase.Ymm + dirY * 1_800);
+                                AssignWorkerToBestResource(spawnedW, GetDesiredGatherTypeForPlayer(p), spawnBase.Xmm, spawnBase.Ymm);
+                            }
+                        }
+                    }
+                    else a.FreeWorkerSpawnTimer = 0;
+                }
+
+                // 3) 예약 건설(청사진) 자동 착공
+                if (a.PlannedBuilds.Count > 0)
+                {
+                    var plan = a.PlannedBuilds[0];
+                    if (!CanPlaceBuilding(plan.Kind, plan.Xmm, plan.Ymm))
+                        a.PlannedBuilds.RemoveAt(0);
+                    else if (CanAfford(p, plan.Kind))
+                    {
+                        a.PlannedBuilds.RemoveAt(0);
+                        IssueBuild(p, Array.Empty<int>(), (int)plan.Kind, plan.Xmm, plan.Ymm);
+                    }
+                }
+
+                // 4) 자동 채집/자동 생산 정책 (0.5초마다)
                 if (!a.AutoOpsEnabled || tick % 10 != 0) continue;
 
-                // 2-a) 유휴 일꾼 자동 채집 투입 + 채집 정책 비율 점진 보정
                 var wantType = GetDesiredGatherTypeForPlayer(p);
                 bool rebalancedOne = false;
                 for (int i = 0; i < _units.Count; i++)
@@ -1913,57 +2065,46 @@ namespace LockstepKit.Playtest
                     }
                 }
 
-                // 2-b) 자원 비축 모드가 아닐 때 자동 생산 수행
-                if (a.SaveMode || CountUnitsIncludingQueued(p) >= MaxUnitsPerPlayer) continue;
-
-                if (a.AutoWorker)
-                {
-                    int bases = CountUnitsOfKind(p, UnitKind.Base, completedOnly: true);
-                    int targetWorkers = Math.Min(MaxWorkersPerPlayer, Math.Max(6, bases * 9));
-                    if (CountUnitsOfKindIncludingQueued(p, UnitKind.Worker) < targetWorkers && CanAfford(p, UnitKind.Worker))
-                    {
-                        TryAutoTrainOneFromIdleBuilding(p, UnitKind.Worker, UnitKind.Base);
-                    }
-                }
-
-                // 전투 병종 비중별 자동 생산 (유휴 생산 건물 우선 채움)
-                TryAutoTrainCombatByWeights(p, a);
+                if (a.SaveMode || a.HasActiveReservation || CountUnitsIncludingQueued(p) >= MaxUnitsPerPlayer) continue;
+                TryAutoTrainCombatByMix(p, a);
             }
         }
 
-        private void TryAutoTrainCombatByWeights(int playerId, PlayerAutoState a)
+        private void TryAutoTrainCombatByMix(int playerId, PlayerAutoState a)
         {
-            int wInf = a.InfantryWeight;
-            int wRng = a.RangerWeight;
-            int wHvy = a.HeavyWeight;
-            if (wInf + wRng + wHvy <= 0) return;
+            var roster = StarCraftSpecs.GetRaceCombatUnits(a.Race);
+            GetEffectiveMixPct(playerId, _mixScratch);
 
-            int cInf = CountUnitsOfKindIncludingQueued(playerId, UnitKind.Infantry);
-            int cRng = CountUnitsOfKindIncludingQueued(playerId, UnitKind.Ranger);
-            int cHvy = CountUnitsOfKindIncludingQueued(playerId, UnitKind.Heavy);
+            int sumP = 0;
+            for (int i = 0; i < roster.Length; i++) sumP += _mixScratch[i];
+            if (sumP <= 0) return;
 
-            // 현재 보유수 / 목표비중이 가장 낮은 활성 병종부터 우선 생산 (정수 교차곱 비교)
-            UnitKind[] order = { UnitKind.Infantry, UnitKind.Ranger, UnitKind.Heavy };
-            int[] weights = { wInf, wRng, wHvy };
-            int[] counts = { cInf, cRng, cHvy };
-            UnitKind[] bldgs = { UnitKind.Barracks, UnitKind.Range, UnitKind.Factory };
+            int[] counts = new int[roster.Length];
+            for (int i = 0; i < roster.Length; i++)
+                if (_mixScratch[i] > 0) counts[i] = CountUnitsOfKindIncludingQueued(playerId, roster[i]);
 
             for (int step = 0; step < 3; step++)
             {
+                int total = 0;
+                for (int i = 0; i < roster.Length; i++) total += counts[i];
+                int denom = Math.Max(1, total);
+
                 int bestIdx = -1;
-                for (int k = 0; k < 3; k++)
+                int bestDef = int.MinValue;
+                for (int k = 0; k < roster.Length; k++)
                 {
-                    if (weights[k] <= 0) continue;
-                    if (!HasIdleAutoProducer(playerId, bldgs[k])) continue;
-                    if (!CanAfford(playerId, order[k])) continue;
-                    if (bestIdx < 0 || counts[k] * weights[bestIdx] < counts[bestIdx] * weights[k])
-                        bestIdx = k;
+                    if (_mixScratch[k] <= 0) continue;
+                    var prod = StarCraftSpecs.GetSpec(roster[k]).ProducerBuilding;
+                    if (!HasIdleAutoProducer(playerId, prod)) continue;
+                    if (!CanAfford(playerId, roster[k])) continue;
+                    int def = _mixScratch[k] * denom - counts[k] * 100;
+                    if (bestIdx < 0 || def > bestDef) { bestDef = def; bestIdx = k; }
                 }
                 if (bestIdx < 0) break;
-                if (TryAutoTrainOneFromIdleBuilding(playerId, order[bestIdx], bldgs[bestIdx]))
+                var uk = roster[bestIdx];
+                if (TryAutoTrainOneFromIdleBuilding(playerId, uk, StarCraftSpecs.GetSpec(uk).ProducerBuilding))
                     counts[bestIdx]++;
-                else
-                    break;
+                else break;
             }
         }
 
@@ -1988,8 +2129,7 @@ namespace LockstepKit.Playtest
             for (int i = 0; i < _units.Count; i++)
             {
                 var u = _units[i];
-                if (u.OwnerId != playerId || u.Hp <= 0 || u.Kind != producerKind || u.IsUnderConstruction || u.AutoProductionDisabled) continue;
-                if (u.TrainQueue.Count > 0) continue;
+                if (u.OwnerId != playerId || u.Hp <= 0 || u.Kind != producerKind || u.IsUnderConstruction || u.AutoProductionDisabled || u.TrainQueue.Count > 0) continue;
                 if (chosen == null || u.Id < chosen.Id) chosen = u;
             }
             if (chosen == null) return false;
@@ -2008,33 +2148,32 @@ namespace LockstepKit.Playtest
         public void UpdateTick(int tick)
         {
             for (int i = _recentEffects.Count - 1; i >= 0; i--)
-                if (tick - _recentEffects[i].SpawnTick > 4) _recentEffects.RemoveAt(i);
+                if (tick - _recentEffects[i].SpawnTick > 5) _recentEffects.RemoveAt(i);
             for (int i = _recentWorkEffects.Count - 1; i >= 0; i--)
                 if (tick - _recentWorkEffects[i].SpawnTick > 3) _recentWorkEffects.RemoveAt(i);
 
             if (_winnerPlayerId != 0) return;
 
-            // 규칙 6: 자동 기본 수입 없음 — 오직 일꾼 채집으로만 A/B 자원이 수급됩니다!
-
-            // 1) 자원 독점 점유 무결성 검증 (사망·명령변경·고갈된 자원 잠금 즉시 해제)
-            ValidateResourceOccupancy();
-
-            // 1.5) 결정론적 연구 진행 & 플레이어 자동 채집·자동 생산 정책 평가
-            UpdateResearchAndAutoOps(tick);
-
-            // 2) 이전 위치·회전 저장 & 쿨다운 감소 & 현재 지형·고도 상태 갱신
-            for (int i = 0; i < _units.Count; i++)
+            // 0) 내장 결정론 AI (로컬 8인 FFA의 P3..P8 등) — 양 클라 동일 틱 동일 실행!
+            if (SimAiPlayerMask != 0 && tick >= 15 && tick % 15 == 0)
             {
-                var u = _units[i];
-                u.PrevXmm = u.Xmm;
-                u.PrevYmm = u.Ymm;
-                u.PrevFacingDeg = u.FacingDeg;
-                if (u.CooldownLeft > 0) u.CooldownLeft--;
-                u.InShallowWater = Terrain.GetTerrainAtMm(u.Xmm, u.Ymm) == TileTerrain.ShallowWater;
-                u.HeightLevel = Terrain.GetHeightAtMm(u.Xmm, u.Ymm);
+                int players = Clamp(ActivePlayerCount, 2, MaxPlayers);
+                for (int pid = 1; pid <= players; pid++)
+                {
+                    if ((SimAiPlayerMask & (1 << pid)) == 0) continue;
+                    if (FindBase(pid) == null) continue;
+                    PlaytestAiController.Decide(this, pid, tick, ref _simAiTrainIndex[pid], ref _simAiWaveCounter[pid], new PlaytestAiController.DirectSink(this, pid));
+                }
             }
 
-            // 2.5) 생산 건물 훈련 큐 진행 (같은 틱에 새로 스폰된 유닛이 즉시 행동 가능하도록 고정 순회)
+            // 1) 자원 독점 점유 무결성 & 연구·자동 운영
+            ValidateResourceOccupancy();
+            UpdateResearchAndAutoOps(tick);
+
+            // 2) 이전 위치·회전 저장 · 쿨다운 · 쉴드/에너지/저그 재생 · 스팀/모프/플레이그 틱
+            UpdateUnitPassiveTimers(tick);
+
+            // 2.5) 생산 건물 훈련 큐 진행
             int preSpawnCount = _units.Count;
             for (int i = 0; i < preSpawnCount; i++)
             {
@@ -2043,66 +2182,44 @@ namespace LockstepKit.Playtest
                 UpdateBuildingProduction(b);
             }
 
-            // 3) 유닛·건물 행동 (독점 채집 / 최단완료 대기 / 반납 / 건설 / 하이브리드 이동 / 고지대 전투)
-            for (int i = 0; i < _units.Count; i++)
+            // 3) 유닛·건물·서브엔티티 행동
+            int activeCount = _units.Count;
+            for (int i = 0; i < activeCount; i++)
             {
                 var u = _units[i];
                 if (u.Hp <= 0 || u.IsUnderConstruction) continue;
-                if (u.Kind == UnitKind.Barracks || u.Kind == UnitKind.Range || u.Kind == UnitKind.Factory) continue;
+                if (u.Kind == UnitKind.Barracks || u.Kind == UnitKind.Starport || u.Kind == UnitKind.Factory || u.Kind == UnitKind.Base) continue;
 
-                if (u.Kind == UnitKind.Worker && u.Order == UnitOrder.Gather)
-                {
-                    UpdateWorkerGather(u, tick);
-                    continue;
-                }
-                if (u.Kind == UnitKind.Worker && u.Order == UnitOrder.ReturnResource)
-                {
-                    UpdateWorkerReturn(u, tick);
-                    continue;
-                }
-                if (u.Kind == UnitKind.Worker && u.Order == UnitOrder.Construct)
-                {
-                    UpdateWorkerConstruct(u, tick);
-                    continue;
-                }
+                // 변신 중(시즈/버로우)이면 행동 불가
+                if (u.MorphTicksLeft > 0) continue;
 
-                if (u.Order == UnitOrder.AttackUnit)
+                // 서브 엔티티 전용 로직
+                if (u.Kind == UnitKind.SpiderMine) { UpdateSpiderMine(u, tick); continue; }
+                if (u.Kind == UnitKind.Interceptor) { UpdateInterceptor(u, tick); continue; }
+
+                // 일꾼 경제·건설
+                if (u.Kind == UnitKind.Worker)
                 {
-                    var target = FindUnit(u.TargetUnitId);
-                    if (target == null || target.Hp <= 0)
-                    {
-                        u.Order = UnitOrder.Idle;
-                        u.TargetUnitId = -1;
-                        u.Path.Clear();
-                    }
-                    else if (IsInAttackRange(u, target))
-                    {
-                        TryAttack(u, target, tick);
-                    }
-                    else if (!IsBuilding(u.Kind))
-                    {
-                        ChaseWithPathfinding(u, target.Xmm, target.Ymm, tick);
-                    }
-                    continue;
+                    if (u.Order == UnitOrder.Gather) { UpdateWorkerGather(u, tick); continue; }
+                    if (u.Order == UnitOrder.ReturnResource) { UpdateWorkerReturn(u, tick); continue; }
+                    if (u.Order == UnitOrder.Construct) { UpdateWorkerConstruct(u, tick); continue; }
                 }
 
+                // 캐리어 인터셉터 자동 보충 & 출격
+                if (u.Kind == UnitKind.Carrier)
+                    UpdateCarrierLogic(u, tick);
+
+                // 메딕 자동 힐링
+                if (u.Kind == UnitKind.Medic)
+                {
+                    if (TryUpdateMedicHeal(u, tick)) continue;
+                }
+
+                // 이동 명령 (단순 Move)
                 if (u.Order == UnitOrder.Move)
                 {
-                    bool arrived;
-                    if (u.UseFlowField)
-                    {
-                        arrived = FollowFlowFieldOrDirect(u, tick);
-                    }
-                    else
-                    {
-                        if (u.PathIndex >= u.Path.Count && tick >= u.NextRepathTick && !HasClearLine(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.RadiusMm))
-                        {
-                            Terrain.FindPath(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.Path);
-                            u.PathIndex = 0;
-                            u.NextRepathTick = tick + 20;
-                        }
-                        arrived = FollowPathOrDirect(u, u.TargetXmm, u.TargetYmm, tick);
-                    }
+                    if (u.IsSieged || u.IsBurrowed) continue;
+                    bool arrived = MoveOrderStep(u, tick);
                     if (arrived)
                     {
                         u.Order = UnitOrder.Idle;
@@ -2114,56 +2231,73 @@ namespace LockstepKit.Playtest
                     continue;
                 }
 
-                if (u.AttackDamage <= 0) continue;
-                bool isStaticDefense = (u.Kind == UnitKind.Base || u.Kind == UnitKind.Turret);
-                if (isStaticDefense && u.AutoProductionDisabled) continue; // 포탑 사격 중지 토글
-
-                bool isHold = u.Order == UnitOrder.HoldPosition;
-                bool isPassive = !isStaticDefense && u.Stance == UnitStance.Passive;
-                bool isDefensive = !isStaticDefense && u.Stance == UnitStance.Defensive;
-
-                int scanRange = isStaticDefense
-                    ? (u.AttackRangeMm + 1_800)
-                    : (isHold || isDefensive
-                        ? u.AttackRangeMm + 1_200
-                        : (u.Kind == UnitKind.Worker ? 5_000 : Math.Max(u.AttackRangeMm + 6_500, 12_500)));
-                var enemy = isPassive ? null : FindNearestEnemy(u, scanRange);
-                if (enemy != null)
+                // 집중 공격 명령
+                if (u.Order == UnitOrder.AttackUnit)
                 {
-                    if (IsInAttackRange(u, enemy))
-                        TryAttack(u, enemy, tick);
-                    else if (!isStaticDefense && !isHold && !isDefensive)
-                        ChaseWithPathfinding(u, enemy.Xmm, enemy.Ymm, tick);
-                }
-                else if (u.Order == UnitOrder.AttackMove || u.Order == UnitOrder.Patrol)
-                {
-                    bool arrived;
-                    if (u.UseFlowField)
+                    var target = FindUnit(u.TargetUnitId);
+                    if (target == null || target.Hp <= 0 || !CanAttackTarget(u, target))
                     {
-                        arrived = FollowFlowFieldOrDirect(u, tick);
+                        u.Order = UnitOrder.Idle;
+                        u.TargetUnitId = -1;
+                        u.Path.Clear();
                     }
                     else
                     {
-                        if (u.PathIndex >= u.Path.Count && tick >= u.NextRepathTick)
-                        {
-                            Terrain.FindPath(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.Path);
-                            u.PathIndex = 0;
-                            u.NextRepathTick = tick + 20;
-                        }
-                        arrived = FollowPathOrDirect(u, u.TargetXmm, u.TargetYmm, tick);
+                        TryAutoCombatGimmick(u, target, tick);
+                        if (u.MorphTicksLeft > 0) continue;
+                        if (IsInAttackRange(u, target))
+                            TryAttack(u, target, tick);
+                        else if (!IsBuilding(u.Kind) && !u.IsSieged && !u.IsBurrowed)
+                            ChaseTarget(u, target.Xmm, target.Ymm, tick);
                     }
+                    continue;
+                }
+
+                // 마법 유닛 자동 시전 (스톰 / 플레이그 / 야마토)
+                if (TryAutoCastSpell(u, tick)) continue;
+
+                // 포탑 및 전투 유닛 자동 색적·교전
+                bool isStaticDefense = u.Kind == UnitKind.Turret;
+                if (isStaticDefense && u.AutoProductionDisabled) continue;
+                bool isHold = u.Order == UnitOrder.HoldPosition || u.IsSieged || u.IsBurrowed;
+                bool isPassive = !isStaticDefense && u.Stance == UnitStance.Passive;
+                bool isDefensive = !isStaticDefense && u.Stance == UnitStance.Defensive;
+
+                int effRange = GetEffectiveMaxRangeMm(u);
+                int scanRange = isStaticDefense
+                    ? (effRange + 1_500)
+                    : (isHold || isDefensive
+                        ? effRange + 1_200
+                        : (u.Kind == UnitKind.Worker ? 5_000 : Math.Max(effRange + 6_500, 13_500)));
+
+                var enemy = (isPassive || !HasAnyWeapon(u)) ? null : FindNearestAttackableEnemy(u, scanRange);
+                if (enemy != null)
+                {
+                    TryAutoCombatGimmick(u, enemy, tick);
+                    if (u.MorphTicksLeft > 0) continue;
+
+                    if (IsInAttackRange(u, enemy))
+                        TryAttack(u, enemy, tick);
+                    else if (!isStaticDefense && !isHold && !isDefensive)
+                        ChaseTarget(u, enemy.Xmm, enemy.Ymm, tick);
+                }
+                else if (u.Order == UnitOrder.AttackMove || u.Order == UnitOrder.Patrol)
+                {
+                    // 적이 사라졌는데 시즈/버로우 상태면 자동 해제 후 전진!
+                    if ((u.IsSieged || u.IsBurrowed) && u.MorphTicksLeft <= 0)
+                    {
+                        u.MorphTicksLeft = StarCraftSpecs.MorphDurationTicks;
+                        continue;
+                    }
+                    bool arrived = MoveOrderStep(u, tick);
                     if (arrived)
                     {
                         if (u.Order == UnitOrder.Patrol)
                         {
                             int tmpX = u.TargetXmm, tmpY = u.TargetYmm;
-                            u.TargetXmm = u.PatrolAnchorXmm;
-                            u.TargetYmm = u.PatrolAnchorYmm;
-                            u.PatrolAnchorXmm = tmpX;
-                            u.PatrolAnchorYmm = tmpY;
-                            Terrain.FindPath(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.Path);
-                            u.PathIndex = 0;
-                            u.NextRepathTick = tick + 15;
+                            u.TargetXmm = u.PatrolAnchorXmm; u.TargetYmm = u.PatrolAnchorYmm;
+                            u.PatrolAnchorXmm = tmpX; u.PatrolAnchorYmm = tmpY;
+                            if (!u.IsFlying) { Terrain.FindPath(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.Path); u.PathIndex = 0; u.NextRepathTick = tick + 15; }
                         }
                         else
                         {
@@ -2177,17 +2311,29 @@ namespace LockstepKit.Playtest
                 }
             }
 
-            // 4) 지형 준수 결정론적 유닛 분리
+            // 3.5) 투사체 & 광역 마법 장판(스톰/플레이그) 업데이트
+            UpdateProjectiles(tick);
+            UpdateSpellZones(tick);
+
+            // 4) 고속 공간 분할 유닛 분리 (지상·공중 레이어 분리!)
             ApplySeparation();
 
-            // 5) 사망 유닛 정리 (건물 점유·자원 점유 해제 포함) & 최후 생존자 승패 판정 (멀티 본진 다수 허용!)
+            // 5) 사망 유닛 정리 & 최후 생존자 승패 판정 (8인 FFA)
             for (int i = _units.Count - 1; i >= 0; i--)
             {
                 if (_units[i].Hp <= 0)
                 {
-                    ReleaseWorkerResourceLock(_units[i]);
-                    if (IsBuilding(_units[i].Kind))
-                        Terrain.SetBuildingBlocked(_units[i].Xmm, _units[i].Ymm, _units[i].RadiusMm, false);
+                    var dead = _units[i];
+                    ReleaseWorkerResourceLock(dead);
+                    if (IsBuilding(dead.Kind))
+                        Terrain.SetBuildingBlocked(dead.Xmm, dead.Ymm, dead.RadiusMm, false);
+                    // 캐리어 사망 시 소속 인터셉터 동반 파괴
+                    if (dead.Kind == UnitKind.Carrier)
+                    {
+                        for (int k = 0; k < _units.Count; k++)
+                            if (_units[k].Kind == UnitKind.Interceptor && _units[k].ParentUnitId == dead.Id)
+                                _units[k].Hp = 0;
+                    }
                     _units.RemoveAt(i);
                 }
             }
@@ -2212,6 +2358,56 @@ namespace LockstepKit.Playtest
             else if (aliveOwnerCount == 0) _winnerPlayerId = -1;
         }
 
+        private bool MoveOrderStep(UnitState u, int tick)
+        {
+            if (u.IsFlying)
+                return MoveFlyingStep(u, u.TargetXmm, u.TargetYmm);
+
+            if (u.UseFlowField)
+                return FollowFlowFieldOrDirect(u, tick);
+
+            if (u.PathIndex >= u.Path.Count && tick >= u.NextRepathTick && !HasClearLine(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.RadiusMm))
+            {
+                Terrain.FindPath(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.Path);
+                u.PathIndex = 0;
+                u.NextRepathTick = tick + 20;
+            }
+            return FollowPathOrDirect(u, u.TargetXmm, u.TargetYmm, tick);
+        }
+
+        private void ChaseTarget(UnitState u, int targetXmm, int targetYmm, int tick)
+        {
+            if (u.IsFlying) MoveFlyingStep(u, targetXmm, targetYmm);
+            else ChaseWithPathfinding(u, targetXmm, targetYmm, tick);
+        }
+
+        private bool MoveFlyingStep(UnitState u, int tx, int ty)
+        {
+            int spd = GetEffectiveSpeedPerTick(u);
+            if (spd <= 0) return true;
+            long dx = tx - u.Xmm, dy = ty - u.Ymm;
+            TurnTowards(u, dx, dy);
+            long d2 = dx * dx + dy * dy;
+            if (d2 <= (long)spd * spd)
+            {
+                u.Xmm = Clamp(tx, 2_000, MapWidthMm - 2_000);
+                u.Ymm = Clamp(ty, 2_000, MapHeightMm - 2_000);
+                return true;
+            }
+            int d = IntSqrt(d2);
+            if (d <= 0) return true;
+            u.Xmm = Clamp(u.Xmm + (int)(dx * spd / d), 2_000, MapWidthMm - 2_000);
+            u.Ymm = Clamp(u.Ymm + (int)(dy * spd / d), 2_000, MapHeightMm - 2_000);
+            return false;
+        }
+
+        private int GetEffectiveSpeedPerTick(UnitState u)
+        {
+            int spd = u.SpeedPerTickMm;
+            if (u.StimTicksLeft > 0) spd = spd * 135 / 100;
+            return spd;
+        }
+
         private void UpdateWorkerGather(UnitState u, int tick)
         {
             if (u.CarryAmount > 0)
@@ -2232,12 +2428,7 @@ namespace LockstepKit.Playtest
                 int refY = myBase != null ? myBase.Ymm : u.Ymm;
                 node = FindBestResourceNode(refX, refY, u.DesiredResourceType, 400_000, u.OwnerId, u.Id)
                     ?? FindBestResourceNode(refX, refY, null, 400_000, u.OwnerId, u.Id);
-                if (node == null)
-                {
-                    u.Order = UnitOrder.Idle;
-                    u.TargetResourceId = -1;
-                    return;
-                }
+                if (node == null) { u.Order = UnitOrder.Idle; u.TargetResourceId = -1; return; }
                 u.TargetResourceId = node.Id;
                 u.DesiredResourceType = node.Type;
                 u.GatherWorkTicks = 0;
@@ -2247,7 +2438,6 @@ namespace LockstepKit.Playtest
                 u.NextRepathTick = tick + 20;
             }
 
-            // ★ 규칙 1 & 2: 자원이 다른 유닛에 의해 점유 중이라면 → 같은 클러스터 내 빈 자원 우선, 없으면 채집이 가장 일찍 끝나는 자원 근처에서 대기!
             if (node.OccupiedByUnitId >= 0 && node.OccupiedByUnitId != u.Id)
             {
                 int curRem = GetNodeRemainingWorkTicks(node);
@@ -2256,7 +2446,6 @@ namespace LockstepKit.Playtest
                 {
                     bool altIsFree = alt.OccupiedByUnitId < 0 || alt.OccupiedByUnitId == u.Id;
                     int altRem = altIsFree ? 0 : GetNodeRemainingWorkTicks(alt);
-                    // 빈 자원이 생겼거나, 다른 자원이 현재 대상보다 유의미하게(3틱 이상) 빨리 끝날 때만 전환해 왕복 진동 방지
                     if (altIsFree || altRem + 3 <= curRem)
                     {
                         node = alt;
@@ -2269,20 +2458,16 @@ namespace LockstepKit.Playtest
                     }
                 }
 
-                // 여전히 점유 중인 자원(모든 인근 자원이 점유되어 가장 일찍 끝나는 자원이 선택된 경우) → 근처에서 대기!
                 if (node.OccupiedByUnitId >= 0 && node.OccupiedByUnitId != u.Id)
                 {
-                    long wdx = node.Xmm - u.Xmm;
-                    long wdy = node.Ymm - u.Ymm;
+                    long wdx = node.Xmm - u.Xmm, wdy = node.Ymm - u.Ymm;
                     long waitReach = u.RadiusMm + 3_300;
                     if (wdx * wdx + wdy * wdy <= waitReach * waitReach)
                     {
                         u.IsWaitingForResource = true;
                         TurnTowards(u, wdx, wdy);
-                        u.StuckTicks = 0;
-                        u.ProgressTicks = 0;
-                        u.ProgressAnchorXmm = u.Xmm;
-                        u.ProgressAnchorYmm = u.Ymm;
+                        u.StuckTicks = 0; u.ProgressTicks = 0;
+                        u.ProgressAnchorXmm = u.Xmm; u.ProgressAnchorYmm = u.Ymm;
                     }
                     else
                     {
@@ -2294,18 +2479,14 @@ namespace LockstepKit.Playtest
             }
 
             u.IsWaitingForResource = false;
-            long dx = node.Xmm - u.Xmm;
-            long dy = node.Ymm - u.Ymm;
+            long dx = node.Xmm - u.Xmm, dy = node.Ymm - u.Ymm;
             long reach = u.RadiusMm + 2_550;
             if (dx * dx + dy * dy <= reach * reach)
             {
-                // 1자원 1유닛 독점 점유 획득!
                 node.OccupiedByUnitId = u.Id;
                 TurnTowards(u, dx, dy);
-                u.StuckTicks = 0;
-                u.ProgressTicks = 0;
-                u.ProgressAnchorXmm = u.Xmm;
-                u.ProgressAnchorYmm = u.Ymm;
+                u.StuckTicks = 0; u.ProgressTicks = 0;
+                u.ProgressAnchorXmm = u.Xmm; u.ProgressAnchorYmm = u.Ymm;
                 int gatherTotal = GetGatherDurationTicks(node.Type, u.OwnerId);
                 u.GatherTotalTicks = gatherTotal;
                 u.GatherWorkTicks++;
@@ -2314,23 +2495,18 @@ namespace LockstepKit.Playtest
                 {
                     _recentWorkEffects.Add(new WorkEffect
                     {
-                        FromXmm = u.Xmm,
-                        FromYmm = u.Ymm,
-                        ToXmm = node.Xmm,
-                        ToYmm = node.Ymm,
-                        IsBuild = false,
-                        IsRich = node.IsRich,
-                        ResourceType = node.Type,
-                        SpawnTick = tick,
+                        FromXmm = u.Xmm, FromYmm = u.Ymm, ToXmm = node.Xmm, ToYmm = node.Ymm,
+                        IsBuild = false, IsRich = node.IsRich, ResourceType = node.Type, SpawnTick = tick,
                     });
                 }
 
                 if (u.GatherWorkTicks >= gatherTotal)
                 {
-                    int yield = node.IsRich ? 30 : 20;
+                    // 스타크래프트 정통 채집량: 일반 미네랄/가스 1회 8, 중앙 리치 12
+                    int yield = node.IsRich ? 12 : 8;
                     int taken = Math.Min(yield, node.Remaining);
                     node.Remaining -= taken;
-                    node.OccupiedByUnitId = -1; // 채집 종료 즉시 점유 해제 → 대기 일꾼 즉시 진입 가능!
+                    node.OccupiedByUnitId = -1;
                     u.CarryAmount = taken;
                     u.CarryType = node.Type;
                     u.GatherWorkTicks = 0;
@@ -2347,48 +2523,34 @@ namespace LockstepKit.Playtest
                     }
                 }
             }
-            else
-            {
-                ChaseWithPathfinding(u, node.Xmm, node.Ymm, tick);
-            }
+            else ChaseWithPathfinding(u, node.Xmm, node.Ymm, tick);
         }
 
         private void UpdateWorkerReturn(UnitState u, int tick)
         {
             u.IsWaitingForResource = false;
             var myBase = FindNearestBase(u.OwnerId, u.Xmm, u.Ymm, completedOnly: true) ?? FindBase(u.OwnerId);
-            if (myBase == null || myBase.Hp <= 0)
-            {
-                u.Order = UnitOrder.Idle;
-                return;
-            }
+            if (myBase == null || myBase.Hp <= 0) { u.Order = UnitOrder.Idle; return; }
 
-            long dx = myBase.Xmm - u.Xmm;
-            long dy = myBase.Ymm - u.Ymm;
+            long dx = myBase.Xmm - u.Xmm, dy = myBase.Ymm - u.Ymm;
             long dropReach = u.RadiusMm + myBase.RadiusMm + 2_100;
             if (dx * dx + dy * dy <= dropReach * dropReach)
             {
-                u.StuckTicks = 0;
-                u.ProgressTicks = 0;
-                u.ProgressAnchorXmm = u.Xmm;
-                u.ProgressAnchorYmm = u.Ymm;
+                u.StuckTicks = 0; u.ProgressTicks = 0;
+                u.ProgressAnchorXmm = u.Xmm; u.ProgressAnchorYmm = u.Ymm;
                 if (u.CarryAmount > 0)
                 {
-                    if (u.CarryType == ResourceType.TypeB)
-                        _resourceB[u.OwnerId] = GetResourceB(u.OwnerId) + u.CarryAmount;
-                    else
-                        _resourceA[u.OwnerId] = GetResourceA(u.OwnerId) + u.CarryAmount;
+                    if (u.CarryType == ResourceType.TypeB) _resourceB[u.OwnerId] = GetResourceB(u.OwnerId) + u.CarryAmount;
+                    else _resourceA[u.OwnerId] = GetResourceA(u.OwnerId) + u.CarryAmount;
                     u.CarryAmount = 0;
                 }
 
                 u.Order = UnitOrder.Gather;
                 var prevNode = FindResourceNode(u.TargetResourceId);
-                ResourceNode nextNode = null;
-                if (prevNode != null && prevNode.Remaining > 0 && (prevNode.OccupiedByUnitId < 0 || prevNode.OccupiedByUnitId == u.Id))
-                    nextNode = prevNode;
-                else
-                    nextNode = FindBestResourceNode(myBase.Xmm, myBase.Ymm, u.DesiredResourceType, 400_000, u.OwnerId, u.Id)
-                            ?? FindBestResourceNode(myBase.Xmm, myBase.Ymm, null, 400_000, u.OwnerId, u.Id);
+                ResourceNode nextNode = (prevNode != null && prevNode.Remaining > 0 && (prevNode.OccupiedByUnitId < 0 || prevNode.OccupiedByUnitId == u.Id))
+                    ? prevNode
+                    : (FindBestResourceNode(myBase.Xmm, myBase.Ymm, u.DesiredResourceType, 400_000, u.OwnerId, u.Id)
+                       ?? FindBestResourceNode(myBase.Xmm, myBase.Ymm, null, 400_000, u.OwnerId, u.Id));
 
                 if (nextNode != null)
                 {
@@ -2398,15 +2560,9 @@ namespace LockstepKit.Playtest
                     u.PathIndex = 0;
                     u.NextRepathTick = tick + 20;
                 }
-                else
-                {
-                    u.Order = UnitOrder.Idle;
-                }
+                else u.Order = UnitOrder.Idle;
             }
-            else
-            {
-                ChaseWithPathfinding(u, myBase.Xmm, myBase.Ymm, tick);
-            }
+            else ChaseWithPathfinding(u, myBase.Xmm, myBase.Ymm, tick);
         }
 
         private void UpdateWorkerConstruct(UnitState u, int tick)
@@ -2414,37 +2570,30 @@ namespace LockstepKit.Playtest
             u.IsWaitingForResource = false;
             var bldg = FindUnit(u.TargetUnitId);
             if (bldg == null || bldg.Hp <= 0 || !bldg.IsUnderConstruction)
-            {
-                AssignWorkerToNearestResource(u);
-                return;
-            }
+            { AssignWorkerToNearestResource(u); return; }
 
-            long dx = bldg.Xmm - u.Xmm;
-            long dy = bldg.Ymm - u.Ymm;
+            long dx = bldg.Xmm - u.Xmm, dy = bldg.Ymm - u.Ymm;
             long buildReach = u.RadiusMm + bldg.RadiusMm + 2_100;
             if (dx * dx + dy * dy <= buildReach * buildReach)
             {
                 TurnTowards(u, dx, dy);
-                u.StuckTicks = 0;
-                u.ProgressTicks = 0;
-                u.ProgressAnchorXmm = u.Xmm;
-                u.ProgressAnchorYmm = u.Ymm;
+                u.StuckTicks = 0; u.ProgressTicks = 0;
+                u.ProgressAnchorXmm = u.Xmm; u.ProgressAnchorYmm = u.Ymm;
                 bldg.BuildProgress++;
                 int hpGain = Math.Max(1, (bldg.MaxHp * 9 / 10) / Math.Max(1, bldg.BuildTotalTicks));
                 bldg.Hp = Math.Min(bldg.MaxHp, bldg.Hp + hpGain);
+                if (bldg.MaxShield > 0)
+                {
+                    int shGain = Math.Max(1, (bldg.MaxShield * 9 / 10) / Math.Max(1, bldg.BuildTotalTicks));
+                    bldg.Shield = Math.Min(bldg.MaxShield, bldg.Shield + shGain);
+                }
 
                 if (tick % 2 == 0)
                 {
                     _recentWorkEffects.Add(new WorkEffect
                     {
-                        FromXmm = u.Xmm,
-                        FromYmm = u.Ymm,
-                        ToXmm = bldg.Xmm,
-                        ToYmm = bldg.Ymm,
-                        IsBuild = true,
-                        IsRich = false,
-                        ResourceType = ResourceType.TypeA,
-                        SpawnTick = tick,
+                        FromXmm = u.Xmm, FromYmm = u.Ymm, ToXmm = bldg.Xmm, ToYmm = bldg.Ymm,
+                        IsBuild = true, IsRich = false, ResourceType = ResourceType.TypeA, SpawnTick = tick,
                     });
                 }
 
@@ -2453,26 +2602,16 @@ namespace LockstepKit.Playtest
                     bldg.IsUnderConstruction = false;
                     bldg.BuildProgress = bldg.BuildTotalTicks;
                     bldg.Hp = Math.Min(bldg.MaxHp, bldg.Hp + bldg.MaxHp / 5);
+                    if (bldg.MaxShield > 0) bldg.Shield = bldg.MaxShield;
                     AssignWorkerToBestResource(u, u.DesiredResourceType, bldg.Xmm, bldg.Ymm);
                 }
             }
-            else
-            {
-                ChaseWithPathfinding(u, bldg.Xmm, bldg.Ymm, tick);
-            }
+            else ChaseWithPathfinding(u, bldg.Xmm, bldg.Ymm, tick);
         }
 
-        /// <summary>
-        /// 하이브리드 Flow Field 주행:
-        /// - 목적지 5.5m 이내 근접 시 개별 포메이션 좌표로 정밀 착지
-        /// - 그 외 전역 구간은 공유 Flow Field에서 O(1) 방향 조회 + 무비용 동일방향 2스텝 선행 조향으로 고속 이동
-        /// - 목표 타일(DirGoal) 도달 또는 목표 반경 내 혼잡 시 깔끔히 도착 완료
-        /// - 건물 경계 등 DirNone 타일에 임시로 놓이면 국소 A*로 안전 탈출
-        /// </summary>
         private bool FollowFlowFieldOrDirect(UnitState u, int tick)
         {
-            long fdx = u.TargetXmm - u.Xmm;
-            long fdy = u.TargetYmm - u.Ymm;
+            long fdx = u.TargetXmm - u.Xmm, fdy = u.TargetYmm - u.Ymm;
             long fd2 = fdx * fdx + fdy * fdy;
 
             var ff = FlowFields.GetOrBuild(u.FlowGoalX, u.FlowGoalY, tick);
@@ -2480,13 +2619,10 @@ namespace LockstepKit.Playtest
             long gdy = (ff.GoalY * TerrainMap.TileSizeMm + 500) - u.Ymm;
             long gd2 = gdx * gdx + gdy * gdy;
 
-            // 개별 포메이션 도착 지점 5.5m 이내면 직선 정밀 착지
             if (fd2 <= 5_500L * 5_500L && u.StuckTicks < 4 && HasClearLine(u.Xmm, u.Ymm, u.TargetXmm, u.TargetYmm, u.RadiusMm))
             {
-                if (MoveStepWithTerrain(u, u.TargetXmm, u.TargetYmm, tick))
-                    return true;
-                if ((u.StuckTicks >= 12 || u.ProgressTicks >= 20) && (fd2 <= 4_500L * 4_500L || gd2 <= 7_500L * 7_500L))
-                    return true;
+                if (MoveStepWithTerrain(u, u.TargetXmm, u.TargetYmm, tick)) return true;
+                if ((u.StuckTicks >= 12 || u.ProgressTicks >= 20) && (fd2 <= 4_500L * 4_500L || gd2 <= 7_500L * 7_500L)) return true;
                 return false;
             }
 
@@ -2496,78 +2632,57 @@ namespace LockstepKit.Playtest
 
             if (dir == FlowFieldSlot.DirGoal)
             {
-                if (MoveStepWithTerrain(u, u.TargetXmm, u.TargetYmm, tick))
-                    return true;
-                // 이미 공유 목적지 타일에 도달했으므로 포메이션 지점이 막혔거나 붐비면 즉시 도착 완료
-                if (u.StuckTicks >= 8 || u.ProgressTicks >= 16)
-                    return true;
+                if (MoveStepWithTerrain(u, u.TargetXmm, u.TargetYmm, tick)) return true;
+                if (u.StuckTicks >= 8 || u.ProgressTicks >= 16) return true;
                 return false;
             }
 
             if (dir < 8)
             {
-                // 1) 타일 중심 흡인을 제거한 2x2 정수 이중선형 보간 Flow 벡터 + 전방 아군 추월/측면 회피 조향!
                 int steerX, steerY;
                 if (u.StuckTicks < 2 && ff.SampleBlendedVector(Terrain, u.Xmm, u.Ymm, out int fvx, out int fvy))
                 {
                     ApplyLocalAvoidanceToFlow(u, fvx, fvy, out int finalVx, out int finalVy);
-                    steerX = Clamp(u.Xmm + finalVx * 2, 600, MapWidthMm - 600);
-                    steerY = Clamp(u.Ymm + finalVy * 2, 600, MapHeightMm - 600);
+                    steerX = Clamp(u.Xmm + finalVx * 2, 2_000, MapWidthMm - 2_000);
+                    steerY = Clamp(u.Ymm + finalVy * 2, 2_000, MapHeightMm - 2_000);
                 }
                 else
                 {
-                    // 경사로 모서리·건물 틈 등 막힘 시 정확한 다음 타일 중심으로 안전 통과
-                    int nx = curTx + TerrainMap.DirX[dir];
-                    int ny = curTy + TerrainMap.DirY[dir];
-                    steerX = nx * TerrainMap.TileSizeMm + 500;
-                    steerY = ny * TerrainMap.TileSizeMm + 500;
+                    steerX = (curTx + TerrainMap.DirX[dir]) * TerrainMap.TileSizeMm + 500;
+                    steerY = (curTy + TerrainMap.DirY[dir]) * TerrainMap.TileSizeMm + 500;
                 }
-
                 MoveStepWithTerrain(u, steerX, steerY, tick);
-                if ((u.StuckTicks >= 16 || u.ProgressTicks >= 28) && (fd2 <= 6_500L * 6_500L || gd2 <= 8_500L * 8_500L))
-                    return true;
+                if ((u.StuckTicks >= 16 || u.ProgressTicks >= 28) && (fd2 <= 6_500L * 6_500L || gd2 <= 8_500L * 8_500L)) return true;
                 return false;
             }
 
-            // DirNone (예: 건물 점유 경계 타일에 임시 겹침): A* 국소 탈출 폴백
             ChaseWithPathfinding(u, u.TargetXmm, u.TargetYmm, tick);
-            if ((u.StuckTicks >= 16 || u.ProgressTicks >= 28) && (fd2 <= 6_500L * 6_500L || gd2 <= 8_500L * 8_500L))
-                return true;
+            if ((u.StuckTicks >= 16 || u.ProgressTicks >= 28) && (fd2 <= 6_500L * 6_500L || gd2 <= 8_500L * 8_500L)) return true;
             return false;
         }
 
-        /// <summary>
-        /// 100% 정수 결정론 로컬 회피/추월 조향 (Boids 분리 + 전방 저속/대형 유닛 측면 추월):
-        /// 빠른 소형 유닛(보병/원거리)이 느린 대형 유닛(전차)이나 선행 아군과 1열로 겹치지 않고 자연스럽게 횡대로 펼쳐져 행군합니다.
-        /// </summary>
         private void ApplyLocalAvoidanceToFlow(UnitState u, int flowVx, int flowVy, out int outVx, out int outVy)
         {
-            long sepX = 0, sepY = 0;
-            long overtakeX = 0, overtakeY = 0;
-
+            long sepX = 0, sepY = 0, overtakeX = 0, overtakeY = 0;
             int myR = u.RadiusMm;
-            // 수직(우측) 벡터 (-flowVy, flowVx)
-            int perpX = -flowVy;
-            int perpY = flowVx;
+            int perpX = -flowVy, perpY = flowVx;
 
             for (int i = 0; i < _units.Count; i++)
             {
                 var other = _units[i];
-                if (other.Id == u.Id || other.Hp <= 0 || IsBuilding(other.Kind)) continue;
+                if (other.Id == u.Id || other.Hp <= 0 || IsBuilding(other.Kind) || other.IsFlying || other.Kind == UnitKind.SpiderMine) continue;
                 if (IsWorkerIgnoringUnitCollision(other)) continue;
 
-                long dx = u.Xmm - other.Xmm; // other → u
-                long dy = u.Ymm - other.Ymm;
-                int lookAhead = myR + other.RadiusMm + 2_400;
+                long dx = u.Xmm - other.Xmm, dy = u.Ymm - other.Ymm;
+                int lookAhead = myR + other.RadiusMm + 2_200;
                 if (Math.Abs(dx) > lookAhead || Math.Abs(dy) > lookAhead) continue;
 
                 long d2 = dx * dx + dy * dy;
                 if (d2 >= (long)lookAhead * lookAhead) continue;
 
                 int d = d2 == 0 ? 1 : IntSqrt(d2);
-                int minSpace = myR + other.RadiusMm + 850;
+                int minSpace = myR + other.RadiusMm + 800;
 
-                // 1) 근접 아군/유닛 반발 조향 (겹침 사전 방지 — 횡대 간격 유지)
                 if (d < minSpace)
                 {
                     int strength = (minSpace - d) * 900 / minSpace;
@@ -2577,29 +2692,18 @@ namespace LockstepKit.Playtest
                         sepX += (long)perpX * side * strength / 1000;
                         sepY += (long)perpY * side * strength / 1000;
                     }
-                    else
-                    {
-                        sepX += dx * strength / d;
-                        sepY += dy * strength / d;
-                    }
+                    else { sepX += dx * strength / d; sepY += dy * strength / d; }
                 }
 
-                // 2) 전방 아군/저속 대형 유닛 측면 추월 조향 (앞을 막고 있으면 좌/우 접선으로 비켜 추월!)
-                long toOtherX = -dx;
-                long toOtherY = -dy;
-                long fwdDot = toOtherX * flowVx + toOtherY * flowVy;
-                if (fwdDot > 0)
+                long toOtherX = -dx, toOtherY = -dy;
+                if (toOtherX * flowVx + toOtherY * flowVy > 0)
                 {
                     bool otherSlowerOrIdle = other.SpeedPerTickMm < u.SpeedPerTickMm || other.Order == UnitOrder.Idle || other.RadiusMm > myR;
-                    int overtakeDist = otherSlowerOrIdle ? lookAhead : (minSpace + 700);
+                    int overtakeDist = otherSlowerOrIdle ? lookAhead : (minSpace + 650);
                     if (d < overtakeDist)
                     {
                         long cross = toOtherX * flowVy - toOtherY * flowVx;
-                        int side;
-                        if (cross > 180_000) side = -1;
-                        else if (cross < -180_000) side = 1;
-                        else side = u.FormationLane != 0 ? (u.FormationLane > 0 ? 1 : -1) : (((u.Id & 1) == 0) ? 1 : -1);
-
+                        int side = cross > 180_000 ? -1 : (cross < -180_000 ? 1 : (u.FormationLane != 0 ? (u.FormationLane > 0 ? 1 : -1) : (((u.Id & 1) == 0) ? 1 : -1)));
                         int weight = (overtakeDist - d) * (otherSlowerOrIdle ? 750 : 480) / overtakeDist;
                         overtakeX += (long)perpX * side * weight / 1000;
                         overtakeY += (long)perpY * side * weight / 1000;
@@ -2627,7 +2731,6 @@ namespace LockstepKit.Playtest
                 MoveStepWithTerrain(u, targetXmm, targetYmm, tick);
                 return;
             }
-
             if (tick >= u.NextRepathTick || u.PathIndex >= u.Path.Count)
             {
                 Terrain.FindPath(u.Xmm, u.Ymm, targetXmm, targetYmm, u.Path);
@@ -2649,9 +2752,7 @@ namespace LockstepKit.Playtest
                     if (cdx * cdx + cdy * cdy <= 1_700L * 1_700L)
                     {
                         var nxtWp = u.Path[u.PathIndex + 1];
-                        int nwx = nxtWp.X * TerrainMap.TileSizeMm + 500;
-                        int nwy = nxtWp.Y * TerrainMap.TileSizeMm + 500;
-                        if (HasClearLine(u.Xmm, u.Ymm, nwx, nwy, u.RadiusMm))
+                        if (HasClearLine(u.Xmm, u.Ymm, nxtWp.X * TerrainMap.TileSizeMm + 500, nxtWp.Y * TerrainMap.TileSizeMm + 500, u.RadiusMm))
                             u.PathIndex++;
                     }
                 }
@@ -2677,14 +2778,11 @@ namespace LockstepKit.Playtest
                 return false;
             }
 
-            if (MoveStepWithTerrain(u, finalXmm, finalYmm, tick))
-                return true;
-
+            if (MoveStepWithTerrain(u, finalXmm, finalYmm, tick)) return true;
             if (u.StuckTicks >= 20 && (u.Order == UnitOrder.Move || u.Order == UnitOrder.AttackMove))
             {
                 long fdx = finalXmm - u.Xmm, fdy = finalYmm - u.Ymm;
-                if (fdx * fdx + fdy * fdy <= 4_200L * 4_200L)
-                    return true;
+                if (fdx * fdx + fdy * fdy <= 4_200L * 4_200L) return true;
             }
             return false;
         }
@@ -2718,16 +2816,15 @@ namespace LockstepKit.Playtest
                 if (nextD2 >= minD2) continue;
 
                 long cdx = mover.Xmm - b.Xmm, cdy = mover.Ymm - b.Ymm;
-                long curD2 = cdx * cdx + cdy * cdy;
-                if (nextD2 < curD2) return true;
+                if (nextD2 < cdx * cdx + cdy * cdy) return true;
             }
             return false;
         }
 
         private bool TryCommitStep(UnitState u, int nx, int ny)
         {
-            nx = Clamp(nx, 600, MapWidthMm - 600);
-            ny = Clamp(ny, 600, MapHeightMm - 600);
+            nx = Clamp(nx, 2_000, MapWidthMm - 2_000);
+            ny = Clamp(ny, 2_000, MapHeightMm - 2_000);
             if (!Terrain.CanStepBetweenMm(u.Xmm, u.Ymm, nx, ny)) return false;
             if (IsBlockedByBuilding(u, nx, ny)) return false;
             u.Xmm = nx;
@@ -2738,29 +2835,23 @@ namespace LockstepKit.Playtest
 
         private bool MoveStepWithTerrain(UnitState u, int tx, int ty, int tick)
         {
-            if (u.SpeedPerTickMm <= 0) return true;
+            int effSpd = GetEffectiveSpeedPerTick(u);
+            if (effSpd <= 0) return true;
 
             int startX = u.Xmm, startY = u.Ymm;
-            long dx = tx - u.Xmm;
-            long dy = ty - u.Ymm;
+            long dx = tx - u.Xmm, dy = ty - u.Ymm;
             TurnTowards(u, dx, dy);
 
             int speedPct = Terrain.GetDirectionalSpeedPercent(u.Xmm, u.Ymm, dx, dy);
             u.InShallowWater = Terrain.GetTerrainAtMm(u.Xmm, u.Ymm) == TileTerrain.ShallowWater;
-            int step = Math.Max(40, u.SpeedPerTickMm * speedPct / 100);
+            int step = Math.Max(40, effSpd * speedPct / 100);
 
             long distSq = dx * dx + dy * dy;
             if (distSq <= (long)step * step)
             {
-                if (TryCommitStep(u, tx, ty))
-                {
-                    u.StuckTicks = 0;
-                    return true;
-                }
+                if (TryCommitStep(u, tx, ty)) { u.StuckTicks = 0; return true; }
                 u.StuckTicks++;
-                u.Path.Clear();
-                u.PathIndex = 0;
-                u.NextRepathTick = 0;
+                u.Path.Clear(); u.PathIndex = 0; u.NextRepathTick = 0;
                 return false;
             }
 
@@ -2774,10 +2865,8 @@ namespace LockstepKit.Playtest
             if (!moved)
             {
                 bool cw = ((u.Id + (tick / 50)) & 1) == 0;
-                int sx1 = cw ? -vy : vy;
-                int sy1 = cw ? vx : -vx;
-                int sx2 = -sx1;
-                int sy2 = -sy1;
+                int sx1 = cw ? -vy : vy, sy1 = cw ? vx : -vx;
+                int sx2 = -sx1, sy2 = -sy1;
 
                 moved = TryCommitStep(u, u.Xmm + (vx + sx1) * 7 / 10, u.Ymm + (vy + sy1) * 7 / 10)
                      || TryCommitStep(u, u.Xmm + (vx + sx2) * 7 / 10, u.Ymm + (vy + sy2) * 7 / 10)
@@ -2787,8 +2876,7 @@ namespace LockstepKit.Playtest
                      || TryCommitStep(u, u.Xmm, u.Ymm + vy);
             }
 
-            int movedManh = Math.Abs(u.Xmm - startX) + Math.Abs(u.Ymm - startY);
-            if (moved && movedManh >= 40)
+            if (moved && Math.Abs(u.Xmm - startX) + Math.Abs(u.Ymm - startY) >= 40)
             {
                 u.StuckTicks = 0;
             }
@@ -2802,49 +2890,28 @@ namespace LockstepKit.Playtest
                     int cdx = Clamp(centerX - u.Xmm, -step / 2, step / 2);
                     int cdy = Clamp(centerY - u.Ymm, -step / 2, step / 2);
                     if (cdx != 0 || cdy != 0) TryCommitStep(u, u.Xmm + cdx, u.Ymm + cdy);
-
-                    u.Path.Clear();
-                    u.PathIndex = 0;
-                    u.NextRepathTick = 0;
+                    u.Path.Clear(); u.PathIndex = 0; u.NextRepathTick = 0;
                 }
             }
 
-            int netAnchorDist = Math.Abs(u.Xmm - u.ProgressAnchorXmm) + Math.Abs(u.Ymm - u.ProgressAnchorYmm);
-            if (netAnchorDist >= 1_400)
+            if (Math.Abs(u.Xmm - u.ProgressAnchorXmm) + Math.Abs(u.Ymm - u.ProgressAnchorYmm) >= 1_400)
             {
-                u.ProgressAnchorXmm = u.Xmm;
-                u.ProgressAnchorYmm = u.Ymm;
-                u.ProgressTicks = 0;
+                u.ProgressAnchorXmm = u.Xmm; u.ProgressAnchorYmm = u.Ymm; u.ProgressTicks = 0;
             }
             else
             {
                 u.ProgressTicks++;
-                if (u.ProgressTicks == 24)
-                {
-                    u.Path.Clear();
-                    u.PathIndex = 0;
-                    u.NextRepathTick = 0;
-                }
+                if (u.ProgressTicks == 24) { u.Path.Clear(); u.PathIndex = 0; u.NextRepathTick = 0; }
                 else if (u.ProgressTicks >= 48)
                 {
                     int curTx = Clamp(u.Xmm / TerrainMap.TileSizeMm, 0, TerrainMap.Width - 1);
                     int curTy = Clamp(u.Ymm / TerrainMap.TileSizeMm, 0, TerrainMap.Height - 1);
-                    int goalTx = Clamp(tx / TerrainMap.TileSizeMm, 0, TerrainMap.Width - 1);
-                    int goalTy = Clamp(ty / TerrainMap.TileSizeMm, 0, TerrainMap.Height - 1);
-                    var escapeTile = Terrain.FindNearestPassableTile(curTx, curTy, u.HeightLevel, goalTx, goalTy);
-                    int ex = escapeTile.X * TerrainMap.TileSizeMm + 500;
-                    int ey = escapeTile.Y * TerrainMap.TileSizeMm + 500;
-                    int edx = Clamp(ex - u.Xmm, -step, step);
-                    int edy = Clamp(ey - u.Ymm, -step, step);
-                    if (edx != 0 || edy != 0)
-                        TryCommitStep(u, u.Xmm + edx, u.Ymm + edy);
-
-                    u.Path.Clear();
-                    u.PathIndex = 0;
-                    u.NextRepathTick = 0;
-                    u.ProgressAnchorXmm = u.Xmm;
-                    u.ProgressAnchorYmm = u.Ymm;
-                    u.ProgressTicks = 16;
+                    var escapeTile = Terrain.FindNearestPassableTile(curTx, curTy, u.HeightLevel, Clamp(tx / TerrainMap.TileSizeMm, 0, TerrainMap.Width - 1), Clamp(ty / TerrainMap.TileSizeMm, 0, TerrainMap.Height - 1));
+                    int edx = Clamp((escapeTile.X * TerrainMap.TileSizeMm + 500) - u.Xmm, -step, step);
+                    int edy = Clamp((escapeTile.Y * TerrainMap.TileSizeMm + 500) - u.Ymm, -step, step);
+                    if (edx != 0 || edy != 0) TryCommitStep(u, u.Xmm + edx, u.Ymm + edy);
+                    u.Path.Clear(); u.PathIndex = 0; u.NextRepathTick = 0;
+                    u.ProgressAnchorXmm = u.Xmm; u.ProgressAnchorYmm = u.Ymm; u.ProgressTicks = 16;
                 }
             }
             return false;
@@ -2852,8 +2919,7 @@ namespace LockstepKit.Playtest
 
         private bool HasClearLine(int x0, int y0, int x1, int y1, int moverRadiusMm = 0)
         {
-            int dx = x1 - x0;
-            int dy = y1 - y0;
+            int dx = x1 - x0, dy = y1 - y0;
             int steps = Math.Max(Math.Abs(dx), Math.Abs(dy)) / 600;
             if (steps <= 1) return Terrain.CanStepBetweenMm(x0, y0, x1, y1);
             if (steps > 24) return false;
@@ -2863,10 +2929,8 @@ namespace LockstepKit.Playtest
 
             for (int i = 1; i <= steps; i++)
             {
-                int px = x0 + dx * i / steps;
-                int py = y0 + dy * i / steps;
+                int px = x0 + dx * i / steps, py = y0 + dy * i / steps;
                 if (!Terrain.IsPassableAtMm(px, py)) return false;
-
                 if (moverRadiusMm > 0 && i < steps)
                 {
                     for (int bIdx = 0; bIdx < _units.Count; bIdx++)
@@ -2875,11 +2939,9 @@ namespace LockstepKit.Playtest
                         if (b.Hp <= 0 || !IsBuilding(b.Kind)) continue;
                         int blockR = b.RadiusMm + Math.Min(moverRadiusMm, 700) - 150;
                         long bdx = px - b.Xmm, bdy = py - b.Ymm;
-                        if (bdx * bdx + bdy * bdy < (long)blockR * blockR)
-                            return false;
+                        if (bdx * bdx + bdy * bdy < (long)blockR * blockR) return false;
                     }
                 }
-
                 int tx = Clamp(px / TerrainMap.TileSizeMm, 0, TerrainMap.Width - 1);
                 int ty = Clamp(py / TerrainMap.TileSizeMm, 0, TerrainMap.Height - 1);
                 if (tx != prevTx || ty != prevTy)
@@ -2889,154 +2951,105 @@ namespace LockstepKit.Playtest
                         (!Terrain.CanStepBetween(prevTx, prevTy, tx, prevTy) || !Terrain.CanStepBetween(tx, prevTy, tx, ty) ||
                          !Terrain.CanStepBetween(prevTx, prevTy, prevTx, ty) || !Terrain.CanStepBetween(prevTx, ty, tx, ty)))
                         return false;
-                    prevTx = tx;
-                    prevTy = ty;
+                    prevTx = tx; prevTy = ty;
                 }
             }
             return true;
         }
 
-        private bool IsInAttackRange(UnitState a, UnitState b)
-        {
-            long dx = a.Xmm - b.Xmm;
-            long dy = a.Ymm - b.Ymm;
-            long r = a.AttackRangeMm + b.RadiusMm;
-            if (a.HeightLevel > b.HeightLevel)
-                r += 1_800;
-            return dx * dx + dy * dy <= r * r;
-        }
-
-        private void TryAttack(UnitState attacker, UnitState target, int tick)
-        {
-            TurnTowards(attacker, (long)target.Xmm - attacker.Xmm, (long)target.Ymm - attacker.Ymm);
-            attacker.ProgressTicks = 0;
-            attacker.ProgressAnchorXmm = attacker.Xmm;
-            attacker.ProgressAnchorYmm = attacker.Ymm;
-
-            if (attacker.CooldownLeft > 0) return;
-            attacker.CooldownLeft = attacker.AttackCooldownTicks;
-
-            int variance = _rng.Range(-2, 3);
-            int dmg = Math.Max(1, attacker.AttackDamage + variance);
-
-            if (attacker.OwnerId >= 1 && attacker.OwnerId <= 4)
-            {
-                int wLv = _playerAuto[attacker.OwnerId].WeaponLv;
-                if (wLv > 0) dmg = dmg * (100 + wLv * 15) / 100;
-            }
-            if (target.OwnerId >= 1 && target.OwnerId <= 4)
-            {
-                int aLv = _playerAuto[target.OwnerId].ArmorLv;
-                if (aLv > 0) dmg = Math.Max(1, dmg * (100 - aLv * 12) / 100);
-            }
-
-            bool highGround = attacker.HeightLevel > target.HeightLevel;
-            if (highGround)
-                dmg = dmg * 130 / 100;
-            else if (attacker.HeightLevel < target.HeightLevel)
-                dmg = Math.Max(1, dmg * 75 / 100);
-
-            target.Hp = Math.Max(0, target.Hp - dmg);
-            // 규칙 6: 처치 보상 자원 없음 (오직 채집으로만 자원 수급)
-
-            _recentEffects.Add(new AttackEffect
-            {
-                FromXmm = attacker.Xmm,
-                FromYmm = attacker.Ymm,
-                ToXmm = target.Xmm,
-                ToYmm = target.Ymm,
-                OwnerId = attacker.OwnerId,
-                SpawnTick = tick,
-                HighGroundBonus = highGround,
-            });
-        }
-
-        private UnitState FindNearestEnemy(UnitState self, int maxRangeMm)
-        {
-            long bestDistSq = (long)maxRangeMm * maxRangeMm;
-            UnitState best = null;
-
-            for (int i = 0; i < _units.Count; i++)
-            {
-                var other = _units[i];
-                if (other.Hp <= 0 || !IsEnemy(self.OwnerId, other.OwnerId)) continue;
-                long dx = other.Xmm - self.Xmm;
-                long dy = other.Ymm - self.Ymm;
-                long d2 = dx * dx + dy * dy;
-                if (d2 < bestDistSq || (d2 == bestDistSq && best != null && other.Id < best.Id))
-                {
-                    bestDistSq = d2;
-                    best = other;
-                }
-            }
-            return best;
-        }
-
         private static bool IsWorkerIgnoringUnitCollision(UnitState u)
             => u.Kind == UnitKind.Worker && (u.Order == UnitOrder.Gather || u.Order == UnitOrder.ReturnResource);
 
+        /// <summary>32x32 공간 그리드 기반 고속 결정론적 분리 (지상·공중 레이어 분리, 8인 FFA 400+유닛 대응).</summary>
         private void ApplySeparation()
         {
-            int n = _units.Count;
+            int n = Math.Min(_units.Count, _sepNext.Length);
+            Array.Fill(_sepCellHead, -1);
+
+            for (int i = 0; i < n; i++)
+            {
+                var u = _units[i];
+                if (u.Hp <= 0 || u.Kind == UnitKind.SpiderMine || u.Kind == UnitKind.Interceptor)
+                { _sepNext[i] = -1; continue; }
+                int cx = Clamp(u.Xmm / SepCellShiftMm, 0, SepGridDim - 1);
+                int cy = Clamp(u.Ymm / SepCellShiftMm, 0, SepGridDim - 1);
+                int cell = cy * SepGridDim + cx;
+                _sepNext[i] = _sepCellHead[cell];
+                _sepCellHead[cell] = i;
+            }
+
             for (int i = 0; i < n; i++)
             {
                 var a = _units[i];
-                if (a.Hp <= 0) continue;
+                if (a.Hp <= 0 || a.Kind == UnitKind.SpiderMine || a.Kind == UnitKind.Interceptor) continue;
                 bool aBldg = IsBuilding(a.Kind);
                 bool aNoCol = !aBldg && IsWorkerIgnoringUnitCollision(a);
-                for (int j = i + 1; j < n; j++)
+                int cx = Clamp(a.Xmm / SepCellShiftMm, 0, SepGridDim - 1);
+                int cy = Clamp(a.Ymm / SepCellShiftMm, 0, SepGridDim - 1);
+
+                for (int dyC = -1; dyC <= 1; dyC++)
                 {
-                    var b = _units[j];
-                    if (b.Hp <= 0) continue;
-                    bool bBldg = IsBuilding(b.Kind);
-                    if (aBldg && bBldg) continue;
-
-                    if (!aBldg && !bBldg && (aNoCol || IsWorkerIgnoringUnitCollision(b)))
-                        continue;
-
-                    if (!aBldg && !bBldg && !IsEnemy(a.OwnerId, b.OwnerId) && (a.ProgressTicks >= 22 || b.ProgressTicks >= 22))
-                        continue;
-
-                    int minDist = a.RadiusMm + b.RadiusMm;
-                    int maxPush = 190;
-                    // 이동 중인 아군끼리도 1열 겹침 방지를 위해 96% 반경과 충분한 분리력 유지
-                    if (!aBldg && !bBldg && !IsEnemy(a.OwnerId, b.OwnerId) && a.Order != UnitOrder.Idle && b.Order != UnitOrder.Idle)
+                    int ny = cy + dyC;
+                    if ((uint)ny >= SepGridDim) continue;
+                    for (int dxC = -1; dxC <= 1; dxC++)
                     {
-                        minDist = minDist * 96 / 100;
-                        maxPush = 155;
-                    }
-
-                    long dx = a.Xmm - b.Xmm;
-                    long dy = a.Ymm - b.Ymm;
-                    long d2 = dx * dx + dy * dy;
-                    if (d2 >= (long)minDist * minDist) continue;
-
-                    int d = d2 == 0 ? 1 : IntSqrt(d2);
-                    int push = Math.Min(maxPush, (minDist - d) / 2 + 1);
-                    int px = d2 == 0 ? push : (int)(dx * push / d);
-                    int py = d2 == 0 ? 0 : (int)(dy * push / d);
-
-                    if (!aBldg)
-                    {
-                        int anx = Clamp(a.Xmm + px, 600, MapWidthMm - 600);
-                        int any = Clamp(a.Ymm + py, 600, MapHeightMm - 600);
-                        if (Terrain.CanStepBetweenMm(a.Xmm, a.Ymm, anx, any) && !IsBlockedByBuilding(a, anx, any))
+                        int nx = cx + dxC;
+                        if ((uint)nx >= SepGridDim) continue;
+                        int j = _sepCellHead[ny * SepGridDim + nx];
+                        while (j >= 0)
                         {
-                            a.Xmm = anx;
-                            a.Ymm = any;
-                            a.HeightLevel = Terrain.GetHeightAtMm(a.Xmm, a.Ymm);
-                        }
-                    }
+                            if (j > i)
+                            {
+                                var b = _units[j];
+                                if (b.Hp > 0 && a.IsFlying == b.IsFlying)
+                                {
+                                    bool bBldg = IsBuilding(b.Kind);
+                                    if (!(aBldg && bBldg) &&
+                                        !(!aBldg && !bBldg && (aNoCol || IsWorkerIgnoringUnitCollision(b))) &&
+                                        !(!aBldg && !bBldg && !IsEnemy(a.OwnerId, b.OwnerId) && (a.ProgressTicks >= 22 || b.ProgressTicks >= 22)))
+                                    {
+                                        int minDist = a.RadiusMm + b.RadiusMm;
+                                        int maxPush = 190;
+                                        if (!aBldg && !bBldg && !IsEnemy(a.OwnerId, b.OwnerId) && a.Order != UnitOrder.Idle && b.Order != UnitOrder.Idle)
+                                        { minDist = minDist * 95 / 100; maxPush = 150; }
 
-                    if (!bBldg)
-                    {
-                        int bnx = Clamp(b.Xmm - px, 600, MapWidthMm - 600);
-                        int bny = Clamp(b.Ymm - py, 600, MapHeightMm - 600);
-                        if (Terrain.CanStepBetweenMm(b.Xmm, b.Ymm, bnx, bny) && !IsBlockedByBuilding(b, bnx, bny))
-                        {
-                            b.Xmm = bnx;
-                            b.Ymm = bny;
-                            b.HeightLevel = Terrain.GetHeightAtMm(b.Xmm, b.Ymm);
+                                        long dx = a.Xmm - b.Xmm, dy = a.Ymm - b.Ymm;
+                                        long d2 = dx * dx + dy * dy;
+                                        if (d2 < (long)minDist * minDist)
+                                        {
+                                            int d = d2 == 0 ? 1 : IntSqrt(d2);
+                                            int push = Math.Min(maxPush, (minDist - d) / 2 + 1);
+                                            int px = d2 == 0 ? push : (int)(dx * push / d);
+                                            int py = d2 == 0 ? 0 : (int)(dy * push / d);
+
+                                            bool aFixed = aBldg || a.IsSieged || a.IsBurrowed;
+                                            bool bFixed = bBldg || b.IsSieged || b.IsBurrowed;
+
+                                            if (!aFixed)
+                                            {
+                                                int anx = Clamp(a.Xmm + px, 2_000, MapWidthMm - 2_000);
+                                                int any = Clamp(a.Ymm + py, 2_000, MapHeightMm - 2_000);
+                                                if (a.IsFlying || (Terrain.CanStepBetweenMm(a.Xmm, a.Ymm, anx, any) && !IsBlockedByBuilding(a, anx, any)))
+                                                {
+                                                    a.Xmm = anx; a.Ymm = any;
+                                                    if (!a.IsFlying) a.HeightLevel = Terrain.GetHeightAtMm(a.Xmm, a.Ymm);
+                                                }
+                                            }
+                                            if (!bFixed)
+                                            {
+                                                int bnx = Clamp(b.Xmm - px, 2_000, MapWidthMm - 2_000);
+                                                int bny = Clamp(b.Ymm - py, 2_000, MapHeightMm - 2_000);
+                                                if (b.IsFlying || (Terrain.CanStepBetweenMm(b.Xmm, b.Ymm, bnx, bny) && !IsBlockedByBuilding(b, bnx, bny)))
+                                                {
+                                                    b.Xmm = bnx; b.Ymm = bny;
+                                                    if (!b.IsFlying) b.HeightLevel = Terrain.GetHeightAtMm(b.Xmm, b.Ymm);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            j = _sepNext[j];
                         }
                     }
                 }
@@ -3045,26 +3058,32 @@ namespace LockstepKit.Playtest
 
         #endregion
 
-        #region 상태 해시 & 스냅샷
+        #region 상태 해시 & 스냅샷 (8인 FFA + 스타크래프트 풀기믹 100% 커버)
 
         public uint ComputeStateHash()
         {
             uint hash = unchecked((uint)_nextUnitId * SimulationConst.HashPrime1);
             hash ^= unchecked((uint)_winnerPlayerId * SimulationConst.HashPrime2);
-            hash ^= unchecked((uint)_trainSpawnCursor * SimulationConst.HashPrime3);
-            hash ^= unchecked((uint)(GatherSpeedPercent * 31 + ProductionSpeedPercent * 17) * SimulationConst.HashPrime1);
-            for (int p = 1; p <= 4; p++)
+            hash ^= unchecked((uint)(_nextProjectileId * 13 + _nextSpellZoneId * 29 + SimAiPlayerMask * 7) * SimulationConst.HashPrime3);
+            hash ^= unchecked((uint)(GatherSpeedPercent * 31 + ProductionSpeedPercent * 17 + ActivePlayerCount * 43) * SimulationConst.HashPrime1);
+
+            for (int p = 1; p <= MaxPlayers; p++)
             {
                 hash ^= unchecked((uint)GetResourceA(p) * (p % 2 == 0 ? SimulationConst.HashPrime1 : SimulationConst.HashPrime3));
                 hash ^= unchecked((uint)GetResourceB(p) * (p % 2 == 0 ? SimulationConst.HashPrime2 : SimulationConst.HashPrime1));
                 var a = _playerAuto[p];
+                uint mixSum = 0;
+                for (int m = 0; m < StarCraftSpecs.MaxMixSlots; m++)
+                    mixSum = unchecked(mixSum * 37u + (uint)(a.TargetMixPct[m] + 1));
+
                 uint aMix = unchecked((uint)(
-                    (a.AutoOpsEnabled ? 1 : 0) + ((int)a.GatherPolicy << 1) + (a.SaveMode ? 16 : 0) +
-                    (a.AutoWorker ? 32 : 0) + (a.AutoJoin ? 64 : 0) + (a.InfantryWeight << 7) +
-                    (a.RangerWeight << 9) + (a.HeavyWeight << 11) + (a.WeaponLv << 13) +
-                    (a.ArmorLv << 15) + (a.GatherLv << 17) + (a.ProdLv << 19) +
-                    ((a.ActiveResearchKind + 2) << 21) + (a.ResearchProgress * 7) + (a.ResearchQueue.Count * 31) +
-                    (a.HasRally ? (a.RallyXmm * 3 + a.RallyYmm * 5) : 0)));
+                    (a.AutoOpsEnabled ? 1 : 0) + ((int)a.Race << 1) + ((int)a.GatherPolicy << 3) +
+                    (a.SaveMode ? 32 : 0) + (a.AutoWorker ? 64 : 0) + (a.AutoJoin ? 128 : 0) +
+                    (a.FreeWorkerSpawnTimer * 29) + (a.WeaponLv << 13) + (a.ArmorLv << 15) +
+                    (a.GatherLv << 17) + (a.ProdLv << 19) + ((a.ActiveResearchKind + 2) << 21) +
+                    (a.ResearchProgress * 7) + (a.ResearchQueue.Count * 31) + (a.PlannedBuilds.Count * 53) +
+                    (_simAiTrainIndex[p] * 11) + (_simAiWaveCounter[p] * 19) +
+                    (a.HasRally ? (a.RallyXmm * 3 + a.RallyYmm * 5) : 0))) ^ mixSum;
                 hash ^= unchecked(aMix * SimulationConst.HashPrime3);
             }
 
@@ -3078,12 +3097,11 @@ namespace LockstepKit.Playtest
             {
                 var u = _units[i];
                 hash ^= unchecked((uint)u.Id * SimulationConst.HashPrime1);
-                hash ^= unchecked((uint)u.OwnerId * SimulationConst.HashPrime2);
+                hash ^= unchecked((uint)(u.OwnerId * 17 + (int)u.Kind * 31) * SimulationConst.HashPrime2);
                 hash ^= unchecked((uint)u.Xmm * SimulationConst.HashPrime3);
                 hash ^= unchecked((uint)u.Ymm * SimulationConst.HashPrime1);
-                hash ^= unchecked((uint)u.Hp * SimulationConst.HashPrime2);
-                hash ^= unchecked((uint)u.CooldownLeft * SimulationConst.HashPrime3);
-                hash ^= unchecked((uint)u.FacingDeg * SimulationConst.HashPrime2);
+                hash ^= unchecked((uint)(u.Hp * 7 + u.Shield * 13 + u.Energy * 3 + u.PlagueTicksLeft * 11) * SimulationConst.HashPrime2);
+                hash ^= unchecked((uint)(u.CooldownLeft * 5 + u.FacingDeg * 19 + (u.IsSieged ? 1 : 0) + (u.IsBurrowed ? 2 : 0) + u.MorphTicksLeft * 23 + u.StimTicksLeft * 29 + u.MinesLeft * 37 + u.ParentUnitId * 41) * SimulationConst.HashPrime3);
                 hash ^= unchecked((uint)(u.CarryAmount * 53 + (int)u.CarryType * 7 + (int)u.DesiredResourceType * 11 + (u.IsWaitingForResource ? 29 : 0) + u.GatherWorkTicks * 17 + u.BuildProgress * 19 + (u.IsUnderConstruction ? 1 : 0)) * SimulationConst.HashPrime3);
                 hash ^= unchecked((uint)(u.TrainProgress * 23 + u.TrainTotalTicks * 13 + u.TrainQueue.Count * 41) * SimulationConst.HashPrime2);
                 for (int q = 0; q < u.TrainQueue.Count; q++)
@@ -3091,37 +3109,57 @@ namespace LockstepKit.Playtest
                 hash ^= unchecked((uint)((int)u.Order * 31 + (u.InShallowWater ? 1 : 0) + u.HeightLevel * 7 + (u.UseFlowField ? 127 : 0) + u.FlowGoalX * 13 + u.FlowGoalY * 29 + (u.FormationLane + 4) * 5 + ((int)u.Stance * 43) + (u.AutoProductionDisabled ? 89 : 0)) * SimulationConst.HashPrime1);
                 hash = (hash << 5) | (hash >> 27);
             }
+
+            for (int i = 0; i < _projectiles.Count; i++)
+            {
+                var pr = _projectiles[i];
+                hash ^= unchecked((uint)(pr.Id * 17 + pr.Xmm * 3 + pr.Ymm * 5 + pr.TargetUnitId * 11 + pr.BouncesLeft * 29 + (int)pr.Kind * 37) * SimulationConst.HashPrime2);
+            }
+
+            for (int i = 0; i < _spellZones.Count; i++)
+            {
+                var sz = _spellZones[i];
+                hash ^= unchecked((uint)(sz.Id * 23 + sz.Xmm * 7 + sz.Ymm * 13 + sz.TicksLeft * 19 + sz.PulseCooldown * 31) * SimulationConst.HashPrime3);
+            }
             return hash;
         }
 
         public string DescribeState()
-        {
-            return $"winner={_winnerPlayerId} resA=[{GetResourceA(1)},{GetResourceA(2)},{GetResourceA(3)},{GetResourceA(4)}] resB=[{GetResourceB(1)},{GetResourceB(2)},{GetResourceB(3)},{GetResourceB(4)}] units={_units.Count}";
-        }
+            => $"winner={_winnerPlayerId} players={ActivePlayerCount} units={_units.Count} proj={_projectiles.Count} spells={_spellZones.Count}";
 
         public void WriteSnapshot(SnapshotWriter w)
         {
             w.Int(nameof(ActivePlayerCount), ActivePlayerCount);
+            w.Int(nameof(SimAiPlayerMask), SimAiPlayerMask);
             w.Int(nameof(GatherSpeedPercent), GatherSpeedPercent);
             w.Int(nameof(ProductionSpeedPercent), ProductionSpeedPercent);
             w.Int(nameof(_nextUnitId), _nextUnitId);
             w.Int(nameof(_nextResourceId), _nextResourceId);
+            w.Int(nameof(_nextProjectileId), _nextProjectileId);
+            w.Int(nameof(_nextSpellZoneId), _nextSpellZoneId);
             w.Int(nameof(_trainSpawnCursor), _trainSpawnCursor);
             w.Int(nameof(_winnerPlayerId), _winnerPlayerId);
             w.DictIntInt(nameof(_resourceA), _resourceA);
             w.DictIntInt(nameof(_resourceB), _resourceB);
 
-            for (int p = 1; p <= 4; p++)
+            for (int p = 1; p <= MaxPlayers; p++)
             {
                 var a = _playerAuto[p];
+                w.Int("ARace", (int)a.Race);
                 w.Bool("AEn", a.AutoOpsEnabled);
                 w.Int("AGp", (int)a.GatherPolicy);
                 w.Bool("ASv", a.SaveMode);
                 w.Bool("AWk", a.AutoWorker);
                 w.Bool("AJn", a.AutoJoin);
-                w.Int("AInf", a.InfantryWeight);
-                w.Int("ARng", a.RangerWeight);
-                w.Int("AHvy", a.HeavyWeight);
+                for (int m = 0; m < StarCraftSpecs.MaxMixSlots; m++) w.Int("AMix", a.TargetMixPct[m]);
+                w.Int("AFwt", a.FreeWorkerSpawnTimer);
+                w.Int("APbC", a.PlannedBuilds.Count);
+                for (int pb = 0; pb < a.PlannedBuilds.Count; pb++)
+                {
+                    w.Int("APbK", (int)a.PlannedBuilds[pb].Kind);
+                    w.Int("APbX", a.PlannedBuilds[pb].Xmm);
+                    w.Int("APbY", a.PlannedBuilds[pb].Ymm);
+                }
                 w.Bool("ARal", a.HasRally);
                 w.Int("ARx", a.RallyXmm);
                 w.Int("ARy", a.RallyYmm);
@@ -3134,109 +3172,110 @@ namespace LockstepKit.Playtest
                 w.Int("ARt", a.ResearchTotalTicks);
                 w.Int("ARqC", a.ResearchQueue.Count);
                 for (int q = 0; q < a.ResearchQueue.Count; q++) w.Int("ARqI", a.ResearchQueue[q]);
+                w.Int("AiTr", _simAiTrainIndex[p]);
+                w.Int("AiWv", _simAiWaveCounter[p]);
             }
 
             w.Int("NodeCount", _resourceNodes.Count);
             for (int i = 0; i < _resourceNodes.Count; i++)
             {
                 var rn = _resourceNodes[i];
-                w.Int("NId", rn.Id);
-                w.Int("NX", rn.Xmm);
-                w.Int("NY", rn.Ymm);
-                w.Int("NRem", rn.Remaining);
-                w.Int("NMax", rn.MaxAmount);
-                w.Bool("NRich", rn.IsRich);
-                w.Int("NType", (int)rn.Type);
-                w.Int("NOcc", rn.OccupiedByUnitId);
+                w.Int("NId", rn.Id); w.Int("NX", rn.Xmm); w.Int("NY", rn.Ymm);
+                w.Int("NRem", rn.Remaining); w.Int("NMax", rn.MaxAmount);
+                w.Bool("NRich", rn.IsRich); w.Int("NType", (int)rn.Type); w.Int("NOcc", rn.OccupiedByUnitId);
             }
 
             w.Int("UnitCount", _units.Count);
             for (int i = 0; i < _units.Count; i++)
             {
                 var u = _units[i];
-                w.Int("Id", u.Id);
-                w.Int("Owner", u.OwnerId);
-                w.Int("Kind", (int)u.Kind);
-                w.Int("X", u.Xmm);
-                w.Int("Y", u.Ymm);
-                w.Int("Hp", u.Hp);
-                w.Int("Cd", u.CooldownLeft);
-                w.Int("Facing", u.FacingDeg);
-                w.Int("Order", (int)u.Order);
-                w.Int("TX", u.TargetXmm);
-                w.Int("TY", u.TargetYmm);
-                w.Int("PX", u.PatrolAnchorXmm);
-                w.Int("PY", u.PatrolAnchorYmm);
-                w.Int("Tgt", u.TargetUnitId);
-                w.Int("Stance", (int)u.Stance);
-                w.Bool("AutoDis", u.AutoProductionDisabled);
-                w.Int("Carry", u.CarryAmount);
-                w.Int("CarryType", (int)u.CarryType);
-                w.Int("DesiredType", (int)u.DesiredResourceType);
-                w.Int("TgtRes", u.TargetResourceId);
-                w.Int("GatherT", u.GatherWorkTicks);
-                w.Int("GatherTot", u.GatherTotalTicks);
-                w.Bool("WaitRes", u.IsWaitingForResource);
-                w.Bool("UnderBuild", u.IsUnderConstruction);
-                w.Int("BuildProg", u.BuildProgress);
-                w.Int("BuildTot", u.BuildTotalTicks);
-                w.Int("TrainProg", u.TrainProgress);
-                w.Int("TrainTot", u.TrainTotalTicks);
+                w.Int("Id", u.Id); w.Int("Owner", u.OwnerId); w.Int("Kind", (int)u.Kind);
+                w.Int("X", u.Xmm); w.Int("Y", u.Ymm);
+                w.Int("Hp", u.Hp); w.Int("Sh", u.Shield); w.Int("ShD", u.ShieldRegenDelayTicks);
+                w.Int("En", u.Energy); w.Int("Cd", u.CooldownLeft); w.Int("Facing", u.FacingDeg);
+                w.Bool("Siege", u.IsSieged); w.Bool("Burr", u.IsBurrowed); w.Int("Mrph", u.MorphTicksLeft);
+                w.Int("Stim", u.StimTicksLeft); w.Int("Mine", u.MinesLeft); w.Int("MineCd", u.MinePlaceCooldown);
+                w.Int("Par", u.ParentUnitId); w.Int("CSpn", u.CarrierSpawnTimer);
+                w.Int("Plg", u.PlagueTicksLeft); w.Int("Rgn", u.RegenAccum);
+                w.Int("Order", (int)u.Order); w.Int("TX", u.TargetXmm); w.Int("TY", u.TargetYmm);
+                w.Int("PX", u.PatrolAnchorXmm); w.Int("PY", u.PatrolAnchorYmm);
+                w.Int("Tgt", u.TargetUnitId); w.Int("Stance", (int)u.Stance); w.Bool("AutoDis", u.AutoProductionDisabled);
+                w.Int("Carry", u.CarryAmount); w.Int("CarryType", (int)u.CarryType);
+                w.Int("DesiredType", (int)u.DesiredResourceType); w.Int("TgtRes", u.TargetResourceId);
+                w.Int("GatherT", u.GatherWorkTicks); w.Int("GatherTot", u.GatherTotalTicks); w.Bool("WaitRes", u.IsWaitingForResource);
+                w.Bool("UnderBuild", u.IsUnderConstruction); w.Int("BuildProg", u.BuildProgress); w.Int("BuildTot", u.BuildTotalTicks);
+                w.Int("TrainProg", u.TrainProgress); w.Int("TrainTot", u.TrainTotalTicks);
                 w.Int("TrainQCount", u.TrainQueue.Count);
-                for (int q = 0; q < u.TrainQueue.Count; q++)
-                    w.Int("TrainQItem", (int)u.TrainQueue[q]);
-                w.Bool("Shallow", u.InShallowWater);
-                w.Int("Height", u.HeightLevel);
-                w.Bool("UseFF", u.UseFlowField);
-                w.Int("FFX", u.FlowGoalX);
-                w.Int("FFY", u.FlowGoalY);
-                w.Int("Lane", u.FormationLane);
-                w.ListVec2I("Path", u.Path);
-                w.Int("PathIdx", u.PathIndex);
-                w.Int("Repath", u.NextRepathTick);
-                w.Int("Stuck", u.StuckTicks);
-                w.Int("ProgX", u.ProgressAnchorXmm);
-                w.Int("ProgY", u.ProgressAnchorYmm);
-                w.Int("ProgT", u.ProgressTicks);
+                for (int q = 0; q < u.TrainQueue.Count; q++) w.Int("TrainQItem", (int)u.TrainQueue[q]);
+                w.Bool("Shallow", u.InShallowWater); w.Int("Height", u.HeightLevel);
+                w.Bool("UseFF", u.UseFlowField); w.Int("FFX", u.FlowGoalX); w.Int("FFY", u.FlowGoalY);
+                w.Int("Lane", u.FormationLane); w.ListVec2I("Path", u.Path);
+                w.Int("PathIdx", u.PathIndex); w.Int("Repath", u.NextRepathTick);
+                w.Int("Stuck", u.StuckTicks); w.Int("ProgX", u.ProgressAnchorXmm);
+                w.Int("ProgY", u.ProgressAnchorYmm); w.Int("ProgT", u.ProgressTicks);
+            }
+
+            w.Int("ProjCount", _projectiles.Count);
+            for (int i = 0; i < _projectiles.Count; i++)
+            {
+                var pr = _projectiles[i];
+                w.Int("PId", pr.Id); w.Int("POw", pr.OwnerId); w.Int("PSrc", pr.SourceUnitId); w.Int("PTgt", pr.TargetUnitId);
+                w.Int("PX", pr.Xmm); w.Int("PY", pr.Ymm); w.Int("PTX", pr.TargetXmm); w.Int("PTY", pr.TargetYmm);
+                w.Int("PSpd", pr.SpeedPerTickMm); w.Int("PDmg", pr.Damage); w.Int("PDt", (int)pr.DmgType);
+                w.Int("PSpl", pr.SplashRadiusMm); w.Bool("PAir", pr.AirOnly); w.Bool("PGnd", pr.GroundOnly);
+                w.Bool("PHom", pr.IsHoming); w.Int("PKnd", (int)pr.Kind); w.Int("PBnc", pr.BouncesLeft);
+                w.Int("PH1", pr.HitId1); w.Int("PH2", pr.HitId2); w.Int("PLif", pr.LifeTicks);
+            }
+
+            w.Int("SpellCount", _spellZones.Count);
+            for (int i = 0; i < _spellZones.Count; i++)
+            {
+                var sz = _spellZones[i];
+                w.Int("SId", sz.Id); w.Int("SOw", sz.OwnerId); w.Int("SKnd", (int)sz.Kind);
+                w.Int("SX", sz.Xmm); w.Int("SY", sz.Ymm); w.Int("SRad", sz.RadiusMm);
+                w.Int("STk", sz.TicksLeft); w.Int("SCd", sz.PulseCooldown); w.Int("SDmg", sz.DamagePerPulse);
             }
         }
 
         public void ReadSnapshot(SnapshotReader r)
         {
             ActivePlayerCount = r.Int();
+            SimAiPlayerMask = r.Int();
             GatherSpeedPercent = r.Int();
             ProductionSpeedPercent = r.Int();
             _nextUnitId = r.Int();
             _nextResourceId = r.Int();
+            _nextProjectileId = r.Int();
+            _nextSpellZoneId = r.Int();
             _trainSpawnCursor = r.Int();
             _winnerPlayerId = r.Int();
             r.DictIntIntInto(_resourceA);
             r.DictIntIntInto(_resourceB);
 
-            for (int p = 1; p <= 4; p++)
+            for (int p = 1; p <= MaxPlayers; p++)
             {
                 var a = _playerAuto[p];
+                a.Race = (RaceKind)r.Int();
+                ConfiguredRaces[p] = a.Race;
                 a.AutoOpsEnabled = r.Bool();
                 a.GatherPolicy = (AutoGatherPolicy)r.Int();
                 a.SaveMode = r.Bool();
                 a.AutoWorker = r.Bool();
                 a.AutoJoin = r.Bool();
-                a.InfantryWeight = r.Int();
-                a.RangerWeight = r.Int();
-                a.HeavyWeight = r.Int();
-                a.HasRally = r.Bool();
-                a.RallyXmm = r.Int();
-                a.RallyYmm = r.Int();
-                a.WeaponLv = r.Int();
-                a.ArmorLv = r.Int();
-                a.GatherLv = r.Int();
-                a.ProdLv = r.Int();
-                a.ActiveResearchKind = r.Int();
-                a.ResearchProgress = r.Int();
-                a.ResearchTotalTicks = r.Int();
+                for (int m = 0; m < StarCraftSpecs.MaxMixSlots; m++) a.TargetMixPct[m] = r.Int();
+                a.FreeWorkerSpawnTimer = r.Int();
+                int pbc = r.Int();
+                a.PlannedBuilds.Clear();
+                for (int pb = 0; pb < pbc; pb++)
+                    a.PlannedBuilds.Add(new PlannedBuild { Kind = (UnitKind)r.Int(), Xmm = r.Int(), Ymm = r.Int() });
+                a.HasRally = r.Bool(); a.RallyXmm = r.Int(); a.RallyYmm = r.Int();
+                a.WeaponLv = r.Int(); a.ArmorLv = r.Int(); a.GatherLv = r.Int(); a.ProdLv = r.Int();
+                a.ActiveResearchKind = r.Int(); a.ResearchProgress = r.Int(); a.ResearchTotalTicks = r.Int();
                 int rq = r.Int();
                 a.ResearchQueue.Clear();
                 for (int q = 0; q < rq; q++) a.ResearchQueue.Add(r.Int());
+                _simAiTrainIndex[p] = r.Int();
+                _simAiWaveCounter[p] = r.Int();
             }
 
             int nodeCount = r.Int();
@@ -3245,14 +3284,8 @@ namespace LockstepKit.Playtest
             {
                 _resourceNodes.Add(new ResourceNode
                 {
-                    Id = r.Int(),
-                    Xmm = r.Int(),
-                    Ymm = r.Int(),
-                    Remaining = r.Int(),
-                    MaxAmount = r.Int(),
-                    IsRich = r.Bool(),
-                    Type = (ResourceType)r.Int(),
-                    OccupiedByUnitId = r.Int(),
+                    Id = r.Int(), Xmm = r.Int(), Ymm = r.Int(), Remaining = r.Int(),
+                    MaxAmount = r.Int(), IsRich = r.Bool(), Type = (ResourceType)r.Int(), OccupiedByUnitId = r.Int(),
                 });
             }
 
@@ -3261,63 +3294,76 @@ namespace LockstepKit.Playtest
             Terrain.ClearBuildingBlocks();
             for (int i = 0; i < count; i++)
             {
-                int id = r.Int();
-                int owner = r.Int();
+                int id = r.Int(), owner = r.Int();
                 var kind = (UnitKind)r.Int();
-                int x = r.Int();
-                int y = r.Int();
+                int x = r.Int(), y = r.Int();
                 var u = SpawnUnit(owner, kind, x, y, underConstruction: false, ejectOverlapping: false);
                 u.Id = id;
                 u.Hp = r.Int();
-                if (u.Hp <= 0 && IsBuilding(u.Kind))
-                    Terrain.SetBuildingBlocked(u.Xmm, u.Ymm, u.RadiusMm, false);
-                u.CooldownLeft = r.Int();
-                u.FacingDeg = r.Int();
-                u.PrevFacingDeg = u.FacingDeg;
-                u.Order = (UnitOrder)r.Int();
-                u.TargetXmm = r.Int();
-                u.TargetYmm = r.Int();
-                u.PatrolAnchorXmm = r.Int();
-                u.PatrolAnchorYmm = r.Int();
-                u.TargetUnitId = r.Int();
-                u.Stance = (UnitStance)r.Int();
-                u.AutoProductionDisabled = r.Bool();
-                u.CarryAmount = r.Int();
-                u.CarryType = (ResourceType)r.Int();
-                u.DesiredResourceType = (ResourceType)r.Int();
-                u.TargetResourceId = r.Int();
-                u.GatherWorkTicks = r.Int();
-                u.GatherTotalTicks = r.Int();
-                u.IsWaitingForResource = r.Bool();
-                u.IsUnderConstruction = r.Bool();
-                u.BuildProgress = r.Int();
-                u.BuildTotalTicks = r.Int();
-                u.TrainProgress = r.Int();
-                u.TrainTotalTicks = r.Int();
+                if (u.Hp <= 0 && IsBuilding(u.Kind)) Terrain.SetBuildingBlocked(u.Xmm, u.Ymm, u.RadiusMm, false);
+                u.Shield = r.Int(); u.ShieldRegenDelayTicks = r.Int();
+                u.Energy = r.Int(); u.CooldownLeft = r.Int();
+                u.FacingDeg = r.Int(); u.PrevFacingDeg = u.FacingDeg;
+                u.IsSieged = r.Bool(); u.IsBurrowed = r.Bool(); u.MorphTicksLeft = r.Int();
+                u.StimTicksLeft = r.Int(); u.MinesLeft = r.Int(); u.MinePlaceCooldown = r.Int();
+                u.ParentUnitId = r.Int(); u.CarrierSpawnTimer = r.Int();
+                u.PlagueTicksLeft = r.Int(); u.RegenAccum = r.Int();
+                u.Order = (UnitOrder)r.Int(); u.TargetXmm = r.Int(); u.TargetYmm = r.Int();
+                u.PatrolAnchorXmm = r.Int(); u.PatrolAnchorYmm = r.Int();
+                u.TargetUnitId = r.Int(); u.Stance = (UnitStance)r.Int(); u.AutoProductionDisabled = r.Bool();
+                u.CarryAmount = r.Int(); u.CarryType = (ResourceType)r.Int();
+                u.DesiredResourceType = (ResourceType)r.Int(); u.TargetResourceId = r.Int();
+                u.GatherWorkTicks = r.Int(); u.GatherTotalTicks = r.Int(); u.IsWaitingForResource = r.Bool();
+                u.IsUnderConstruction = r.Bool(); u.BuildProgress = r.Int(); u.BuildTotalTicks = r.Int();
+                u.TrainProgress = r.Int(); u.TrainTotalTicks = r.Int();
                 int qCount = r.Int();
                 u.TrainQueue.Clear();
-                for (int q = 0; q < qCount; q++)
-                    u.TrainQueue.Add((UnitKind)r.Int());
-                u.InShallowWater = r.Bool();
-                u.HeightLevel = r.Int();
-                u.UseFlowField = r.Bool();
-                u.FlowGoalX = r.Int();
-                u.FlowGoalY = r.Int();
-                u.FormationLane = (sbyte)r.Int();
-                r.ListVec2IInto(u.Path);
-                u.PathIndex = r.Int();
-                u.NextRepathTick = r.Int();
-                u.StuckTicks = r.Int();
-                u.ProgressAnchorXmm = r.Int();
-                u.ProgressAnchorYmm = r.Int();
-                u.ProgressTicks = r.Int();
+                for (int q = 0; q < qCount; q++) u.TrainQueue.Add((UnitKind)r.Int());
+                u.InShallowWater = r.Bool(); u.HeightLevel = r.Int();
+                u.UseFlowField = r.Bool(); u.FlowGoalX = r.Int(); u.FlowGoalY = r.Int();
+                u.FormationLane = (sbyte)r.Int(); r.ListVec2IInto(u.Path);
+                u.PathIndex = r.Int(); u.NextRepathTick = r.Int();
+                u.StuckTicks = r.Int(); u.ProgressAnchorXmm = r.Int();
+                u.ProgressAnchorYmm = r.Int(); u.ProgressTicks = r.Int();
             }
+
+            int pCount = r.Int();
+            _projectiles.Clear();
+            for (int i = 0; i < pCount; i++)
+            {
+                int id = r.Int(), ow = r.Int(), src = r.Int(), tgt = r.Int();
+                int px = r.Int(), py = r.Int(), ptx = r.Int(), pty = r.Int();
+                _projectiles.Add(new ProjectileState
+                {
+                    Id = id, OwnerId = ow, SourceUnitId = src, TargetUnitId = tgt,
+                    Xmm = px, Ymm = py, PrevXmm = px, PrevYmm = py, TargetXmm = ptx, TargetYmm = pty,
+                    SpeedPerTickMm = r.Int(), Damage = r.Int(), DmgType = (DamageType)r.Int(),
+                    SplashRadiusMm = r.Int(), AirOnly = r.Bool(), GroundOnly = r.Bool(),
+                    IsHoming = r.Bool(), Kind = (ProjectileKind)r.Int(), BouncesLeft = r.Int(),
+                    HitId1 = r.Int(), HitId2 = r.Int(), LifeTicks = r.Int(),
+                });
+            }
+
+            int sCount = r.Int();
+            _spellZones.Clear();
+            for (int i = 0; i < sCount; i++)
+            {
+                _spellZones.Add(new SpellZoneState
+                {
+                    Id = r.Int(), OwnerId = r.Int(), Kind = (SpellZoneKind)r.Int(),
+                    Xmm = r.Int(), Ymm = r.Int(), RadiusMm = r.Int(),
+                    TicksLeft = r.Int(), PulseCooldown = r.Int(), DamagePerPulse = r.Int(),
+                });
+            }
+
             FlowFields.Clear(resetStats: false);
             _recentEffects.Clear();
             _recentWorkEffects.Clear();
         }
 
         #endregion
+
+        #region 결정론 수학 헬퍼
 
         private static void TurnTowards(UnitState u, long dx, long dy)
         {
@@ -3328,25 +3374,19 @@ namespace LockstepKit.Playtest
             u.FacingDeg = (u.FacingDeg + step + 360) % 360;
         }
 
-        private static readonly int[] AtanLutDeciDeg =
-        {
-            0, 36, 71, 106, 140, 174, 206, 236, 266, 294, 320, 345, 369, 391, 412, 432, 450
-        };
+        private static readonly int[] AtanLutDeciDeg = { 0, 36, 71, 106, 140, 174, 206, 236, 266, 294, 320, 345, 369, 391, 412, 432, 450 };
 
         private static int IntAtan2Deg(long dx, long dz)
         {
             if (dx == 0 && dz == 0) return 0;
             long ax = dx < 0 ? -dx : dx;
             long az = dz < 0 ? -dz : dz;
-
             int octantDeg = ax <= az ? AtanRatioDeg(ax, az) : 90 - AtanRatioDeg(az, ax);
-
             int deg;
             if (dx >= 0 && dz >= 0) deg = octantDeg;
             else if (dx >= 0 && dz < 0) deg = 180 - octantDeg;
             else if (dx < 0 && dz < 0) deg = 180 + octantDeg;
             else deg = 360 - octantDeg;
-
             deg %= 360;
             return deg < 0 ? deg + 360 : deg;
         }
@@ -3359,10 +3399,8 @@ namespace LockstepKit.Playtest
             int idx = (int)(scaled / den);
             if (idx >= 16) return 45;
             long rem = scaled - idx * den;
-            int a = AtanLutDeciDeg[idx];
-            int b = AtanLutDeciDeg[idx + 1];
-            int deci = a + (int)((b - a) * rem / den);
-            return (deci + 5) / 10;
+            int a = AtanLutDeciDeg[idx], b = AtanLutDeciDeg[idx + 1];
+            return (a + (int)((b - a) * rem / den) + 5) / 10;
         }
 
         private static int Clamp(int v, int min, int max) => v < min ? min : (v > max ? max : v);
@@ -3375,6 +3413,8 @@ namespace LockstepKit.Playtest
             while (y < x) { x = y; y = (x + n / x) >> 1; }
             return (int)x;
         }
+
+        #endregion
     }
 
     public sealed class PlaytestMoveHandler : CommandHandlerBase<MoveCommand>
@@ -3480,7 +3520,7 @@ namespace LockstepKit.Playtest
         public PlaytestCustomHandler(PlaytestRtsSystem sys) => _sys = sys;
         protected override void ExecuteTyped(CustomCommand c, int tick)
         {
-            if (c.SubType == 1) _sys.IssueHealAbility(c.PlayerId, c.UnitIds);
+            if (c.SubType == 1) _sys.IssueSmartSpecialAbility(c.PlayerId, c.UnitIds, tick);
             else if (c.SubType == 2 && c.Payload != null && c.Payload.Length >= 4)
                 _sys.IssueConstructAssist(c.PlayerId, c.UnitIds, BitConverter.ToInt32(c.Payload, 0));
             else if (c.SubType == 3 && c.Payload != null && c.Payload.Length >= 1)
@@ -3491,8 +3531,6 @@ namespace LockstepKit.Playtest
                 _sys.IssueRepairBuilding(c.PlayerId, BitConverter.ToInt32(c.Payload, 0));
             else if (c.SubType == 6 && c.Payload != null && c.Payload.Length >= 4)
                 _sys.IssueAutoConstructAssist(c.PlayerId, BitConverter.ToInt32(c.Payload, 0));
-            else if (c.SubType == 7 && c.Payload != null && c.Payload.Length >= 8)
-                _sys.IssueSetAutoPolicy(c.PlayerId, c.Payload);
             else if (c.SubType == 8 && c.Payload != null && c.Payload.Length >= 2)
                 _sys.IssueResearchAction(c.PlayerId, c.Payload);
             else if (c.SubType == 9 && c.Payload != null && c.Payload.Length >= 1)
@@ -3501,6 +3539,10 @@ namespace LockstepKit.Playtest
                 _sys.IssueToggleBuildingAutoProd(c.PlayerId, BitConverter.ToInt32(c.Payload, 0));
             else if (c.SubType == 11 && c.Payload != null && c.Payload.Length >= 4)
                 _sys.IssueTrainAtBuilding(c.PlayerId, BitConverter.ToInt32(c.Payload, 0));
+            else if (c.SubType == 12 && c.Payload != null && c.Payload.Length >= 4)
+                _sys.IssueSetRadialMix(c.PlayerId, c.Payload);
+            else if (c.SubType == 13 && c.Payload != null && c.Payload.Length >= 1)
+                _sys.IssueCancelPlannedBuild(c.PlayerId, c.Payload[0]);
         }
     }
 }

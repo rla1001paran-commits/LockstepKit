@@ -1,36 +1,32 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
-using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 
 namespace LockstepKit.Playtest.Rendering
 {
     public enum HudControlPreset : byte
     {
-        CommandFirst = 0, // QWER/ASDF/ZXCV + G/B/T
-        WasdCamera = 1,   // WASD 카메라, RTYU/FGHJ/ZXCV + F1~F4
+        CommandFirst = 0, // Q W E R F D + B/T/V
+        WasdCamera = 1,   // WASD 카메라, R T Y U G H + B/I/V
     }
 
-    public enum HudCentralTab : byte
+    public enum HudPopRow : byte
     {
-        Combat = 0,
-        Prod = 1,
-        Build = 2,
-        Research = 3,
-        Building = 4,
+        None = 0,
+        Build = 1,
+        Research = 2,
+        BuildingInspector = 3,
     }
 
     public enum HudTargetMode : byte
     {
         None = 0,
         Move = 1,
-        AttackMove = 2,
-        Attack = 3,
-        Patrol = 4,
-        Rally = 5,
-        Build = 6,
-        Demolish = 7,
+        Attack = 2,    // 땅=공격이동, 적=집중공격 통합!
+        Rally = 3,
+        Build = 4,
+        Demolish = 5,
     }
 
     public enum HudActionKind : byte
@@ -38,37 +34,35 @@ namespace LockstepKit.Playtest.Rendering
         None = 0,
         BlockOnly = 1,
         Minimap = 2,
-        SwitchTab = 3,          // Param = (int)HudCentralTab
-        SelectBucket = 4,       // Param = 0:All, 1:Infantry, 2:Ranger, 3:Heavy
-        SelectGroup = 5,        // Param = 0..3 (keys 4..7)
-        SaveGroup = 6,          // Param = 0..3
-        FilterUnitKind = 7,     // Param = (int)UnitKind
-        DeckCell = 8,           // Param = 0..11
-        DeckCellAlt = 9,        // Param = 0..11 (e.g. unit swap)
-        CycleStance = 10,
-        ToggleQueue = 11,
-        ApplyProdPreset = 12,   // Param = 0:Balanced, 1:BioRush, 2:MechHeavy
-        SetBuildCat = 13,       // Param = 0:All, 1:Prod, 2:Def/Tech
-        ToggleMonitor = 14,
-        InspectBuilding = 15,   // Param = buildingId
-        CameraFocusSquad = 16,
-        CameraHome = 17,
-        CameraRotLeft = 18,
-        CameraRotRight = 19,
-        CancelOrReturn = 20,
-        ToggleSessionPopup = 21,
-        SetPreset = 22,         // Param = 0:CommandFirst, 1:WasdCamera
-        ToggleAutoReturn = 23,
-        ToggleSpeed = 24,
-        TogglePause = 25,
-        StartReplay = 26,
-        ToggleFlowField = 27,
-        ToggleView = 28,
-        ToggleP1Ai = 29,
-        ToggleP2Ai = 30,
-        StartAiVsAi = 31,
-        StartNewMatch = 32,
-        ToggleNetAi = 33,
+        TrianglePad = 3,        // 드래그/클릭으로 목표 조합 비율 변경
+        TrianglePreset = 4,     // Param: 0=보병, 1=원거, 2=전차, 3=균형
+        SelectBucket = 5,       // Param: 0=전체, 1=보병, 2=원거, 3=전차
+        CombatCmd = 6,          // Param: 0=이동, 1=공격, 2=산개, 3=사수, 4=후퇴, 5=회복
+        TogglePopRow = 7,       // Param: 1=Build, 2=Research
+        StartBuildKind = 8,     // Param: (int)UnitKind, -1=Demolish
+        QueueResearch = 9,      // Param: (int)ResearchKind
+        CancelPlannedBuild = 10,// Param: index (255=all)
+        CancelResearchQueue = 11,
+        EnterRallyMode = 12,
+        InspectBuilding = 13,   // Param: buildingId
+        BuildingAction = 14,    // Param: 0=수리, 1=협동건설, 2=즉시1기, 3=취소/철거
+        ClosePopRow = 15,
+        ToggleSessionPopup = 16,
+        SetPreset = 17,         // Param: 0=CommandFirst, 1=WasdCamera
+        ToggleSpeed = 18,
+        TogglePause = 19,
+        StartReplay = 20,
+        ToggleFlowField = 21,
+        ToggleView = 22,
+        ToggleP1Ai = 23,
+        ToggleP2Ai = 24,
+        StartAiVsAi = 25,
+        StartNewMatch = 26,
+        ToggleNetAi = 27,
+        SetPlayerRace = 28,     // Param: 0=Terran, 1=Protoss, 2=Zerg
+        SetPlayerCount = 29,    // Param: 2, 4, 8
+        ToggleBgm = 30,
+        ToggleSfx = 31,
     }
 
     public struct HudHitRegion
@@ -81,20 +75,14 @@ namespace LockstepKit.Playtest.Rendering
     public sealed class GlHudState
     {
         public HudControlPreset Preset = HudControlPreset.CommandFirst;
-        public HudCentralTab CentralTab = HudCentralTab.Combat;
+        public HudPopRow PopRow = HudPopRow.None;
         public HudTargetMode TargetMode = HudTargetMode.None;
         public UnitKind? BuildPlacementKind;
-        public int BuildCat; // 0=전체, 1=생산, 2=확장·방어
         public int SelectedBuildingId = -1;
-        public UnitStance CurrentStance = UnitStance.Aggressive;
-        public bool FormationSpread = true;
-        public bool QueueMode;
-        public bool MonitorCollapsed;
+        public int HoveredUnitId = -1;
+        public int ActiveRadialVertexSlot = -1; // 드래그 중인 방사형 꼭짓점 (0=보병, 1=원거, 2=전차, -1=없음)
         public bool SessionPopupOpen;
-        public bool AutoReturnEnabled = true;
-        public float AutoReturnTimer;
         public Point MousePos;
-        public bool[] HasGroup = new bool[4];
 
         // 세션 상태
         public int ControlledPlayerId = 1;
@@ -102,6 +90,8 @@ namespace LockstepKit.Playtest.Rendering
         public int SpeedMultiplier = 1;
         public bool IsPaused;
         public bool ShowFlowField;
+        public bool BgmEnabled = true;
+        public bool SfxEnabled = true;
         public bool IsNetworkMode;
         public bool IsReplay;
         public int ReplayFinalTick;
@@ -115,60 +105,69 @@ namespace LockstepKit.Playtest.Rendering
         public bool P2AiEnabled;
         public bool NetAiEnabled;
         public int ViewedPlayerId = 1;
+        public RaceKind SelectedRace = RaceKind.Terran;
+        public int ConfiguredPlayerCount = 8;
         public string ToastText;
         public float ToastTimer;
 
-        public static readonly string[] GridKeysCmd = { "Q", "W", "E", "R", "A", "S", "D", "F", "Z", "X", "C", "V" };
-        public static readonly string[] GridKeysWasd = { "R", "T", "Y", "U", "F", "G", "H", "J", "Z", "X", "C", "V" };
-
-        public string GetGridKey(int idx)
-        {
-            if (idx < 0 || idx >= 12) return "";
-            return Preset == HudControlPreset.WasdCamera ? GridKeysWasd[idx] : GridKeysCmd[idx];
-        }
-
-        public string GetTabKey(HudCentralTab tab)
+        public string CombatKey(int idx)
         {
             if (Preset == HudControlPreset.WasdCamera)
             {
-                switch (tab)
-                {
-                    case HudCentralTab.Combat: return "F1";
-                    case HudCentralTab.Prod: return "F2";
-                    case HudCentralTab.Build: return "F3";
-                    case HudCentralTab.Research: return "F4";
-                    default: return "F1";
-                }
+                string[] k = { "R", "T", "Y", "U", "G", "H" };
+                return idx >= 0 && idx < k.Length ? k[idx] : "";
             }
-            switch (tab)
-            {
-                case HudCentralTab.Combat: return "F1";
-                case HudCentralTab.Prod: return "G";
-                case HudCentralTab.Build: return "B";
-                case HudCentralTab.Research: return "T";
-                default: return "F1";
-            }
+            string[] c = { "Q", "W", "E", "R", "F", "D" };
+            return idx >= 0 && idx < c.Length ? c[idx] : "";
         }
+
+        public string PopKey(int idx)
+        {
+            if (Preset == HudControlPreset.WasdCamera)
+            {
+                string[] k = { "R", "T", "Y", "U", "G", "H" };
+                return idx >= 0 && idx < k.Length ? k[idx] : "";
+            }
+            string[] c = { "Q", "W", "E", "R", "A", "S" };
+            return idx >= 0 && idx < c.Length ? c[idx] : "";
+        }
+
+        public string ResearchToggleKey => Preset == HudControlPreset.WasdCamera ? "I" : "T";
     }
 
     /// <summary>
-    /// v3.1 RTS UI 확정안을 순수 OpenGL 2D 오소그래픽으로 렌더링하고 히트테스트를 제공하는 HUD 엔진.
+    /// v4.0 최종 미니멀 OpenGL 2D HUD 렌더러:
     /// - 상단 초슬림 텔레메트리 필 + 우상단 [F12] 세션·프리셋 팝업
-    /// - 좌하단 전술 허브 (실시간 OpenGL 미니맵 + 역할군/4편대 스트립)
-    /// - 하단 중앙 통합 커맨드 덱 (전투/생산/건설/연구 4탭 + 건물 좌클릭 인스펙터)
-    /// - 우측 동적 진행 모니터 (레이아웃 점프 0% 순서: 경제 → 연구 → 생산 → 건설(맨아래·묶음))
-    /// - 우하단 카메라 미니바 + 커서 추종 모드 배지
+    /// - 우측 정삼각형 무게중심(Barycentric) 조합 도형 패드 (생산·채집·일꾼·비축 버튼 0개!)
+    /// - 좌하단 미니맵 + 1줄 4버튼 (전체/보병/원거리/전차)
+    /// - 하단 중앙 영구 고정 1줄 전투 바 (6전투 + [B] 건설) + 필요 시에만 위로 1줄 열리는 건설/연구/건물 바
     /// </summary>
     internal sealed class GlHudRenderer : IDisposable
     {
+        private struct RadialVertexSlot
+        {
+            public UnitKind Kind;
+            public int SlotIndex;     // 0=보병, 1=원거, 2=전차
+            public string ShortName;
+            public float R, G, B;
+            public float DirX, DirY;
+            public float Value01;     // 0=중앙, 1=최대 외곽
+            public int EffectivePct;  // 유효 비중 (%)
+            public PointF HandlePos;
+            public PointF RimPos;
+        }
+
         private readonly GlTextCache _text = new GlTextCache();
-        private readonly List<HudHitRegion> _hits = new List<HudHitRegion>(96);
+        private readonly List<HudHitRegion> _hits = new List<HudHitRegion>(64);
         private RectangleF _minimapRect;
+        private RectangleF _triBoxRect;
+        private PointF _radialCenter;
+        private float _radialRadius;
+        private readonly List<RadialVertexSlot> _radialSlots = new List<RadialVertexSlot>(StarCraftSpecs.MaxMixSlots);
+        private readonly int[] _effMixBuf = new int[StarCraftSpecs.MaxMixSlots];
         private uint _minimapTerrainTex;
         private int _cachedMiniTerrainRev = -1;
         private readonly uint[] _texTmp = new uint[1];
-
-        public RectangleF MinimapRect => _minimapRect;
 
         public bool HitTest(Point pt, out HudHitRegion region)
         {
@@ -195,6 +194,75 @@ namespace LockstepKit.Playtest.Rendering
             return true;
         }
 
+        /// <summary>
+        /// 방사형 조합 도형 패드 클릭 시 가장 가까운 꼭짓점(또는 축)을 선택하고,
+        /// 중심(0)↔외곽(100) 신장도 값을 반환합니다. (생산 건물 2개 이상: 선/삼각형에서 활성)
+        /// </summary>
+        public bool TryPickRadialVertex(Point pt, out int slotIndex, out int value0To100)
+        {
+            slotIndex = -1;
+            value0To100 = 0;
+            if (_radialSlots.Count < 2 || _radialRadius <= 1f) return false;
+
+            // 1) 꼭짓점 핸들 직접 클릭 우선 (반경 20px 이내 최인접)
+            int bestIdx = -1;
+            float bestD2 = 20f * 20f;
+            for (int i = 0; i < _radialSlots.Count; i++)
+            {
+                float dx = pt.X - _radialSlots[i].HandlePos.X;
+                float dy = pt.Y - _radialSlots[i].HandlePos.Y;
+                float d2 = dx * dx + dy * dy;
+                if (d2 <= bestD2) { bestD2 = d2; bestIdx = i; }
+            }
+
+            // 2) 핸들 바깥이지만 특정 축(선분) 근처를 클릭한 경우 가장 가까운 축 선택
+            if (bestIdx < 0)
+            {
+                float vx = pt.X - _radialCenter.X;
+                float vy = pt.Y - _radialCenter.Y;
+                float bestScore = float.NegativeInfinity;
+                for (int i = 0; i < _radialSlots.Count; i++)
+                {
+                    var sl = _radialSlots[i];
+                    float proj = vx * sl.DirX + vy * sl.DirY;
+                    float perp = Math.Abs(vx * (-sl.DirY) + vy * sl.DirX);
+                    // 축 방향 투영이 크고 수직 거리가 짧을수록 높은 점수
+                    float score = proj - perp * 1.4f;
+                    if (score > bestScore) { bestScore = score; bestIdx = i; }
+                }
+            }
+
+            if (bestIdx < 0) return false;
+            slotIndex = _radialSlots[bestIdx].SlotIndex;
+            value0To100 = ProjectPointToRadialValue(pt, _radialSlots[bestIdx]);
+            return true;
+        }
+
+        /// <summary>드래그 중인 꼭짓점(slotIndex)의 현재 마우스 기준 중심(0)↔외곽(100) 신장도를 계산합니다.</summary>
+        public bool TryComputeRadialDragValue(Point pt, int slotIndex, out int value0To100)
+        {
+            value0To100 = 0;
+            if (_radialSlots.Count < 2 || _radialRadius <= 1f) return false;
+            for (int i = 0; i < _radialSlots.Count; i++)
+            {
+                if (_radialSlots[i].SlotIndex == slotIndex)
+                {
+                    value0To100 = ProjectPointToRadialValue(pt, _radialSlots[i]);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private int ProjectPointToRadialValue(Point pt, RadialVertexSlot slot)
+        {
+            float proj = (pt.X - _radialCenter.X) * slot.DirX + (pt.Y - _radialCenter.Y) * slot.DirY;
+            float norm = Clamp(proj / Math.Max(1f, _radialRadius), 0f, 1f);
+            if (norm < 0.08f) return 0;
+            if (norm > 0.94f) return 100;
+            return ClampInt((int)Math.Round(norm * 100f), 0, 100);
+        }
+
         public void Render(
             int viewW,
             int viewH,
@@ -211,43 +279,43 @@ namespace LockstepKit.Playtest.Rendering
             if (rts != null && rts.Terrain != null && rts.Terrain.Revision != _cachedMiniTerrainRev)
                 RebuildMinimapTerrainTexture(rts.Terrain);
 
-            float scale = Clamp(Math.Min(viewW / 1440f, viewH / 860f), 0.78f, 1.12f);
-            float pad = (float)Math.Round(12f * scale);
+            float s = Clamp(Math.Min(viewW / 1440f, viewH / 860f), 0.78f, 1.12f);
+            float pad = (float)Math.Round(12f * s);
 
-            // 1) 상단 중앙 초슬림 텔레메트리 필 + 우상단 [F12] 메뉴
-            DrawTopTelemetryAndMenu(viewW, rts, hud, scale, pad);
+            // ① 상단 초슬림 텔레메트리 필 + 우상단 [F12] 메뉴
+            DrawTopTelemetryAndMenu(viewW, rts, hud, s, pad);
 
-            // 1-b) 연결 대기 / 승패 배너 & 토스트
             if (!string.IsNullOrEmpty(hud.BannerText))
-                DrawBanner(viewW, hud.BannerText, scale, pad);
+                DrawBanner(viewW, hud.BannerText, s, pad);
             if (!string.IsNullOrEmpty(hud.ToastText) && hud.ToastTimer > 0f)
-                DrawToast(pad, pad + 44f * scale, hud.ToastText, scale);
+                DrawToast(pad, pad + 42f * s, hud.ToastText, s);
 
             if (rts != null)
             {
-                // 2) 좌하단 전술 허브 (미니맵 + 병종/편대 4~7)
-                DrawLeftTacticalHub(viewH, rts, selectedIds, hud, camX, camZ, camDist, scale, pad);
+                // ② 좌하단 미니맵 + 1줄 4버튼
+                DrawLeftMinimapHub(viewH, rts, selectedIds, hud, camX, camZ, camDist, s, pad);
 
-                // 3) 하단 중앙 통합 커맨드 덱 (4탭 + 건물 인스펙터)
-                DrawCentralCommandDeck(viewW, viewH, rts, selectedIds, hud, scale, pad);
+                // ③ 하단 중앙 1줄 고정 전투 바 + (필요 시에만) 1줄 팝오버
+                DrawBottomCombatBar(viewW, viewH, rts, hud, s, pad);
 
-                // 4) 우측 동적 진행 모니터 (경제 → 연구 → 생산 → 건설)
-                DrawRightProgressMonitor(viewW, rts, hud, scale, pad);
-
-                // 5) 우하단 카메라 미니바
-                DrawBottomRightCameraBar(viewW, viewH, hud, scale, pad);
+                // ④ 우측 정삼각형 조합 도형 패드 + 자동 현황
+                DrawRightTrianglePanel(viewW, rts, hud, s, pad);
             }
 
-            // 6) 세션 · 조작 프리셋 팝업 (F12)
+            // ⑥ 세션·프리셋 팝업 (F12)
             if (hud.SessionPopupOpen)
-                DrawSessionPopup(viewW, viewH, hud, scale);
+                DrawSessionPopup(viewW, viewH, hud, s);
 
-            // 7) 커서 추종 미니 모드 배지 (비전투 탭 / 타겟 모드 시)
-            if (!hud.SessionPopupOpen)
-                DrawCursorModeBadge(viewW, viewH, hud, scale);
+            // 커서 추종 타겟 모드 배지
+            if (!hud.SessionPopupOpen && hud.TargetMode != HudTargetMode.None)
+                DrawCursorModeBadge(viewW, viewH, hud, s);
+
+            // 마우스 오버 유닛/건물 상세 정보 툴팁 카드
+            if (!hud.SessionPopupOpen && rts != null && hud.HoveredUnitId > 0)
+                DrawUnitHoverTooltip(viewW, viewH, rts, hud, s);
         }
 
-        #region ① 상단 텔레메트리 필 & 우상단 메뉴
+        #region ① 상단 텔레메트리 필 & F12 메뉴
 
         private void DrawTopTelemetryAndMenu(int viewW, PlaytestRtsSystem rts, GlHudState hud, float s, float pad)
         {
@@ -257,66 +325,42 @@ namespace LockstepKit.Playtest.Rendering
             int totalUnits = rts != null ? rts.CountUnits(me) : 0;
             int workers = rts != null ? rts.CountUnitsOfKind(me, UnitKind.Worker) : 0;
             int combat = Math.Max(0, totalUnits - workers);
+            string raceTag = rts != null ? StarCraftSpecs.GetRaceKoreanName(rts.GetPlayerRace(me)) : "";
             int secTotal = hud.CurrentTick / 20;
             string timeText = $"{secTotal / 60:00}:{secTotal % 60:00}";
 
-            float pillW = Math.Min(viewW - 260f * s, 510f * s);
-            float pillH = 36f * s;
-            float pillX = (viewW - pillW) * 0.5f;
-            float pillY = pad;
-            var pillRect = new RectangleF(pillX, pillY, pillW, pillH);
-
-            DrawGlassPanel(pillRect, 0.055f, 0.085f, 0.135f, 0.84f, 0.55f, 0.65f, 0.78f, 0.30f);
+            float pillW = Math.Min(viewW - 260f * s, 540f * s);
+            float pillH = 34f * s;
+            var pillRect = new RectangleF((viewW - pillW) * 0.5f, pad, pillW, pillH);
+            DrawGlassPanel(pillRect, 0.05f, 0.08f, 0.13f, 0.82f, 0.55f, 0.65f, 0.78f, 0.28f);
             AddHit(pillRect, HudActionKind.BlockOnly, 0);
 
             int fMain = Math.Max(11, (int)Math.Round(13f * s));
             int fSub = Math.Max(10, (int)Math.Round(11f * s));
-            float cy = pillY + pillH * 0.5f;
+            float cy = pillRect.Y + pillH * 0.5f;
 
-            // 자원 A
-            float x = pillX + 14f * s;
+            float x = pillRect.X + 14f * s;
             FillRect(x, cy - 4f * s, 8f * s, 8f * s, 0.18f, 0.86f, 0.96f, 1f);
-            x += 12f * s;
-            _text.Draw($"A {resA}", x, cy - fMain * 0.55f, fMain, 0.72f, 0.95f, 1.0f, 1f, bold: true, mono: true);
+            _text.Draw($"M {resA}", x + 12f * s, cy - fMain * 0.55f, fMain, 0.72f, 0.95f, 1.0f, 1f, bold: true, mono: true);
 
-            // 자원 B
-            x = pillX + pillW * 0.25f;
+            x = pillRect.X + pillW * 0.21f;
             FillRect(x, cy - 4f * s, 8f * s, 8f * s, 0.20f, 0.90f, 0.58f, 1f);
-            x += 12f * s;
-            _text.Draw($"B {resB}", x, cy - fMain * 0.55f, fMain, 0.66f, 0.98f, 0.78f, 1f, bold: true, mono: true);
+            _text.Draw($"G {resB}", x + 12f * s, cy - fMain * 0.55f, fMain, 0.66f, 0.98f, 0.78f, 1f, bold: true, mono: true);
 
-            // 인구
-            x = pillX + pillW * 0.50f;
-            string popTxt = $"전투 {combat} · 일꾼 {workers}/24 · 총 {totalUnits}/64";
-            _text.Draw(popTxt, x - 12f * s, cy - fSub * 0.55f, fSub, 0.88f, 0.92f, 0.97f, 1f, bold: false);
-
-            // 시간
-            string modePrefix = hud.IsReplay ? "RP " : "";
-            _text.DrawRight($"{modePrefix}{timeText}", pillRect.Right - 14f * s, cy - fMain * 0.55f, fMain, 0.85f, 0.90f, 0.96f, 0.95f, bold: true, mono: true);
+            _text.Draw($"{raceTag} · 병력 {combat} · 일꾼 {workers} · {totalUnits}/{PlaytestRtsSystem.MaxUnitsPerPlayer}", pillRect.X + pillW * 0.40f, cy - fSub * 0.55f, fSub, 0.88f, 0.92f, 0.97f, 1f);
+            _text.DrawRight($"{(hud.IsReplay ? "RP " : "")}{timeText}", pillRect.Right - 14f * s, cy - fMain * 0.55f, fMain, 0.85f, 0.90f, 0.96f, 0.95f, bold: true, mono: true);
 
             // 우상단 [F12] 메뉴 버튼
-            float menuW = 104f * s;
-            float menuH = 34f * s;
+            float menuW = 104f * s, menuH = 34f * s;
             var menuRect = new RectangleF(viewW - pad - menuW, pad, menuW, menuH);
-            bool menuHover = menuRect.Contains(hud.MousePos.X, hud.MousePos.Y);
-            DrawButton(menuRect, "F12", "메뉴", null, hud.SessionPopupOpen, false, !hud.SyncOk, menuHover, s);
-            // SYNC 상태 점
-            float dotR = hud.SyncOk ? 0.28f : 0.96f;
-            float dotG = hud.SyncOk ? 0.88f : 0.30f;
-            float dotB = hud.SyncOk ? 0.50f : 0.30f;
-            FillRect(menuRect.Right - 11f * s, menuRect.Y + menuH * 0.5f - 3.5f * s, 7f * s, 7f * s, dotR, dotG, dotB, 1f);
+            DrawButton(menuRect, "F12", "메뉴", null, hud.SessionPopupOpen, false, !hud.SyncOk, menuRect.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+            FillRect(menuRect.Right - 11f * s, menuRect.Y + menuH * 0.5f - 3.5f * s, 7f * s, 7f * s, hud.SyncOk ? 0.28f : 0.96f, hud.SyncOk ? 0.88f : 0.30f, hud.SyncOk ? 0.50f : 0.30f, 1f);
             AddHit(menuRect, HudActionKind.ToggleSessionPopup, 0);
 
-            // 배속 / 정지 / FF 활성 시 메뉴 왼쪽에 미니 상태 배지
             if (hud.IsPaused || hud.SpeedMultiplier > 1 || hud.ShowFlowField || hud.IsReplay)
             {
-                string tag = "";
-                if (hud.IsReplay) tag += "REPLAY ";
-                if (hud.IsPaused) tag += "일시정지 ";
-                if (hud.SpeedMultiplier > 1) tag += $"{hud.SpeedMultiplier}x ";
-                if (hud.ShowFlowField) tag += "FF";
-                tag = tag.Trim();
-                float bw = Math.Max(54f * s, _text.Measure(tag, fSub, bold: true, mono: true).Width + 16f * s);
+                string tag = $"{(hud.IsReplay ? "REPLAY " : "")}{(hud.IsPaused ? "일시정지 " : "")}{(hud.SpeedMultiplier > 1 ? hud.SpeedMultiplier + "x " : "")}{(hud.ShowFlowField ? "FF" : "")}".Trim();
+                float bw = Math.Max(52f * s, _text.Measure(tag, fSub, bold: true, mono: true).Width + 16f * s);
                 var bRect = new RectangleF(menuRect.X - bw - 8f * s, pad, bw, menuH);
                 DrawGlassPanel(bRect, 0.24f, 0.16f, 0.05f, 0.86f, 0.98f, 0.74f, 0.18f, 0.75f);
                 _text.DrawCentered(tag, bRect.X + bRect.Width * 0.5f, bRect.Y + bRect.Height * 0.5f, fSub, 1f, 0.88f, 0.45f, 1f, bold: true, mono: true);
@@ -327,9 +371,8 @@ namespace LockstepKit.Playtest.Rendering
         private void DrawBanner(int viewW, string text, float s, float pad)
         {
             int f = Math.Max(12, (int)Math.Round(14f * s));
-            float bw = Math.Min(viewW - 40f, Math.Max(340f * s, _text.Measure(text, f, bold: true).Width + 36f * s));
-            float bh = 36f * s;
-            var r = new RectangleF((viewW - bw) * 0.5f, pad + 44f * s, bw, bh);
+            float bw = Math.Min(viewW - 40f, Math.Max(320f * s, _text.Measure(text, f, bold: true).Width + 36f * s));
+            var r = new RectangleF((viewW - bw) * 0.5f, pad + 42f * s, bw, 34f * s);
             DrawGlassPanel(r, 0.12f, 0.16f, 0.25f, 0.90f, 0.98f, 0.80f, 0.22f, 0.85f);
             _text.DrawCentered(text, r.X + r.Width * 0.5f, r.Y + r.Height * 0.5f, f, 1.0f, 0.88f, 0.32f, 1f, bold: true);
         }
@@ -337,89 +380,60 @@ namespace LockstepKit.Playtest.Rendering
         private void DrawToast(float x, float y, string text, float s)
         {
             int f = Math.Max(11, (int)Math.Round(12f * s));
-            float tw = Math.Max(160f * s, _text.Measure(text, f, bold: true).Width + 24f * s);
-            float th = 28f * s;
-            var r = new RectangleF(x, y, tw, th);
-            DrawGlassPanel(r, 0.09f, 0.14f, 0.22f, 0.86f, 0.30f, 0.74f, 0.96f, 0.65f);
-            _text.Draw(text, r.X + 10f * s, r.Y + (th - f) * 0.5f - 1f, f, 0.86f, 0.95f, 1f, 1f, bold: true);
+            float tw = Math.Max(150f * s, _text.Measure(text, f, bold: true).Width + 22f * s);
+            var r = new RectangleF(x, y, tw, 26f * s);
+            DrawGlassPanel(r, 0.08f, 0.13f, 0.21f, 0.86f, 0.30f, 0.74f, 0.96f, 0.65f);
+            _text.Draw(text, r.X + 10f * s, r.Y + (r.Height - f) * 0.5f - 1f, f, 0.86f, 0.95f, 1f, 1f, bold: true);
         }
 
         #endregion
 
-        #region ② 좌하단 전술 허브 (미니맵 + 병종/편대)
+        #region ② 좌하단 미니맵 + 1줄 4버튼
 
-        private void DrawLeftTacticalHub(
-            int viewH,
-            PlaytestRtsSystem rts,
-            HashSet<int> selectedIds,
-            GlHudState hud,
-            float camX,
-            float camZ,
-            float camDist,
-            float s,
-            float pad)
+        private void DrawLeftMinimapHub(int viewH, PlaytestRtsSystem rts, HashSet<int> selectedIds, GlHudState hud, float camX, float camZ, float camDist, float s, float pad)
         {
-            float hubW = (float)Math.Round(256f * s);
-            float mapH = (float)Math.Round(148f * s);
-            float row1H = (float)Math.Round(42f * s);
-            float row2H = (float)Math.Round(34f * s);
+            float hubW = (float)Math.Round(244f * s);
+            float mapH = (float)Math.Round(144f * s);
+            float rowH = (float)Math.Round(38f * s);
             float gap = (float)Math.Round(5f * s);
-            float innerPad = (float)Math.Round(8f * s);
-            float hubH = innerPad * 2 + mapH + gap + row1H + gap + row2H;
+            float ip = (float)Math.Round(7f * s);
+            float hubH = ip * 2 + mapH + gap + rowH;
 
-            var hubRect = new RectangleF(pad, viewH - pad - hubH, hubW, hubH);
-            DrawGlassPanel(hubRect, 0.055f, 0.085f, 0.135f, 0.84f, 0.55f, 0.65f, 0.78f, 0.30f);
-            AddHit(hubRect, HudActionKind.BlockOnly, 0);
+            var hubR = new RectangleF(pad, viewH - pad - hubH, hubW, hubH);
+            DrawGlassPanel(hubR, 0.05f, 0.08f, 0.13f, 0.82f, 0.55f, 0.65f, 0.78f, 0.28f);
+            AddHit(hubR, HudActionKind.BlockOnly, 0);
 
-            // 미니맵
-            _minimapRect = new RectangleF(hubRect.X + innerPad, hubRect.Y + innerPad, hubW - innerPad * 2, mapH);
+            _minimapRect = new RectangleF(hubR.X + ip, hubR.Y + ip, hubW - ip * 2, mapH);
             DrawMinimap(_minimapRect, rts, selectedIds, hud.ControlledPlayerId, camX, camZ, camDist);
             AddHit(_minimapRect, HudActionKind.Minimap, 0);
 
             int me = hud.ControlledPlayerId;
-            int cntInf = rts.CountUnitsOfKind(me, UnitKind.Infantry);
-            int cntRng = rts.CountUnitsOfKind(me, UnitKind.Ranger);
-            int cntHvy = rts.CountUnitsOfKind(me, UnitKind.Heavy);
-            int cntAll = cntInf + cntRng + cntHvy;
-
-            float bx0 = hubRect.X + innerPad;
-            float bw = (hubW - innerPad * 2 - gap * 3) / 4f;
-            float row1Y = _minimapRect.Bottom + gap;
-
-            string[] rKeys = { "`", "1", "2", "3" };
-            string[] rNames = { "전체", "보병", "원거리", "전차" };
-            string[] rCnts = { cntAll.ToString(), cntInf.ToString(), cntRng.ToString(), cntHvy.ToString() };
-            for (int i = 0; i < 4; i++)
+            int cFront = 0, cRange = 0, cAir = 0;
+            for (int i = 0; i < rts.Units.Count; i++)
             {
-                var r = new RectangleF(bx0 + i * (bw + gap), row1Y, bw, row1H);
-                bool hover = r.Contains(hud.MousePos.X, hud.MousePos.Y);
-                DrawCompactSlotButton(r, rKeys[i], rNames[i], rCnts[i], false, hover, s);
-                AddHit(r, HudActionKind.SelectBucket, i);
+                var u = rts.Units[i];
+                if (u.OwnerId != me || u.Hp <= 0 || !PlaytestRtsSystem.IsCombatUnit(u.Kind)) continue;
+                var role = StarCraftSpecs.GetSpec(u.Kind).Role;
+                if (role == RoleBucket.Frontline) cFront++;
+                else if (role == RoleBucket.Ranged) cRange++;
+                else cAir++;
             }
+            string[] keys = { "`", "1", "2", "3" };
+            string[] names = { $"전체 {cFront + cRange + cAir}", $"전열 {cFront}", $"화력 {cRange}", $"공중 {cAir}" };
 
-            // 2행: 대칭형 사용자 편대 4슬롯 (4, 5, 6, 7) + 우상단 '+' 등록 버튼
-            float row2Y = row1Y + row1H + gap;
+            float bw = (hubW - ip * 2 - gap * 3) / 4f;
+            float by = _minimapRect.Bottom + gap;
             for (int i = 0; i < 4; i++)
             {
-                var r = new RectangleF(bx0 + i * (bw + gap), row2Y, bw, row2H);
-                bool hover = r.Contains(hud.MousePos.X, hud.MousePos.Y);
-                bool has = hud.HasGroup[i];
-                DrawCompactSlotButton(r, (4 + i).ToString(), $"편대{i + 1}", null, has, hover, s);
-                AddHit(r, HudActionKind.SelectGroup, i);
-
-                float plusSz = (float)Math.Round(14f * s);
-                var plusR = new RectangleF(r.Right - plusSz - 2f, r.Y + 2f, plusSz, plusSz);
-                bool pHover = plusR.Contains(hud.MousePos.X, hud.MousePos.Y);
-                FillRect(plusR.X, plusR.Y, plusR.Width, plusR.Height, pHover ? 0.14f : 0.04f, pHover ? 0.55f : 0.08f, pHover ? 0.85f : 0.15f, 0.92f);
-                _text.DrawCentered("+", plusR.X + plusR.Width * 0.5f, plusR.Y + plusR.Height * 0.5f, Math.Max(9, (int)Math.Round(10f * s)), 0.72f, 0.92f, 1f, 1f, bold: true, mono: true);
-                AddHit(plusR, HudActionKind.SaveGroup, i);
+                var r = new RectangleF(hubR.X + ip + i * (bw + gap), by, bw, rowH);
+                DrawCompactSlot(r, keys[i], names[i], false, r.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+                AddHit(r, HudActionKind.SelectBucket, i);
             }
         }
 
         private void DrawMinimap(RectangleF rect, PlaytestRtsSystem rts, HashSet<int> selectedIds, int myPlayerId, float camX, float camZ, float camDist)
         {
             FillRect(rect.X, rect.Y, rect.Width, rect.Height, 0.03f, 0.06f, 0.10f, 0.96f);
-
             if (_minimapTerrainTex != 0)
             {
                 GlNative.glEnable(GlNative.GL_TEXTURE_2D);
@@ -439,20 +453,16 @@ namespace LockstepKit.Playtest.Rendering
             float invW = 1f / PlaytestRtsSystem.MapWidthMm;
             float invH = 1f / PlaytestRtsSystem.MapHeightMm;
 
-            // 자원 노드
             for (int i = 0; i < rts.ResourceNodes.Count; i++)
             {
                 var n = rts.ResourceNodes[i];
                 if (n.Remaining <= 0) continue;
                 float mx = rect.X + n.Xmm * invW * rect.Width;
                 float my = rect.Y + n.Ymm * invH * rect.Height;
-                if (n.Type == ResourceType.TypeB)
-                    FillRect(mx - 1.5f, my - 1.5f, 3f, 3f, 0.22f, 0.92f, 0.56f, 0.95f);
-                else
-                    FillRect(mx - 1.5f, my - 1.5f, 3f, 3f, 0.20f, 0.85f, 0.98f, 0.95f);
+                if (n.Type == ResourceType.TypeB) FillRect(mx - 1.5f, my - 1.5f, 3f, 3f, 0.22f, 0.92f, 0.56f, 0.95f);
+                else FillRect(mx - 1.5f, my - 1.5f, 3f, 3f, 0.20f, 0.85f, 0.98f, 0.95f);
             }
 
-            // 집결지 표시
             var auto = rts.GetPlayerAuto(myPlayerId);
             if (auto.HasRally)
             {
@@ -460,55 +470,49 @@ namespace LockstepKit.Playtest.Rendering
                 float ry = rect.Y + auto.RallyYmm * invH * rect.Height;
                 DrawRectOutline(rx - 3.5f, ry - 3.5f, 7f, 7f, 0.25f, 0.82f, 1.0f, 0.95f, 1.5f);
             }
+            for (int i = 0; i < auto.PlannedBuilds.Count; i++)
+            {
+                float px = rect.X + auto.PlannedBuilds[i].Xmm * invW * rect.Width;
+                float py = rect.Y + auto.PlannedBuilds[i].Ymm * invH * rect.Height;
+                DrawRectOutline(px - 3f, py - 3f, 6f, 6f, 0.35f, 0.90f, 1f, 0.95f, 1.2f);
+            }
 
-            // 유닛 & 건물
             for (int i = 0; i < rts.Units.Count; i++)
             {
                 var u = rts.Units[i];
                 if (u.Hp <= 0) continue;
                 float mx = rect.X + u.Xmm * invW * rect.Width;
                 float my = rect.Y + u.Ymm * invH * rect.Height;
-                bool isBldg = PlaytestRtsSystem.IsBuilding(u.Kind);
-                float sz = isBldg ? 5f : 3f;
-
+                float sz = PlaytestRtsSystem.IsBuilding(u.Kind) ? 5f : 3f;
                 if (u.OwnerId == myPlayerId)
                 {
-                    if (selectedIds != null && selectedIds.Contains(u.Id))
-                        FillRect(mx - sz * 0.5f, my - sz * 0.5f, sz, sz, 0.32f, 0.98f, 0.52f, 1f);
-                    else if (u.Kind == UnitKind.Worker)
-                        FillRect(mx - 1.2f, my - 1.2f, 2.4f, 2.4f, 0.98f, 0.82f, 0.22f, 0.95f);
+                    if (selectedIds != null && selectedIds.Contains(u.Id)) FillRect(mx - sz * 0.5f, my - sz * 0.5f, sz, sz, 0.32f, 0.98f, 0.52f, 1f);
+                    else if (u.Kind == UnitKind.Worker) FillRect(mx - 1.2f, my - 1.2f, 2.4f, 2.4f, 0.98f, 0.82f, 0.22f, 0.95f);
                     else
-                        FillRect(mx - sz * 0.5f, my - sz * 0.5f, sz, sz, 0.28f, 0.68f, 1.0f, 0.98f);
+                    {
+                        OpenGlViewport.GetPlayerRgb(u.OwnerId, out float pr, out float pg, out float pb);
+                        FillRect(mx - sz * 0.5f, my - sz * 0.5f, sz, sz, pr, pg, pb, 0.98f);
+                    }
                 }
                 else
                 {
-                    FillRect(mx - sz * 0.5f, my - sz * 0.5f, sz, sz, 0.96f, 0.30f, 0.30f, 0.95f);
+                    OpenGlViewport.GetPlayerRgb(u.OwnerId, out float pr, out float pg, out float pb);
+                    FillRect(mx - sz * 0.5f, my - sz * 0.5f, sz, sz, pr, pg, pb, 0.95f);
                 }
             }
 
-            // 현재 카메라 시야 박스
-            float viewSpanX = Clamp(camDist * 0.95f / TerrainMap.Width, 0.08f, 0.96f) * rect.Width;
-            float viewSpanY = Clamp(camDist * 0.72f / TerrainMap.Height, 0.08f, 0.96f) * rect.Height;
+            float vsX = Clamp(camDist * 0.95f / TerrainMap.Width, 0.08f, 0.96f) * rect.Width;
+            float vsY = Clamp(camDist * 0.72f / TerrainMap.Height, 0.08f, 0.96f) * rect.Height;
             float cx = rect.X + (camX / TerrainMap.Width) * rect.Width;
             float cy = rect.Y + (camZ / TerrainMap.Height) * rect.Height;
-            DrawRectOutline(
-                Clamp(cx - viewSpanX * 0.5f, rect.X, rect.Right - viewSpanX),
-                Clamp(cy - viewSpanY * 0.5f, rect.Y, rect.Bottom - viewSpanY),
-                viewSpanX, viewSpanY, 1f, 1f, 1f, 0.72f, 1.2f);
-
+            DrawRectOutline(Clamp(cx - vsX * 0.5f, rect.X, rect.Right - vsX), Clamp(cy - vsY * 0.5f, rect.Y, rect.Bottom - vsY), vsX, vsY, 1f, 1f, 1f, 0.72f, 1.2f);
             DrawRectOutline(rect.X, rect.Y, rect.Width, rect.Height, 0.45f, 0.56f, 0.68f, 0.55f, 1f);
         }
 
         private void RebuildMinimapTerrainTexture(TerrainMap terrain)
         {
             _cachedMiniTerrainRev = terrain.Revision;
-            if (_minimapTerrainTex != 0)
-            {
-                _texTmp[0] = _minimapTerrainTex;
-                GlNative.glDeleteTextures(1, _texTmp);
-                _minimapTerrainTex = 0;
-            }
-
+            if (_minimapTerrainTex != 0) { _texTmp[0] = _minimapTerrainTex; GlNative.glDeleteTextures(1, _texTmp); _minimapTerrainTex = 0; }
             const int mw = 128, mh = 128;
             byte[] rgba = new byte[mw * mh * 4];
             for (int y = 0; y < mh; y++)
@@ -526,15 +530,10 @@ namespace LockstepKit.Playtest.Rendering
                     else if (h >= 2) { r = 56; g = 68; b = 82; }
                     else if (tile == TileTerrain.Ramp) { r = 68; g = 74; b = 68; }
                     else { r = 26; g = 42; b = 52; }
-
                     int off = (y * mw + x) * 4;
-                    rgba[off + 0] = b;
-                    rgba[off + 1] = g;
-                    rgba[off + 2] = r;
-                    rgba[off + 3] = 255;
+                    rgba[off] = b; rgba[off + 1] = g; rgba[off + 2] = r; rgba[off + 3] = 255;
                 }
             }
-
             GCHandle handle = GCHandle.Alloc(rgba, GCHandleType.Pinned);
             try
             {
@@ -549,429 +548,263 @@ namespace LockstepKit.Playtest.Rendering
                 GlNative.glTexImage2D(GlNative.GL_TEXTURE_2D, 0, (int)GlNative.GL_RGBA, mw, mh, 0, GlNative.GL_BGRA_EXT, GlNative.GL_UNSIGNED_BYTE, handle.AddrOfPinnedObject());
                 GlNative.glBindTexture(GlNative.GL_TEXTURE_2D, 0);
             }
-            finally
-            {
-                handle.Free();
-            }
+            finally { handle.Free(); }
         }
 
         #endregion
 
-        #region ③ 하단 중앙 통합 커맨드 덱 (4탭 + 건물 인스펙터)
+        #region ③ 하단 중앙 영구 고정 1줄 전투 바 + 1줄 팝오버 (건설/연구/건물)
 
-        private void DrawCentralCommandDeck(
-            int viewW,
-            int viewH,
-            PlaytestRtsSystem rts,
-            HashSet<int> selectedIds,
-            GlHudState hud,
-            float s,
-            float pad)
+        private void DrawBottomCombatBar(int viewW, int viewH, PlaytestRtsSystem rts, GlHudState hud, float s, float pad)
         {
-            float maxDeckW = viewW - (256f * s + 256f * s + pad * 4f + 16f);
-            float deckW = Clamp(560f * s, 430f, Math.Max(430f, maxDeckW));
-            float innerPad = (float)Math.Round(8f * s);
+            float ip = (float)Math.Round(7f * s);
             float gap = (float)Math.Round(5f * s);
-            float tabH = (float)Math.Round(28f * s);
-            float subH = (float)Math.Round(22f * s);
-            float cellH = (float)Math.Round(39f * s);
-            float deckH = innerPad * 2 + tabH + gap + subH + gap + cellH * 3 + gap * 2;
+            float btnW = (float)Math.Round(86f * s);
+            float bldBtnW = (float)Math.Round(92f * s);
+            float btnH = (float)Math.Round(42f * s);
+            float sepW = (float)Math.Round(10f * s);
 
-            var deckRect = new RectangleF((viewW - deckW) * 0.5f, viewH - pad - deckH, deckW, deckH);
+            float barW = ip * 2 + btnW * 6 + gap * 5 + sepW + bldBtnW;
+            float barH = ip * 2 + btnH;
+            var barR = new RectangleF((viewW - barW) * 0.5f, viewH - pad - barH, barW, barH);
 
-            // 탭별 시그니처 포인트 테두리 컬러
-            float br, bg, bb;
-            switch (hud.CentralTab)
+            DrawGlassPanel(barR, 0.05f, 0.08f, 0.13f, 0.85f, 0.26f, 0.72f, 0.96f, 0.52f);
+            AddHit(barR, HudActionKind.BlockOnly, 0);
+
+            string[] labels = { "이동", "공격", "산개", "사수", "후퇴", "특수" };
+            string[] subs = { "위치클릭", "땅·적 통합", "광역회피", "정지·고정", "본진이탈", "기믹·회복" };
+            bool[] actives = { hud.TargetMode == HudTargetMode.Move, hud.TargetMode == HudTargetMode.Attack, false, false, false, false };
+
+            float x = barR.X + ip;
+            float y = barR.Y + ip;
+            for (int i = 0; i < 6; i++)
             {
-                case HudCentralTab.Prod: br = 0.22f; bg = 0.85f; bb = 0.58f; break;
-                case HudCentralTab.Build: br = 0.98f; bg = 0.72f; bb = 0.18f; break;
-                case HudCentralTab.Research: br = 0.75f; bg = 0.52f; bb = 0.98f; break;
-                case HudCentralTab.Building: br = 0.96f; bg = 0.44f; bb = 0.72f; break;
-                default: br = 0.24f; bg = 0.74f; bb = 0.98f; break;
-            }
-            DrawGlassPanel(deckRect, 0.055f, 0.085f, 0.135f, 0.86f, br, bg, bb, 0.65f);
-            AddHit(deckRect, HudActionKind.BlockOnly, 0);
-
-            // 1) 상단 4개 통합 탭 스트립
-            float x0 = deckRect.X + innerPad;
-            float contentW = deckW - innerPad * 2;
-            float tabW = (contentW - gap * 3) / 4f;
-            float tabY = deckRect.Y + innerPad;
-
-            HudCentralTab[] tabs = { HudCentralTab.Combat, HudCentralTab.Prod, HudCentralTab.Build, HudCentralTab.Research };
-            string[] tabLabels = { "전투 명령", "생산 · 채집", "건설", "연구" };
-            for (int i = 0; i < 4; i++)
-            {
-                var tr = new RectangleF(x0 + i * (tabW + gap), tabY, tabW, tabH);
-                bool active = hud.CentralTab == tabs[i];
-                bool hover = tr.Contains(hud.MousePos.X, hud.MousePos.Y);
-                DrawTabPill(tr, hud.GetTabKey(tabs[i]), tabLabels[i], tabs[i], active, hover, s);
-                AddHit(tr, HudActionKind.SwitchTab, (int)tabs[i]);
+                var r = new RectangleF(x, y, btnW, btnH);
+                DrawButton(r, hud.CombatKey(i), labels[i], subs[i], actives[i], false, false, r.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+                AddHit(r, HudActionKind.CombatCmd, i);
+                x += btnW + gap;
             }
 
-            float subY = tabY + tabH + gap;
-            var subRect = new RectangleF(x0, subY, contentW, subH);
-            float gridY = subY + subH + gap;
-            float cellW = (contentW - gap * 3) / 4f;
+            // 구분선 + [B] 건설 버튼
+            FillRect(x + 2f, y + 6f * s, 1.5f, btnH - 12f * s, 0.45f, 0.55f, 0.68f, 0.45f);
+            x += sepW;
+            var bR = new RectangleF(x, y, bldBtnW, btnH);
+            DrawButton(bR, "B", "건설", "1줄 펼침", false, false, hud.PopRow == HudPopRow.Build, bR.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+            AddHit(bR, HudActionKind.TogglePopRow, (int)HudPopRow.Build);
 
-            if (hud.CentralTab == HudCentralTab.Building)
+            // 필요할 때만 하단 전투 바 위를 살짝 겹쳐서(오버랩) 띄우는 활성 팝오버 (건설 / 연구 / 건물 인스펙터)
+            if (hud.PopRow != HudPopRow.None)
             {
-                DrawBuildingInspectorDeck(subRect, x0, gridY, cellW, cellH, gap, rts, hud, s);
-            }
-            else if (hud.CentralTab == HudCentralTab.Combat)
-            {
-                DrawCombatDeck(subRect, x0, gridY, cellW, cellH, gap, rts, selectedIds, hud, s);
-            }
-            else if (hud.CentralTab == HudCentralTab.Prod)
-            {
-                DrawProdDeck(subRect, x0, gridY, cellW, cellH, gap, rts, hud, s);
-            }
-            else if (hud.CentralTab == HudCentralTab.Build)
-            {
-                DrawBuildDeck(subRect, x0, gridY, cellW, cellH, gap, rts, hud, s);
-            }
-            else if (hud.CentralTab == HudCentralTab.Research)
-            {
-                DrawResearchDeck(subRect, x0, gridY, cellW, cellH, gap, rts, hud, s);
+                // 아래 전투 바를 어둡게 눌러 현재 입력 포커스가 위 팝오버에 있음을 명확히 표시
+                FillRect(barR.X, barR.Y, barR.Width, barR.Height, 0.02f, 0.04f, 0.08f, 0.58f);
+                DrawContextualPopRow(viewW, barR.Y + 20f * s, rts, hud, s);
             }
         }
 
-        private void DrawCombatDeck(RectangleF subRect, float x0, float gridY, float cellW, float cellH, float gap, PlaytestRtsSystem rts, HashSet<int> selectedIds, GlHudState hud, float s)
+        private void DrawElevatedPopPanel(RectangleF r, float bgR, float bgG, float bgB, float brR, float brG, float brB, float s)
         {
-            int me = hud.ControlledPlayerId;
-            int fSub = Math.Max(10, (int)Math.Round(11f * s));
+            // 아래 전투 바 위로 떨어지는 입체 드롭 섀도우 (겹침·포커스 강조)
+            FillRect(r.X - 4f * s, r.Y + 4f * s, r.Width + 8f * s, r.Height + 7f * s, 0.01f, 0.02f, 0.04f, 0.45f);
+            FillRect(r.X - 1f * s, r.Y + 2f * s, r.Width + 2f * s, r.Height + 4f * s, 0.00f, 0.01f, 0.02f, 0.68f);
 
-            // 좌측: Tab + 동적 병종 필터 칩
-            float cx = subRect.X;
-            DrawKeycap(cx, subRect.Y + 3f, "Tab", s);
-            cx += 30f * s;
-
-            UnitKind[] combatKinds = { UnitKind.Infantry, UnitKind.Ranger, UnitKind.Heavy };
-            string[] kindNames = { "보병", "원거리", "전차" };
-            for (int i = 0; i < combatKinds.Length; i++)
-            {
-                int cnt = rts.CountUnitsOfKind(me, combatKinds[i]);
-                if (cnt <= 0) continue;
-                string txt = $"{kindNames[i]} {cnt}";
-                float cw = _text.Measure(txt, fSub, bold: true).Width + 14f * s;
-                var cr = new RectangleF(cx, subRect.Y + 1f, cw, subRect.Height - 2f);
-                bool hover = cr.Contains(hud.MousePos.X, hud.MousePos.Y);
-                FillRect(cr.X, cr.Y, cr.Width, cr.Height, hover ? 0.16f : 0.10f, hover ? 0.30f : 0.16f, hover ? 0.45f : 0.25f, 0.9f);
-                DrawRectOutline(cr.X, cr.Y, cr.Width, cr.Height, 0.30f, 0.65f, 0.92f, 0.55f, 1f);
-                _text.DrawCentered(txt, cr.X + cr.Width * 0.5f, cr.Y + cr.Height * 0.5f, fSub, 0.85f, 0.95f, 1f, 1f, bold: true);
-                AddHit(cr, HudActionKind.FilterUnitKind, (int)combatKinds[i]);
-                cx += cw + 4f * s;
-            }
-
-            // 우측: 교전 태세 + 예약 모드 칩
-            string stanceTxt = hud.CurrentStance == UnitStance.Aggressive ? "태세:공격" : (hud.CurrentStance == UnitStance.Defensive ? "태세:방어" : "태세:비공격");
-            float stW = _text.Measure(stanceTxt, fSub, bold: true).Width + 14f * s;
-            var stR = new RectangleF(subRect.Right - stW, subRect.Y + 1f, stW, subRect.Height - 2f);
-            FillRect(stR.X, stR.Y, stR.Width, stR.Height, 0.08f, 0.18f, 0.22f, 0.9f);
-            DrawRectOutline(stR.X, stR.Y, stR.Width, stR.Height, 0.28f, 0.80f, 0.58f, 0.55f, 1f);
-            _text.DrawCentered(stanceTxt, stR.X + stR.Width * 0.5f, stR.Y + stR.Height * 0.5f, fSub, 0.68f, 0.98f, 0.78f, 1f, bold: true);
-            AddHit(stR, HudActionKind.CycleStance, 0);
-
-            string[] labels =
-            {
-                "이동", "공격이동", "집중공격", "순찰",
-                "위치사수", "정지", "후퇴", hud.FormationSpread ? "대형:산개" : "대형:전열",
-                "긴급회복", "산개전개", "전열정렬", "태세전환"
-            };
-            string[] subs =
-            {
-                "위치 클릭", "이동+교전", "적 지정", "왕복 경계",
-                "고정 사격", "명령 중단", "본진 이탈", "산개↔전열",
-                "40A 회복", "방사 분산", "진형 정렬", stanceTxt
-            };
-            bool[] actives =
-            {
-                hud.TargetMode == HudTargetMode.Move,
-                hud.TargetMode == HudTargetMode.AttackMove,
-                hud.TargetMode == HudTargetMode.Attack,
-                hud.TargetMode == HudTargetMode.Patrol,
-                false, false, false, false,
-                false, false, false, false
-            };
-
-            for (int i = 0; i < 12; i++)
-            {
-                int r = i / 4, c = i % 4;
-                var rect = new RectangleF(x0 + c * (cellW + gap), gridY + r * (cellH + gap), cellW, cellH);
-                bool hover = rect.Contains(hud.MousePos.X, hud.MousePos.Y);
-                DrawButton(rect, hud.GetGridKey(i), labels[i], subs[i], actives[i], false, false, hover, s);
-                AddHit(rect, HudActionKind.DeckCell, i);
-            }
+            // 불투명도 높은 활성 카드 패널 + 선명한 2px 테두리 + 상단 3px 강조 바
+            FillRect(r.X, r.Y, r.Width, r.Height, bgR, bgG, bgB, 0.96f);
+            FillRect(r.X, r.Y, r.Width, 3f * s, brR, brG, brB, 0.98f);
+            DrawRectOutline(r.X, r.Y, r.Width, r.Height, brR, brG, brB, 0.92f, 1.8f);
+            AddHit(r, HudActionKind.BlockOnly, 0);
         }
 
-        private void DrawProdDeck(RectangleF subRect, float x0, float gridY, float cellW, float cellH, float gap, PlaytestRtsSystem rts, GlHudState hud, float s)
+        private void DrawPopEscButton(RectangleF r, GlHudState hud, float s)
         {
-            var auto = rts.GetPlayerAuto(hud.ControlledPlayerId);
-            int fSub = Math.Max(10, (int)Math.Round(11f * s));
-
-            float cx = subRect.X;
-            DrawKeycap(cx, subRect.Y + 3f, "Tab", s);
-            cx += 30f * s;
-            string[] presets = { "균형", "보병돌격", "기갑화력" };
-            for (int i = 0; i < presets.Length; i++)
-            {
-                float pw = _text.Measure(presets[i], fSub, bold: true).Width + 14f * s;
-                var pr = new RectangleF(cx, subRect.Y + 1f, pw, subRect.Height - 2f);
-                FillRect(pr.X, pr.Y, pr.Width, pr.Height, 0.10f, 0.18f, 0.24f, 0.9f);
-                DrawRectOutline(pr.X, pr.Y, pr.Width, pr.Height, 0.28f, 0.78f, 0.56f, 0.55f, 1f);
-                _text.DrawCentered(presets[i], pr.X + pr.Width * 0.5f, pr.Y + pr.Height * 0.5f, fSub, 0.78f, 0.96f, 0.88f, 1f, bold: true);
-                AddHit(pr, HudActionKind.ApplyProdPreset, i);
-                cx += pw + 4f * s;
-            }
-            if (hud.AutoReturnEnabled && hud.AutoReturnTimer > 0f)
-                _text.DrawRight($"{(int)Math.Ceiling(hud.AutoReturnTimer)}s 후 전투복귀", subRect.Right, subRect.Y + 4f, fSub, 0.98f, 0.80f, 0.35f, 0.95f, mono: true);
-
-            string[] labels =
-            {
-                "채집:자동", "채집:A집중", "채집:균형", "채집:B집중",
-                $"보병 {(auto.InfantryWeight == 0 ? "OFF" : "x" + auto.InfantryWeight)}",
-                $"원거 {(auto.RangerWeight == 0 ? "OFF" : "x" + auto.RangerWeight)}",
-                $"전차 {(auto.HeavyWeight == 0 ? "OFF" : "x" + auto.HeavyWeight)}",
-                auto.AutoOpsEnabled ? "자동운영:ON" : "자동운영:OFF",
-                auto.AutoWorker ? "일꾼 AUTO" : "일꾼 수동",
-                auto.SaveMode ? "비축:ON" : "비축:OFF",
-                "전선 집결지",
-                auto.AutoJoin ? "주력합류:ON" : "주력합류:OFF"
-            };
-            string[] subs =
-            {
-                "생산비중 연동", "A80 : B20", "A50 : B50", "A25 : B75",
-                "클릭:OFF~x3", "클릭:OFF~x3", "클릭:OFF~x3", "전역 ON/OFF",
-                "거점 자동충원", auto.SaveMode ? "생산 일시정지" : "정상 자동생산",
-                "합류 지점 클릭", "신규유닛 추종"
-            };
-            bool[] toggles =
-            {
-                auto.GatherPolicy == AutoGatherPolicy.Auto,
-                auto.GatherPolicy == AutoGatherPolicy.FocusA,
-                auto.GatherPolicy == AutoGatherPolicy.Balanced,
-                auto.GatherPolicy == AutoGatherPolicy.FocusB,
-                auto.InfantryWeight > 0,
-                auto.RangerWeight > 0,
-                auto.HeavyWeight > 0,
-                auto.AutoOpsEnabled,
-                auto.AutoWorker,
-                false,
-                false,
-                auto.AutoJoin
-            };
-
-            for (int i = 0; i < 12; i++)
-            {
-                int r = i / 4, c = i % 4;
-                var rect = new RectangleF(x0 + c * (cellW + gap), gridY + r * (cellH + gap), cellW, cellH);
-                bool hover = rect.Contains(hud.MousePos.X, hud.MousePos.Y);
-                bool active = (i == 10 && hud.TargetMode == HudTargetMode.Rally);
-                bool warn = (i == 9 && auto.SaveMode);
-                DrawButton(rect, hud.GetGridKey(i), labels[i], subs[i], active, toggles[i], warn, hover, s);
-                AddHit(rect, HudActionKind.DeckCell, i);
-            }
+            bool hov = r.Contains(hud.MousePos.X, hud.MousePos.Y);
+            FillRect(r.X, r.Y, r.Width, r.Height, hov ? 0.24f : 0.13f, hov ? 0.16f : 0.15f, hov ? 0.20f : 0.20f, 0.92f);
+            DrawRectOutline(r.X, r.Y, r.Width, r.Height, hov ? 0.95f : 0.55f, hov ? 0.55f : 0.62f, hov ? 0.60f : 0.72f, hov ? 0.85f : 0.45f, 1f);
+            int f = Math.Max(9, (int)Math.Round(10f * s));
+            _text.DrawCentered("ESC", r.X + r.Width * 0.5f, r.Y + r.Height * 0.36f, f, 0.96f, 0.92f, 0.94f, 1f, bold: true, mono: true);
+            _text.DrawCentered("닫기", r.X + r.Width * 0.5f, r.Y + r.Height * 0.70f, Math.Max(8, (int)Math.Round(9f * s)), 0.72f, 0.78f, 0.86f, 0.92f);
+            AddHit(r, HudActionKind.ClosePopRow, 0);
         }
 
-        private void DrawBuildDeck(RectangleF subRect, float x0, float gridY, float cellW, float cellH, float gap, PlaytestRtsSystem rts, GlHudState hud, float s)
+        private void DrawContextualPopRow(int viewW, float bottomY, PlaytestRtsSystem rts, GlHudState hud, float s)
         {
-            int fSub = Math.Max(10, (int)Math.Round(11f * s));
-            float cx = subRect.X;
-            DrawKeycap(cx, subRect.Y + 3f, "Tab", s);
-            cx += 30f * s;
-            string[] cats = { "전체", "생산", "확장·방어" };
-            for (int i = 0; i < cats.Length; i++)
-            {
-                float cw = _text.Measure(cats[i], fSub, bold: true).Width + 14f * s;
-                var cr = new RectangleF(cx, subRect.Y + 1f, cw, subRect.Height - 2f);
-                bool act = hud.BuildCat == i;
-                FillRect(cr.X, cr.Y, cr.Width, cr.Height, act ? 0.65f : 0.10f, act ? 0.36f : 0.14f, act ? 0.06f : 0.20f, 0.92f);
-                DrawRectOutline(cr.X, cr.Y, cr.Width, cr.Height, 0.96f, 0.72f, 0.20f, act ? 0.95f : 0.38f, 1f);
-                _text.DrawCentered(cats[i], cr.X + cr.Width * 0.5f, cr.Y + cr.Height * 0.5f, fSub, 1f, 0.94f, 0.82f, 1f, bold: true);
-                AddHit(cr, HudActionKind.SetBuildCat, i);
-                cx += cw + 4f * s;
-            }
-            _text.DrawRight("배치 시 일꾼 자동 파견 → 전투 복귀", subRect.Right, subRect.Y + 4f, fSub, 0.98f, 0.84f, 0.48f, 0.92f);
+            float ip = (float)Math.Round(7f * s);
+            float gap = (float)Math.Round(5f * s);
+            float btnH = (float)Math.Round(42f * s);
+            float rowH = ip * 2 + btnH + 2f * s;
+            float escW = (float)Math.Round(38f * s);
+            int fTitle = Math.Max(10, (int)Math.Round(11.5f * s));
+            int fSub = Math.Max(8, (int)Math.Round(9f * s));
 
-            UnitKind?[] kinds = new UnitKind?[12];
-            string[] names = new string[12];
-            string[] costs = new string[12];
-
-            if (hud.BuildCat == 0 || hud.BuildCat == 1)
+            if (hud.PopRow == HudPopRow.Build)
             {
-                kinds[0] = UnitKind.Barracks; names[0] = "병영"; costs[0] = "100A (보병)";
-                kinds[1] = UnitKind.Range;    names[1] = "사격장"; costs[1] = "110A/20B";
-                kinds[2] = UnitKind.Factory;  names[2] = "군수공장"; costs[2] = "110A/60B";
-            }
-            if (hud.BuildCat == 0)
-            {
-                kinds[4] = UnitKind.Base;     names[4] = "멀티 본진"; costs[4] = "280A (확장)";
-                kinds[5] = UnitKind.Turret;   names[5] = "방어 포탑"; costs[5] = "70A/30B";
-            }
-            else if (hud.BuildCat == 2)
-            {
-                kinds[0] = UnitKind.Base;     names[0] = "멀티 본진"; costs[0] = "280A (확장)";
-                kinds[1] = UnitKind.Turret;   names[1] = "방어 포탑"; costs[1] = "70A/30B";
-            }
-            names[11] = "철거 · 취소"; costs[11] = "아군 건물 클릭";
-
-            for (int i = 0; i < 12; i++)
-            {
-                int r = i / 4, c = i % 4;
-                var rect = new RectangleF(x0 + c * (cellW + gap), gridY + r * (cellH + gap), cellW, cellH);
-                if (names[i] == null)
+                var race = rts.GetPlayerRace(hud.ControlledPlayerId);
+                UnitKind?[] kinds = { UnitKind.Barracks, UnitKind.Factory, UnitKind.Starport, UnitKind.Turret, UnitKind.Base, null };
+                string[] names =
                 {
-                    DrawEmptySlot(rect);
-                    continue;
+                    StarCraftSpecs.GetBuildingName(UnitKind.Barracks, race),
+                    StarCraftSpecs.GetBuildingName(UnitKind.Factory, race),
+                    StarCraftSpecs.GetBuildingName(UnitKind.Starport, race),
+                    StarCraftSpecs.GetBuildingName(UnitKind.Turret, race),
+                    StarCraftSpecs.GetBuildingName(UnitKind.Base, race),
+                    "철거"
+                };
+                string[] costs = { "150M", "200M/100G", "150M/100G", "100M", "400M", "취소·해체" };
+                float bw = (float)Math.Round(102f * s);
+                float tagW = (float)Math.Round(54f * s);
+                float totalW = ip * 2 + tagW + bw * 6 + escW + gap * 7;
+                var r = new RectangleF((viewW - totalW) * 0.5f, bottomY - rowH, totalW, rowH);
+                DrawElevatedPopPanel(r, 0.08f, 0.09f, 0.14f, 0.98f, 0.74f, 0.22f, s);
+
+                float btnY = r.Y + ip + 2f * s;
+                FillRect(r.X + ip + 4f, btnY + 6f * s, 6f * s, 6f * s, 0.98f, 0.78f, 0.24f, 1f);
+                _text.Draw("건설", r.X + ip + 14f * s, btnY + 2f * s, fTitle, 1f, 0.84f, 0.34f, 1f, bold: true);
+                _text.Draw("입력 중", r.X + ip + 4f, btnY + 23f * s, fSub, 0.92f, 0.78f, 0.45f, 0.92f);
+
+                float cx = r.X + ip + tagW + gap;
+                for (int i = 0; i < 6; i++)
+                {
+                    var br = new RectangleF(cx, btnY, bw, btnH);
+                    bool act = (i == 5 && hud.TargetMode == HudTargetMode.Demolish) || (kinds[i].HasValue && hud.TargetMode == HudTargetMode.Build && hud.BuildPlacementKind == kinds[i]);
+                    bool canAfford = !kinds[i].HasValue || rts.CanAfford(hud.ControlledPlayerId, kinds[i].Value);
+                    string sub = !canAfford && kinds[i].HasValue ? $"{costs[i]}·예약" : costs[i];
+                    DrawButton(br, hud.PopKey(i), names[i], sub, act, false, false, br.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+                    AddHit(br, HudActionKind.StartBuildKind, kinds[i].HasValue ? (int)kinds[i].Value : -1);
+                    cx += bw + gap;
                 }
-                bool hover = rect.Contains(hud.MousePos.X, hud.MousePos.Y);
-                bool active = (i == 11 && hud.TargetMode == HudTargetMode.Demolish) ||
-                              (kinds[i].HasValue && hud.TargetMode == HudTargetMode.Build && hud.BuildPlacementKind == kinds[i]);
-                bool canAfford = !kinds[i].HasValue || rts.CanAfford(hud.ControlledPlayerId, kinds[i].Value);
-                DrawButton(rect, hud.GetGridKey(i), names[i], costs[i], active, false, !canAfford, hover, s);
-                AddHit(rect, HudActionKind.DeckCell, i);
+                DrawPopEscButton(new RectangleF(cx, btnY, escW, btnH), hud, s);
             }
-        }
-
-        private void DrawResearchDeck(RectangleF subRect, float x0, float gridY, float cellW, float cellH, float gap, PlaytestRtsSystem rts, GlHudState hud, float s)
-        {
-            var auto = rts.GetPlayerAuto(hud.ControlledPlayerId);
-            int fSub = Math.Max(10, (int)Math.Round(11f * s));
-            _text.Draw($"전역 연구 · 클릭/키 즉시 착수 또는 자동 예약 ({auto.ResearchQueue.Count}/3)", subRect.X, subRect.Y + 4f, fSub, 0.84f, 0.70f, 1.0f, 1f, bold: true);
-            if (hud.AutoReturnEnabled && hud.AutoReturnTimer > 0f)
-                _text.DrawRight($"{(int)Math.Ceiling(hud.AutoReturnTimer)}s 후 복귀", subRect.Right, subRect.Y + 4f, fSub, 0.98f, 0.80f, 0.35f, 0.95f, mono: true);
-
-            ResearchKind[] rKinds = { ResearchKind.Weapon, ResearchKind.Armor, ResearchKind.GatherSpeed, ResearchKind.ProductionSpeed };
-            string[] rNames = { "전투 화력", "장갑 강화", "채집 효율", "생산 가속" };
-            string[] rEffs = { "+15%/Lv", "피해-12%", "+18%/Lv", "+18%/Lv" };
-
-            for (int i = 0; i < 12; i++)
+            else if (hud.PopRow == HudPopRow.Research)
             {
-                int r = i / 4, c = i % 4;
-                var rect = new RectangleF(x0 + c * (cellW + gap), gridY + r * (cellH + gap), cellW, cellH);
-                bool hover = rect.Contains(hud.MousePos.X, hud.MousePos.Y);
+                var auto = rts.GetPlayerAuto(hud.ControlledPlayerId);
+                ResearchKind[] rk = { ResearchKind.Weapon, ResearchKind.Armor, ResearchKind.GatherSpeed, ResearchKind.ProductionSpeed };
+                string[] names = { "전투 화력", "장갑 강화", "채집 효율", "생산 가속" };
+                float bw = (float)Math.Round(122f * s);
+                float tagW = (float)Math.Round(54f * s);
+                float totalW = ip * 2 + tagW + bw * 4 + escW + gap * 5;
+                var r = new RectangleF((viewW - totalW) * 0.5f, bottomY - rowH, totalW, rowH);
+                DrawElevatedPopPanel(r, 0.08f, 0.06f, 0.15f, 0.78f, 0.54f, 1.0f, s);
 
-                if (i < 4)
+                float btnY = r.Y + ip + 2f * s;
+                FillRect(r.X + ip + 4f, btnY + 6f * s, 6f * s, 6f * s, 0.80f, 0.58f, 1f, 1f);
+                _text.Draw("연구", r.X + ip + 14f * s, btnY + 2f * s, fTitle, 0.88f, 0.72f, 1f, 1f, bold: true);
+                _text.Draw("입력 중", r.X + ip + 4f, btnY + 23f * s, fSub, 0.78f, 0.66f, 0.94f, 0.92f);
+
+                float cx = r.X + ip + tagW + gap;
+                for (int i = 0; i < 4; i++)
                 {
-                    int lv = auto.GetResearchLevel(rKinds[i]);
-                    bool running = auto.ActiveResearchKind == (int)rKinds[i];
-                    bool queued = auto.ResearchQueue.Contains((int)rKinds[i]);
-                    string lbl = $"{rNames[i]} Lv{lv}/3";
-                    string sub;
-                    if (lv >= 3) sub = "최대 강화 완료";
-                    else
+                    int lv = auto.GetResearchLevel(rk[i]);
+                    bool running = auto.ActiveResearchKind == (int)rk[i];
+                    bool queued = auto.ResearchQueue.Contains((int)rk[i]);
+                    string sub = lv >= 3 ? "MAX" : "";
+                    if (lv < 3)
                     {
-                        PlaytestRtsSystem.GetResearchInfo(rKinds[i], lv + 1, out int cA, out int cB, out _);
-                        sub = $"{cA}A{(cB > 0 ? "/" + cB + "B" : "")} · {rEffs[i]}";
+                        PlaytestRtsSystem.GetResearchInfo(rk[i], lv + 1, out int cA, out int cB, out _);
+                        sub = $"{cA}A{(cB > 0 ? "/" + cB + "B" : "")}";
                     }
-                    DrawButton(rect, hud.GetGridKey(i), lbl, sub, false, queued, running, hover, s);
-                    AddHit(rect, HudActionKind.DeckCell, i);
+                    var br = new RectangleF(cx, btnY, bw, btnH);
+                    DrawButton(br, hud.PopKey(i), $"{names[i]} Lv{lv}", sub, false, queued, running, br.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+                    AddHit(br, HudActionKind.QueueResearch, (int)rk[i]);
+                    cx += bw + gap;
                 }
-                else if (i == 8)
+                DrawPopEscButton(new RectangleF(cx, btnY, escW, btnH), hud, s);
+            }
+            else if (hud.PopRow == HudPopRow.BuildingInspector)
+            {
+                var b = rts.FindUnit(hud.SelectedBuildingId);
+                if (b == null || b.Hp <= 0) return;
+
+                string bName = StarCraftSpecs.GetBuildingName(b.Kind, rts.GetPlayerRace(b.OwnerId));
+                string hpStr = $"{bName}  HP {b.Hp}/{b.MaxHp}{(b.IsUnderConstruction ? $" · 건설 {(b.BuildTotalTicks > 0 ? b.BuildProgress * 100 / b.BuildTotalTicks : 0)}%" : "")}";
+                float infoW = Math.Max(180f * s, _text.Measure(hpStr, fTitle, bold: true).Width + 20f * s);
+                float bw = (float)Math.Round(102f * s);
+                int btnCount = b.IsUnderConstruction ? 2 : 3;
+                float totalW = ip * 2 + infoW + bw * btnCount + escW + gap * (btnCount + 1);
+                var r = new RectangleF((viewW - totalW) * 0.5f, bottomY - rowH, totalW, rowH);
+                DrawElevatedPopPanel(r, 0.10f, 0.06f, 0.13f, 0.96f, 0.46f, 0.74f, s);
+
+                float btnY = r.Y + ip + 2f * s;
+                _text.Draw(hpStr, r.X + ip + 4f, btnY + 5f * s, fTitle, 1f, 0.82f, 0.92f, 1f, bold: true);
+                float barW = infoW - 14f * s;
+                FillRect(r.X + ip + 4f, r.Y + rowH - ip - 7f * s, barW, 5f * s, 0.10f, 0.12f, 0.18f, 0.95f);
+                FillRect(r.X + ip + 4f, r.Y + rowH - ip - 7f * s, barW * Clamp((float)b.Hp / Math.Max(1, b.MaxHp), 0f, 1f), 5f * s, 0.28f, 0.88f, 0.52f, 0.95f);
+
+                float cx = r.X + ip + infoW + gap;
+                if (b.IsUnderConstruction)
                 {
-                    DrawButton(rect, hud.GetGridKey(i), "마지막 취소", "예약 1건 제거", false, false, false, hover, s);
-                    AddHit(rect, HudActionKind.DeckCell, i);
-                }
-                else if (i == 9)
-                {
-                    DrawButton(rect, hud.GetGridKey(i), "예약 비우기", "대기열 초기화", false, false, false, hover, s);
-                    AddHit(rect, HudActionKind.DeckCell, i);
-                }
-                else if (i == 11)
-                {
-                    DrawButton(rect, "Esc", "전투 복귀", "F1 탭 전환", false, false, false, hover, s);
-                    AddHit(rect, HudActionKind.CancelOrReturn, 0);
+                    var b1 = new RectangleF(cx, btnY, bw, btnH);
+                    DrawButton(b1, hud.PopKey(0), "협동 건설", "여유 일꾼 +1", false, false, false, b1.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+                    AddHit(b1, HudActionKind.BuildingAction, 1);
+                    cx += bw + gap;
+                    var b2 = new RectangleF(cx, btnY, bw, btnH);
+                    DrawButton(b2, hud.PopKey(1), "건설 취소", "75% 환급", false, false, true, b2.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+                    AddHit(b2, HudActionKind.BuildingAction, 3);
+                    cx += bw + gap;
                 }
                 else
                 {
-                    DrawEmptySlot(rect);
+                    var b1 = new RectangleF(cx, btnY, bw, btnH);
+                    DrawButton(b1, hud.PopKey(0), "긴급 수리", "30A · +250", false, false, false, b1.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+                    AddHit(b1, HudActionKind.BuildingAction, 0);
+                    cx += bw + gap;
+                    var b2 = new RectangleF(cx, btnY, bw, btnH);
+                    DrawButton(b2, hud.PopKey(1), b.Kind == UnitKind.Turret ? "사격 토글" : "즉시 1기", b.Kind == UnitKind.Turret ? (b.AutoProductionDisabled ? "중지됨" : "가동중") : "수동 추가", false, !b.AutoProductionDisabled && b.Kind == UnitKind.Turret, false, b2.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+                    AddHit(b2, HudActionKind.BuildingAction, 2);
+                    cx += bw + gap;
+                    var b3 = new RectangleF(cx, btnY, bw, btnH);
+                    DrawButton(b3, hud.PopKey(2), "철거", "해체", false, false, true, b3.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+                    AddHit(b3, HudActionKind.BuildingAction, 3);
+                    cx += bw + gap;
                 }
-            }
-        }
-
-        private void DrawBuildingInspectorDeck(RectangleF subRect, float x0, float gridY, float cellW, float cellH, float gap, PlaytestRtsSystem rts, GlHudState hud, float s)
-        {
-            var b = rts.FindUnit(hud.SelectedBuildingId);
-            if (b == null || b.Hp <= 0)
-            {
-                DrawCombatDeck(subRect, x0, gridY, cellW, cellH, gap, rts, null, hud, s);
-                return;
-            }
-
-            int fSub = Math.Max(10, (int)Math.Round(11f * s));
-            string bName = GetBuildingKoreanName(b.Kind);
-            string status = b.IsUnderConstruction
-                ? $"건설 중 {(b.BuildTotalTicks > 0 ? b.BuildProgress * 100 / b.BuildTotalTicks : 0)}%"
-                : (b.AutoProductionDisabled ? "자동 정지" : "정상 가동");
-
-            _text.Draw($"건물: {bName}  HP {b.Hp}/{b.MaxHp}  · {status}", subRect.X, subRect.Y + 3f, fSub, 0.98f, 0.72f, 0.86f, 1f, bold: true);
-
-            // 미니 HP 바
-            float barW = 72f * s;
-            float barX = subRect.Right - barW - 76f * s;
-            float barY = subRect.Y + 7f;
-            FillRect(barX, barY, barW, 7f, 0.08f, 0.12f, 0.18f, 0.95f);
-            float ratio = Clamp((float)b.Hp / Math.Max(1, b.MaxHp), 0f, 1f);
-            FillRect(barX, barY, barW * ratio, 7f, 0.28f, 0.88f, 0.52f, 0.96f);
-
-            var retR = new RectangleF(subRect.Right - 68f * s, subRect.Y + 1f, 68f * s, subRect.Height - 2f);
-            FillRect(retR.X, retR.Y, retR.Width, retR.Height, 0.12f, 0.18f, 0.26f, 0.9f);
-            _text.DrawCentered("Esc 복귀", retR.X + retR.Width * 0.5f, retR.Y + retR.Height * 0.5f, fSub, 0.9f, 0.95f, 1f, 1f, bold: true);
-            AddHit(retR, HudActionKind.CancelOrReturn, 0);
-
-            string[] labels = new string[12];
-            string[] subs = new string[12];
-            bool[] toggles = new bool[12];
-            bool[] warns = new bool[12];
-
-            if (b.IsUnderConstruction)
-            {
-                labels[0] = "협동 건설 파견"; subs[0] = "여유 일꾼 +1";
-                labels[11] = "건설 즉시 취소"; subs[11] = "자원 75% 환급"; warns[11] = true;
-            }
-            else if (b.Kind == UnitKind.Turret)
-            {
-                labels[0] = b.AutoProductionDisabled ? "사격:중지" : "사격:가동"; subs[0] = "교전 ON/OFF"; toggles[0] = !b.AutoProductionDisabled;
-                labels[4] = "긴급 수리"; subs[4] = "30A · HP+250";
-                labels[11] = "포탑 철거"; subs[11] = "즉시 해체"; warns[11] = true;
-            }
-            else
-            {
-                labels[0] = b.AutoProductionDisabled ? "자동생산:OFF" : "자동생산:ON"; subs[0] = "이 건물 토글"; toggles[0] = !b.AutoProductionDisabled;
-                labels[1] = "즉시 1기 생산"; subs[1] = b.Kind == UnitKind.Base ? "일꾼 40A" : "수동 긴급 추가";
-                labels[2] = "집결지 설정"; subs[2] = "합류 지점 클릭";
-                labels[3] = "생산 정책 열기"; subs[3] = "생산·채집 탭";
-                labels[4] = "긴급 수리"; subs[4] = "30A · HP+250";
-                labels[11] = "건물 철거"; subs[11] = "최후본진 불가"; warns[11] = true;
-            }
-
-            for (int i = 0; i < 12; i++)
-            {
-                int r = i / 4, c = i % 4;
-                var rect = new RectangleF(x0 + c * (cellW + gap), gridY + r * (cellH + gap), cellW, cellH);
-                if (labels[i] == null) { DrawEmptySlot(rect); continue; }
-                bool hover = rect.Contains(hud.MousePos.X, hud.MousePos.Y);
-                DrawButton(rect, hud.GetGridKey(i), labels[i], subs[i], false, toggles[i], warns[i], hover, s);
-                AddHit(rect, HudActionKind.DeckCell, i);
+                DrawPopEscButton(new RectangleF(cx, btnY, escW, btnH), hud, s);
             }
         }
 
         #endregion
 
-        #region ④ 우측 동적 진행 모니터 (레이아웃 점프 0% 순서: 경제 → 연구 → 생산 → 건설)
+        #region ④ 우측 동적 진화형 방사 도형 패드 (0 → 점 → 선 → 삼각형 · 꼭짓점 중심↔외곽 조절)
 
-        private void DrawRightProgressMonitor(int viewW, PlaytestRtsSystem rts, GlHudState hud, float s, float pad)
+        private void DrawRightTrianglePanel(int viewW, PlaytestRtsSystem rts, GlHudState hud, float s, float pad)
         {
             int me = hud.ControlledPlayerId;
             var auto = rts.GetPlayerAuto(me);
-            float monW = (float)Math.Round(246f * s);
-            float innerPad = (float)Math.Round(8f * s);
-            float x = viewW - pad - monW;
-            float y = pad + 44f * s;
-            int fTitle = Math.Max(11, (int)Math.Round(12f * s));
-            int fSub = Math.Max(10, (int)Math.Round(11f * s));
+            var race = auto.Race;
+            var roster = StarCraftSpecs.GetRaceCombatUnits(race);
+            int unlockedMask = rts.GetUnlockedCombatMask(me);
+            rts.GetEffectiveMixPct(me, _effMixBuf);
 
-            // 진행 중 건물 묶음 집계
+            // 현재 완공된 생산 건물 기준으로 활성 꼭짓점 슬롯 동적 구성 (0 → 점 → 선 → 삼각형 → N각형!)
+            _radialSlots.Clear();
+            for (int i = 0; i < roster.Length; i++)
+            {
+                if ((unlockedMask & (1 << i)) == 0) continue;
+                ref readonly var sp = ref StarCraftSpecs.GetSpec(roster[i]);
+                _radialSlots.Add(new RadialVertexSlot
+                {
+                    Kind = roster[i],
+                    SlotIndex = i,
+                    ShortName = sp.ShortName,
+                    R = sp.ColorR,
+                    G = sp.ColorG,
+                    B = sp.ColorB,
+                    Value01 = auto.TargetMixPct[i] / 100f,
+                    EffectivePct = _effMixBuf[i],
+                });
+            }
+
+            int n = _radialSlots.Count;
+            float panelW = (float)Math.Round(250f * s);
+            float ip = (float)Math.Round(9f * s);
+            float gap = (float)Math.Round(6f * s);
+
+            // 생산 건물 수에 따라 도형 패드 높이가 자연스럽게 확장! (0개→점→선→삼각형→N각형)
+            float triH = (float)Math.Round((n == 0 ? 84f : (n == 1 ? 104f : (n == 2 ? 120f : (n <= 4 ? 186f : 216f)))) * s);
+            bool showPresets = n >= 2;
+            float presetH = showPresets ? (float)Math.Round(28f * s) : 0f;
+            float gatherH = (float)Math.Round(26f * s);
+            float prodH = (float)Math.Round(30f * s);
+            float actBtnH = (float)Math.Round(32f * s);
+
+            // 건설 중 건물 & 예약 항목 체크
             var buildGroups = new Dictionary<UnitKind, (int count, int maxPct, int sampleId)>();
             for (int i = 0; i < rts.Units.Count; i++)
             {
@@ -984,222 +817,450 @@ namespace LockstepKit.Playtest.Rendering
                     buildGroups[u.Kind] = (1, pct, u.Id);
             }
 
-            // 진행 중 생산 건물 집계
-            int activeProdCount = (auto.InfantryWeight > 0 ? 1 : 0) + (auto.RangerWeight > 0 ? 1 : 0) + (auto.HeavyWeight > 0 ? 1 : 0);
-            bool hasResearch = auto.ActiveResearchKind >= 0 || auto.ResearchQueue.Count > 0;
+            bool hasPlanned = auto.PlannedBuilds.Count > 0;
+            bool hasResActive = auto.ActiveResearchKind >= 0 || auto.ResearchQueue.Count > 0;
             bool hasBuild = buildGroups.Count > 0;
 
-            // 접힘 모드
-            if (hud.MonitorCollapsed)
-            {
-                float ch = 48f * s;
-                var cr = new RectangleF(x, y, monW, ch);
-                DrawGlassPanel(cr, 0.055f, 0.085f, 0.135f, 0.84f, 0.55f, 0.65f, 0.78f, 0.30f);
-                AddHit(cr, HudActionKind.BlockOnly, 0);
-                _text.Draw("실시간 진행 현황", cr.X + innerPad, cr.Y + 7f * s, fTitle, 0.92f, 0.96f, 1f, 1f, bold: true);
-                DrawMonitorToggleBtn(cr, "펼치기", hud.MousePos, s);
-                _text.Draw($"연구 {(auto.ActiveResearchKind >= 0 ? 1 : 0)} · 생산 {activeProdCount} · 건설 {buildGroups.Count}", cr.X + innerPad, cr.Y + 27f * s, fSub, 0.75f, 0.85f, 0.95f, 1f, mono: true);
-                return;
-            }
+            float resBlockH = hasResActive ? 28f * s : 0f;
+            float planBlockH = hasPlanned ? (22f * s * auto.PlannedBuilds.Count + 6f * s) : 0f;
+            float bldBlockH = hasBuild ? (22f * s * Math.Min(3, buildGroups.Count) + 6f * s) : 0f;
 
-            // 높이 사전 계산
-            float hdrH = 24f * s;
-            float econH = 54f * s;
-            float resH = hasResearch ? 58f * s : 0f;
-            float prodRowH = 22f * s;
-            float prodH = 24f * s + Math.Max(1, activeProdCount) * prodRowH;
-            int bldRows = Math.Min(4, buildGroups.Count);
-            float bldH = hasBuild ? (24f * s + bldRows * 22f * s) : 0f;
-            float secGap = 6f * s;
+            float totalH = ip * 2 + 20f * s + gap + triH + (showPresets ? gap + presetH : 0f) + gap + gatherH + gap + prodH + gap + actBtnH
+                + (hasResActive ? gap + resBlockH : 0f)
+                + (hasPlanned ? gap + planBlockH : 0f)
+                + (hasBuild ? gap + bldBlockH : 0f);
 
-            float totalH = innerPad * 2 + hdrH + secGap + econH
-                + (hasResearch ? secGap + resH : 0f)
-                + secGap + prodH
-                + (hasBuild ? secGap + bldH : 0f);
-
-            var panel = new RectangleF(x, y, monW, totalH);
-            DrawGlassPanel(panel, 0.055f, 0.085f, 0.135f, 0.82f, 0.55f, 0.65f, 0.78f, 0.30f);
+            var panel = new RectangleF(viewW - pad - panelW, pad + 42f * s, panelW, totalH);
+            DrawGlassPanel(panel, 0.05f, 0.08f, 0.13f, 0.82f, 0.55f, 0.65f, 0.78f, 0.28f);
             AddHit(panel, HudActionKind.BlockOnly, 0);
 
-            // 헤더
-            FillRect(panel.X + innerPad, panel.Y + innerPad + 4f * s, 7f * s, 7f * s, 0.28f, 0.88f, 0.52f, 1f);
-            _text.Draw("실시간 진행 현황", panel.X + innerPad + 12f * s, panel.Y + innerPad, fTitle, 0.92f, 0.96f, 1f, 1f, bold: true);
-            DrawMonitorToggleBtn(panel, "접기", hud.MousePos, s);
+            int fTitle = Math.Max(11, (int)Math.Round(12f * s));
+            int fSub = Math.Max(10, (int)Math.Round(10.5f * s));
+            float x = panel.X + ip;
+            float cw = panelW - ip * 2;
+            float y = panel.Y + ip;
 
-            float curY = panel.Y + innerPad + hdrH + secGap;
-            float boxW = monW - innerPad * 2;
-            float boxX = panel.X + innerPad;
+            // 헤더 + 현재 도형 단계 / 부족 병종
+            bool hasDeficit = rts.TryGetMostDeficitCombatKind(me, out UnitKind deficitKind);
+            string shapeBadge;
+            if (n == 0) shapeBadge = "미해금";
+            else if (n == 1) shapeBadge = $"점 · {_radialSlots[0].ShortName}";
+            else if (!hasDeficit) shapeBadge = $"{n}각 · 대기";
+            else shapeBadge = $"{n}각 · {GetUnitKoreanName(deficitKind)}";
+            FillRect(x, y + 4f * s, 7f * s, 7f * s, n == 0 ? 0.50f : 0.98f, n == 0 ? 0.58f : 0.76f, n == 0 ? 0.68f : 0.22f, 1f);
+            _text.Draw("병력 조합 도형", x + 11f * s, y, fTitle, 0.94f, 0.97f, 1f, 1f, bold: true);
+            _text.DrawRight(shapeBadge, panel.Right - ip, y + 1f, fSub, n == 0 ? 0.62f : 0.52f, n == 0 ? 0.70f : 0.86f, n == 0 ? 0.80f : 1f, 1f, bold: true);
+            y += 20f * s + gap;
 
-            // ① 경제 · 채집 요약 (최상단 고정)
-            var econR = new RectangleF(boxX, curY, boxW, econH);
-            FillRect(econR.X, econR.Y, econR.Width, econR.Height, 0.04f, 0.07f, 0.12f, 0.72f);
-            DrawRectOutline(econR.X, econR.Y, econR.Width, econR.Height, 0.35f, 0.45f, 0.58f, 0.45f, 1f);
-            AddHit(econR, HudActionKind.SwitchTab, (int)HudCentralTab.Prod);
+            // 동적 방사 도형 패드 (0개 → 점 → 선 → 삼각형)
+            _triBoxRect = new RectangleF(x, y, cw, triH);
+            DrawRadialShapePad(_triBoxRect, rts, me, hud, s);
+            if (n >= 2)
+                AddHit(_triBoxRect, HudActionKind.TrianglePad, 0);
+            y += triH + gap;
 
+            // 해금 병종 수에 맞춘 적응형 퀵 점프 버튼 (2종: F1~F3, 3종: F1~F4)
+            if (showPresets)
+            {
+                if (n == 2)
+                {
+                    float pw = (cw - 2f * 4f * s) / 3f;
+                    string[] pKeys = { "F1", "F2", "F3" };
+                    string[] pLbls = { _radialSlots[0].ShortName, "균형", _radialSlots[1].ShortName };
+                    for (int i = 0; i < 3; i++)
+                    {
+                        var pr = new RectangleF(x + i * (pw + 4f * s), y, pw, presetH);
+                        DrawCompactSlot(pr, pKeys[i], pLbls[i], false, pr.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+                        AddHit(pr, HudActionKind.TrianglePreset, i);
+                    }
+                }
+                else
+                {
+                    float pw = (cw - 3f * 4f * s) / 4f;
+                    string[] pKeys = { "F1", "F2", "F3", "F4" };
+                    string[] pLbls = { "초반", "중반", "공중", "균형" };
+                    for (int i = 0; i < 4; i++)
+                    {
+                        var pr = new RectangleF(x + i * (pw + 4f * s), y, pw, presetH);
+                        DrawCompactSlot(pr, pKeys[i], pLbls[i], false, pr.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+                        AddHit(pr, HudActionKind.TrianglePreset, i);
+                    }
+                }
+                y += presetH + gap;
+            }
+
+            // 자동 채집 A/B 연동 바 (읽기 전용 · 버튼 0개!)
+            int pctA = rts.GetAutoGatherRatioAPct(me);
             int wA = rts.CountWorkersByResourceType(me, ResourceType.TypeA);
             int wB = rts.CountWorkersByResourceType(me, ResourceType.TypeB);
-            string gpName = auto.GatherPolicy == AutoGatherPolicy.FocusA ? "A집중" : (auto.GatherPolicy == AutoGatherPolicy.Balanced ? "균형" : (auto.GatherPolicy == AutoGatherPolicy.FocusB ? "B집중" : "자동맞춤"));
-            _text.Draw($"채집 · {gpName}", econR.X + 7f * s, econR.Y + 5f * s, fSub, 0.72f, 0.96f, 0.82f, 1f, bold: true);
-            _text.DrawRight($"A:{wA} · B:{wB}", econR.Right - 7f * s, econR.Y + 5f * s, fSub, 0.68f, 0.94f, 1f, 1f, mono: true);
+            _text.Draw("채집 자동 연동", x, y, fSub, 0.72f, 0.80f, 0.88f, 0.95f);
+            _text.DrawRight($"A {wA}기 · B {wB}기", panel.Right - ip, y, fSub, 0.65f, 0.94f, 1f, 1f, mono: true);
+            float gbY = y + 16f * s;
+            FillRect(x, gbY, cw * (pctA / 100f), 5f * s, 0.20f, 0.85f, 0.96f, 0.95f);
+            FillRect(x + cw * (pctA / 100f), gbY, cw * (1f - pctA / 100f), 5f * s, 0.22f, 0.90f, 0.56f, 0.95f);
+            y += gatherH + gap;
 
-            float barY = econR.Y + 24f * s;
-            float barW = econR.Width - 14f * s;
-            float ratioA = (wA + wB) > 0 ? (float)wA / (wA + wB) : 0.65f;
-            FillRect(econR.X + 7f * s, barY, barW * ratioA, 5f * s, 0.20f, 0.85f, 0.96f, 0.95f);
-            FillRect(econR.X + 7f * s + barW * ratioA, barY, barW * (1f - ratioA), 5f * s, 0.22f, 0.90f, 0.56f, 0.95f);
+            // 자동 생산 진행 바 (+ 건물 부족 힌트 / 예약 대기 표시)
+            int maxTrainPct = GetActiveCombatTrainPct(rts, me, out UnitKind trainingKind);
+            string prodMsg;
+            if (auto.HasActiveReservation) prodMsg = "예약 자원 자동 선점 중";
+            else if (maxTrainPct > 0) prodMsg = $"자동 생산: {GetUnitKoreanName(trainingKind)}";
+            else if (n == 0) prodMsg = "생산 건물 건설 필요 (B)";
+            else if (!hasDeficit) prodMsg = "꼭짓점을 바깥으로 당기세요";
+            else prodMsg = $"자동 대기: {GetUnitKoreanName(deficitKind)}";
 
-            int wTot = rts.CountUnitsOfKind(me, UnitKind.Worker);
-            string wTxt = auto.AutoWorker ? $"일꾼 AUTO ({wTot}/24)" : $"일꾼 수동 ({wTot})";
-            _text.Draw(wTxt, econR.X + 7f * s, econR.Y + 34f * s, fSub - 1, 0.68f, 0.75f, 0.84f, 0.95f);
-            if (auto.SaveMode)
-                _text.DrawRight("비축 중", econR.Right - 7f * s, econR.Y + 34f * s, fSub - 1, 1f, 0.78f, 0.25f, 1f, bold: true);
-            curY += econH + secGap;
+            _text.Draw(prodMsg, x, y, fSub, auto.HasActiveReservation ? 0.98f : 0.48f, auto.HasActiveReservation ? 0.80f : 0.94f, auto.HasActiveReservation ? 0.30f : 0.72f, 1f, bold: true);
+            if (maxTrainPct > 0) _text.DrawRight($"{maxTrainPct}%", panel.Right - ip, y, fSub, 0.80f, 0.90f, 1f, 1f, mono: true);
+            FillRect(x, y + 17f * s, cw, 5f * s, 0.12f, 0.16f, 0.24f, 0.95f);
+            FillRect(x, y + 17f * s, cw * (maxTrainPct / 100f), 5f * s, 0.26f, 0.76f, 0.98f, 0.96f);
+            y += prodH + gap;
 
-            // ② 연구 진행 (변동 적음 · 상단 고정)
-            if (hasResearch)
+            // [V] 집결지 & [T/I] 연구 2버튼만!
+            float halfW = (cw - 5f * s) * 0.5f;
+            var ralR = new RectangleF(x, y, halfW, actBtnH);
+            var resBtnR = new RectangleF(x + halfW + 5f * s, y, halfW, actBtnH);
+            DrawButton(ralR, "V", "집결지", null, hud.TargetMode == HudTargetMode.Rally, auto.HasRally, false, ralR.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+            DrawButton(resBtnR, hud.ResearchToggleKey, "연구", null, hud.PopRow == HudPopRow.Research, hasResActive, false, resBtnR.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+            AddHit(ralR, HudActionKind.EnterRallyMode, 0);
+            AddHit(resBtnR, HudActionKind.TogglePopRow, (int)HudPopRow.Research);
+            y += actBtnH;
+
+            // 동적 섹션 1: 연구 진행 (있을 때만)
+            if (hasResActive)
             {
-                var resR = new RectangleF(boxX, curY, boxW, resH);
-                FillRect(resR.X, resR.Y, resR.Width, resR.Height, 0.06f, 0.06f, 0.13f, 0.76f);
-                DrawRectOutline(resR.X, resR.Y, resR.Width, resR.Height, 0.68f, 0.45f, 0.96f, 0.50f, 1f);
-                AddHit(resR, HudActionKind.SwitchTab, (int)HudCentralTab.Research);
-
-                string rTitle = "자원 대기 중 (자동 착수)";
+                y += gap;
+                string rName = "연구 예약 대기";
                 int rPct = 0;
                 if (auto.ActiveResearchKind >= 0)
                 {
                     var rk = (ResearchKind)auto.ActiveResearchKind;
-                    int lv = auto.GetResearchLevel(rk);
-                    rTitle = $"{GetResearchKoreanName(rk)} Lv{lv}→{lv + 1}";
+                    rName = $"{GetResearchKoreanName(rk)} Lv{auto.GetResearchLevel(rk) + 1}";
                     rPct = auto.ResearchTotalTicks > 0 ? ClampInt(auto.ResearchProgress * 100 / auto.ResearchTotalTicks, 0, 100) : 0;
                 }
-                _text.Draw("연구 진행", resR.X + 7f * s, resR.Y + 4f * s, fSub, 0.80f, 0.66f, 1f, 1f, bold: true);
-                _text.DrawRight($"{rPct}%", resR.Right - 7f * s, resR.Y + 4f * s, fSub, 0.88f, 0.78f, 1f, 1f, mono: true);
-                _text.Draw(rTitle, resR.X + 7f * s, resR.Y + 20f * s, fSub, 0.95f, 0.96f, 1f, 1f);
-                FillRect(resR.X + 7f * s, resR.Y + 38f * s, barW, 5f * s, 0.12f, 0.14f, 0.22f, 0.95f);
-                FillRect(resR.X + 7f * s, resR.Y + 38f * s, barW * (rPct / 100f), 5f * s, 0.72f, 0.48f, 0.98f, 0.95f);
-                if (auto.ResearchQueue.Count > 0)
-                    _text.Draw($"예약: {GetResearchKoreanName((ResearchKind)auto.ResearchQueue[0])}{(auto.ResearchQueue.Count > 1 ? " 외 " + (auto.ResearchQueue.Count - 1) : "")}", resR.X + 7f * s, resR.Y + 45f * s, fSub - 1, 0.65f, 0.72f, 0.82f, 0.9f);
-                curY += resH + secGap;
+                _text.Draw(rName, x, y, fSub, 0.84f, 0.70f, 1f, 1f, bold: true);
+                _text.DrawRight($"{rPct}%", panel.Right - ip, y, fSub, 0.88f, 0.80f, 1f, 1f, mono: true);
+                FillRect(x, y + 16f * s, cw, 4f * s, 0.12f, 0.14f, 0.22f, 0.95f);
+                FillRect(x, y + 16f * s, cw * (rPct / 100f), 4f * s, 0.74f, 0.48f, 0.98f, 0.95f);
+                y += resBlockH;
             }
 
-            // ③ 자동 생산 진행 (중단 고정)
-            var prodR = new RectangleF(boxX, curY, boxW, prodH);
-            FillRect(prodR.X, prodR.Y, prodR.Width, prodR.Height, 0.04f, 0.07f, 0.12f, 0.72f);
-            DrawRectOutline(prodR.X, prodR.Y, prodR.Width, prodR.Height, 0.30f, 0.55f, 0.50f, 0.45f, 1f);
-            AddHit(prodR, HudActionKind.SwitchTab, (int)HudCentralTab.Prod);
-
-            _text.Draw("자동 생산 진행", prodR.X + 7f * s, prodR.Y + 5f * s, fSub, 0.45f, 0.92f, 0.68f, 1f, bold: true);
-            string pStat = !auto.AutoOpsEnabled ? "자동 꺼짐" : (auto.SaveMode ? "비축 정지" : $"{activeProdCount}종 가동");
-            _text.DrawRight(pStat, prodR.Right - 7f * s, prodR.Y + 5f * s, fSub, 0.72f, 0.80f, 0.88f, 0.95f);
-
-            float py = prodR.Y + 23f * s;
-            if (activeProdCount == 0)
+            // 동적 섹션 2: 예약 건설 청사진 (있을 때만 + [×] 취소)
+            if (hasPlanned)
             {
-                _text.Draw("생산 슬롯 비활성 (G 눌러 설정)", prodR.X + 7f * s, py, fSub - 1, 0.58f, 0.65f, 0.74f, 0.9f);
-            }
-            else
-            {
-                UnitKind[] pKinds = { UnitKind.Infantry, UnitKind.Ranger, UnitKind.Heavy };
-                int[] pWts = { auto.InfantryWeight, auto.RangerWeight, auto.HeavyWeight };
-                string[] pNames = { "보병", "원거리", "중전차" };
-                for (int k = 0; k < 3; k++)
+                y += gap;
+                FillRect(x, y, cw, 1f, 0.35f, 0.78f, 0.98f, 0.35f);
+                y += 5f * s;
+                for (int i = 0; i < auto.PlannedBuilds.Count; i++)
                 {
-                    if (pWts[k] <= 0) continue;
-                    int pct = GetMaxTrainProgressPct(rts, me, pKinds[k], out int qTotal);
-                    _text.Draw($"{pNames[k]} x{pWts[k]}{(qTotal > 0 ? $" (큐{qTotal})" : "")}", prodR.X + 7f * s, py, fSub - 1, 0.90f, 0.94f, 0.98f, 1f);
-                    _text.DrawRight($"{pct}%", prodR.Right - 7f * s, py, fSub - 1, 0.78f, 0.86f, 0.94f, 0.95f, mono: true);
-                    FillRect(prodR.X + 7f * s, py + 14f * s, barW, 4f * s, 0.12f, 0.16f, 0.24f, 0.95f);
-                    float cr = k == 0 ? 0.28f : (k == 1 ? 0.18f : 0.68f);
-                    float cg = k == 0 ? 0.62f : (k == 1 ? 0.84f : 0.42f);
-                    float cb = k == 0 ? 0.98f : (k == 1 ? 0.96f : 0.98f);
-                    FillRect(prodR.X + 7f * s, py + 14f * s, barW * (pct / 100f), 4f * s, cr, cg, cb, 0.95f);
-                    py += prodRowH;
+                    var pb = auto.PlannedBuilds[i];
+                    PlaytestRtsSystem.GetUnitCost(pb.Kind, out int cA, out int cB);
+                    _text.Draw($"예약: {GetBuildingKoreanName(pb.Kind)} ({cA}A{(cB > 0 ? "/" + cB + "B" : "")})", x, y + 1f, fSub, 0.45f, 0.90f, 1f, 1f, bold: true);
+                    var cxR = new RectangleF(panel.Right - ip - 20f * s, y, 20f * s, 18f * s);
+                    FillRect(cxR.X, cxR.Y, cxR.Width, cxR.Height, 0.45f, 0.14f, 0.18f, 0.85f);
+                    _text.DrawCentered("x", cxR.X + cxR.Width * 0.5f, cxR.Y + cxR.Height * 0.5f, fSub, 1f, 0.80f, 0.82f, 1f, bold: true, mono: true);
+                    AddHit(cxR, HudActionKind.CancelPlannedBuild, i);
+                    y += 22f * s;
                 }
             }
-            curY += prodH + secGap;
 
-            // ④ 건설 진행 (최하단 · 동일 건물 자동 묶음 → 점프 0%!)
+            // 동적 섹션 3: 건설 진행 중 (맨 아래 · 동일 건물 묶음)
             if (hasBuild)
             {
-                var bldR = new RectangleF(boxX, curY, boxW, bldH);
-                FillRect(bldR.X, bldR.Y, bldR.Width, bldR.Height, 0.08f, 0.07f, 0.05f, 0.78f);
-                DrawRectOutline(bldR.X, bldR.Y, bldR.Width, bldR.Height, 0.96f, 0.72f, 0.20f, 0.55f, 1f);
-                _text.Draw("건설 진행 중", bldR.X + 7f * s, bldR.Y + 5f * s, fSub, 0.98f, 0.78f, 0.28f, 1f, bold: true);
-
-                float by = bldR.Y + 23f * s;
+                y += gap;
+                FillRect(x, y, cw, 1f, 0.98f, 0.74f, 0.22f, 0.35f);
+                y += 5f * s;
                 int shown = 0;
                 foreach (var kv in buildGroups)
                 {
-                    if (shown++ >= 4) break;
+                    if (shown++ >= 3) break;
                     string bLbl = GetBuildingKoreanName(kv.Key) + (kv.Value.count > 1 ? $" x{kv.Value.count}" : "");
-                    var rowR = new RectangleF(bldR.X + 5f * s, by - 1f, barW + 4f * s, 20f * s);
-                    AddHit(rowR, HudActionKind.InspectBuilding, kv.Value.sampleId);
-                    _text.Draw(bLbl, bldR.X + 7f * s, by, fSub - 1, 1f, 0.92f, 0.72f, 1f);
-                    _text.DrawRight($"{kv.Value.maxPct}%", bldR.Right - 7f * s, by, fSub - 1, 0.98f, 0.82f, 0.36f, 1f, mono: true);
-                    FillRect(bldR.X + 7f * s, by + 14f * s, barW, 4f * s, 0.14f, 0.14f, 0.18f, 0.95f);
-                    FillRect(bldR.X + 7f * s, by + 14f * s, barW * (kv.Value.maxPct / 100f), 4f * s, 0.98f, 0.74f, 0.20f, 0.96f);
-                    by += 22f * s;
+                    var br = new RectangleF(x, y, cw, 20f * s);
+                    AddHit(br, HudActionKind.InspectBuilding, kv.Value.sampleId);
+                    _text.Draw(bLbl, x, y, fSub, 1f, 0.86f, 0.45f, 1f, bold: true);
+                    _text.DrawRight($"{kv.Value.maxPct}%", panel.Right - ip, y, fSub, 1f, 0.88f, 0.55f, 1f, mono: true);
+                    FillRect(x, y + 14f * s, cw, 4f * s, 0.14f, 0.14f, 0.18f, 0.95f);
+                    FillRect(x, y + 14f * s, cw * (kv.Value.maxPct / 100f), 4f * s, 0.98f, 0.74f, 0.20f, 0.96f);
+                    y += 22f * s;
                 }
             }
         }
 
-        private void DrawMonitorToggleBtn(RectangleF panel, string text, Point mouse, float s)
+        private void DrawRadialShapePad(RectangleF box, PlaytestRtsSystem rts, int me, GlHudState hud, float s)
         {
-            float bw = 54f * s, bh = 20f * s;
-            var r = new RectangleF(panel.Right - bw - 7f * s, panel.Y + 6f * s, bw, bh);
-            bool hover = r.Contains(mouse.X, mouse.Y);
-            FillRect(r.X, r.Y, r.Width, r.Height, hover ? 0.22f : 0.12f, hover ? 0.30f : 0.18f, hover ? 0.42f : 0.26f, 0.92f);
-            DrawRectOutline(r.X, r.Y, r.Width, r.Height, 0.55f, 0.65f, 0.78f, 0.40f, 1f);
-            _text.DrawCentered($"O {text}", r.X + r.Width * 0.5f, r.Y + r.Height * 0.5f, Math.Max(9, (int)Math.Round(10f * s)), 0.88f, 0.94f, 1f, 1f, bold: true);
-            AddHit(r, HudActionKind.ToggleMonitor, 0);
+            FillRect(box.X, box.Y, box.Width, box.Height, 0.03f, 0.05f, 0.09f, 0.84f);
+            DrawRectOutline(box.X, box.Y, box.Width, box.Height, 0.35f, 0.45f, 0.58f, 0.42f, 1f);
+
+            int n = _radialSlots.Count;
+            int fLbl = Math.Max(10, (int)Math.Round(10.5f * s));
+            int fTiny = Math.Max(9, (int)Math.Round(9.5f * s));
+            float cx = box.X + box.Width * 0.5f;
+
+            // ── 0개: 생산 건물 없음 ──
+            if (n == 0)
+            {
+                float cy = box.Y + box.Height * 0.36f;
+                DrawCircleOutline2D(cx, cy, 12f * s, 0.45f, 0.55f, 0.68f, 0.40f, 1.2f);
+                DrawDisc2D(cx, cy, 3f * s, 0.50f, 0.60f, 0.72f, 0.65f);
+                _text.DrawCentered("생산 건물 없음", cx, cy + 21f * s, fLbl, 0.82f, 0.88f, 0.96f, 0.95f, bold: true);
+                _text.DrawCentered("[B] 생산 건물 완공 시 N각형 자동 확장", cx, cy + 36f * s, fTiny, 0.56f, 0.66f, 0.78f, 0.90f);
+                return;
+            }
+
+            // ── 1개: 점 (Point · 단일 병종 100%) ──
+            if (n == 1)
+            {
+                var sl = _radialSlots[0];
+                float cy = box.Y + box.Height * 0.40f;
+                DrawDisc2D(cx, cy, 20f * s, sl.R, sl.G, sl.B, 0.16f);
+                DrawDisc2D(cx, cy, 12f * s, sl.R, sl.G, sl.B, 0.32f);
+                DrawDisc2D(cx, cy, 6.5f * s, sl.R, sl.G, sl.B, 1f);
+                DrawCircleOutline2D(cx, cy, 6.5f * s, 1f, 1f, 1f, 0.92f, 1.5f);
+                _text.DrawCentered($"{sl.ShortName} 100%", cx, cy + 25f * s, fLbl, Math.Min(1f, sl.R + 0.25f), Math.Min(1f, sl.G + 0.18f), Math.Min(1f, sl.B + 0.15f), 1f, bold: true);
+                _text.DrawCentered("생산 건물 추가 시 선·삼각형 확장", cx, cy + 40f * s, fTiny, 0.58f, 0.68f, 0.80f, 0.90f);
+                return;
+            }
+
+            // ── 2개: 선 (Line) / 3개+: 삼각형 (Triangle / N각형) ──
+            // 실제 병력 비율 계산 (해금 병종 기준)
+            float sumVal01 = 0f;
+            int totalAct = 0;
+            int[] actCounts = new int[n];
+            for (int i = 0; i < n; i++)
+            {
+                sumVal01 += _radialSlots[i].Value01;
+                actCounts[i] = rts.CountUnitsOfKind(me, _radialSlots[i].Kind);
+                totalAct += actCounts[i];
+            }
+
+            if (n == 2)
+            {
+                // 수평 2축 선분: 좌(slot0) ← 중심 O(0%) → 우(slot1)
+                _radialCenter = new PointF(cx, box.Y + box.Height * 0.52f);
+                _radialRadius = box.Width * 0.39f;
+
+                float[] dirsX = { -1f, 1f };
+                float[] dirsY = { 0f, 0f };
+                for (int i = 0; i < 2; i++)
+                {
+                    var sl = _radialSlots[i];
+                    sl.DirX = dirsX[i];
+                    sl.DirY = dirsY[i];
+                    sl.RimPos = new PointF(_radialCenter.X + sl.DirX * _radialRadius, _radialCenter.Y);
+                    sl.HandlePos = new PointF(_radialCenter.X + sl.DirX * _radialRadius * sl.Value01, _radialCenter.Y);
+                    _radialSlots[i] = sl;
+                }
+
+                // 외곽 가이드 레일 + 50% 눈금 + 중심 0 기준점
+                GlNative.glLineWidth(2f);
+                GlNative.glColor4f(0.45f, 0.56f, 0.70f, 0.35f);
+                GlNative.glBegin(GlNative.GL_LINES);
+                GlNative.glVertex2f(_radialSlots[0].RimPos.X, _radialCenter.Y);
+                GlNative.glVertex2f(_radialSlots[1].RimPos.X, _radialCenter.Y);
+                GlNative.glEnd();
+
+                // 눈금(외곽·50%·중앙)
+                GlNative.glLineWidth(1.2f);
+                GlNative.glColor4f(0.55f, 0.65f, 0.78f, 0.45f);
+                GlNative.glBegin(GlNative.GL_LINES);
+                float[] ticks = { -1f, -0.5f, 0f, 0.5f, 1f };
+                for (int t = 0; t < ticks.Length; t++)
+                {
+                    float tx = _radialCenter.X + ticks[t] * _radialRadius;
+                    float th = ticks[t] == 0f ? 8f * s : 4.5f * s;
+                    GlNative.glVertex2f(tx, _radialCenter.Y - th);
+                    GlNative.glVertex2f(tx, _radialCenter.Y + th);
+                }
+                GlNative.glEnd();
+
+                // 실제 병력 비율 오버레이 (시안 선분, 레일 아래 7px)
+                if (totalAct > 0 && sumVal01 > 0.01f)
+                {
+                    float ay = _radialCenter.Y + 8f * s;
+                    GlNative.glLineWidth(2.6f);
+                    GlNative.glColor4f(0.20f, 0.92f, 1.0f, 0.85f);
+                    GlNative.glBegin(GlNative.GL_LINES);
+                    for (int i = 0; i < 2; i++)
+                    {
+                        float aFrac = Clamp((float)actCounts[i] / totalAct * sumVal01, 0f, 1f);
+                        float ax = _radialCenter.X + _radialSlots[i].DirX * _radialRadius * aFrac;
+                        GlNative.glVertex2f(_radialCenter.X, ay);
+                        GlNative.glVertex2f(ax, ay);
+                    }
+                    GlNative.glEnd();
+                }
+
+                // 목표 조합 선분 (중심 → 각 꼭짓점 핸들)
+                for (int i = 0; i < 2; i++)
+                {
+                    var sl = _radialSlots[i];
+                    bool active = hud.ActiveRadialVertexSlot == sl.SlotIndex;
+                    GlNative.glLineWidth(active ? 5.5f : 4.0f);
+                    GlNative.glColor4f(sl.R, sl.G, sl.B, active ? 1f : 0.88f);
+                    GlNative.glBegin(GlNative.GL_LINES);
+                    GlNative.glVertex2f(_radialCenter.X, _radialCenter.Y);
+                    GlNative.glVertex2f(sl.HandlePos.X, sl.HandlePos.Y);
+                    GlNative.glEnd();
+                }
+
+                // 중심 0점 표시
+                DrawDisc2D(_radialCenter.X, _radialCenter.Y, 3.2f * s, 0.72f, 0.80f, 0.90f, 0.85f);
+
+                // 드래그 가능한 양쪽 꼭짓점 핸들
+                for (int i = 0; i < 2; i++)
+                    DrawRadialVertexHandle(_radialSlots[i], hud, s);
+
+                // 좌/우 라벨 + 하단 힌트
+                var s0 = _radialSlots[0];
+                var s1 = _radialSlots[1];
+                _text.Draw($"{s0.ShortName} {s0.EffectivePct}%", box.X + 8f * s, box.Y + 8f * s, fLbl, Math.Min(1f, s0.R + 0.22f), Math.Min(1f, s0.G + 0.16f), Math.Min(1f, s0.B + 0.12f), 1f, bold: true);
+                _text.DrawRight($"{s1.ShortName} {s1.EffectivePct}%", box.Right - 8f * s, box.Y + 8f * s, fLbl, Math.Min(1f, s1.R + 0.22f), Math.Min(1f, s1.G + 0.16f), Math.Min(1f, s1.B + 0.12f), 1f, bold: true);
+                _text.DrawCentered("0%", _radialCenter.X, _radialCenter.Y - 19f * s, fTiny, 0.56f, 0.66f, 0.78f, 0.85f, mono: true);
+                _text.DrawCentered("꼭짓점을 중앙(0)↔외곽(최대)으로 드래그", cx, box.Bottom - 18f * s, fTiny, 0.56f, 0.66f, 0.78f, 0.88f);
+                return;
+            }
+
+            // ── 3개(삼각형) 이상: 방사형 다각형 ──
+            _radialCenter = new PointF(cx, box.Y + box.Height * 0.54f);
+            _radialRadius = Math.Min(box.Width * 0.35f, box.Height * 0.36f);
+
+            // 3개일 때 위(-90°)=보병, 좌하(150°)=원거, 우하(30°)=전차
+            for (int i = 0; i < n; i++)
+            {
+                float deg;
+                if (n == 3) deg = i == 0 ? -90f : (i == 1 ? 150f : 30f);
+                else deg = -90f + i * (360f / n);
+                float rad = deg * (float)(Math.PI / 180.0);
+                var sl = _radialSlots[i];
+                sl.DirX = (float)Math.Cos(rad);
+                sl.DirY = (float)Math.Sin(rad);
+                sl.RimPos = new PointF(_radialCenter.X + sl.DirX * _radialRadius, _radialCenter.Y + sl.DirY * _radialRadius);
+                sl.HandlePos = new PointF(_radialCenter.X + sl.DirX * _radialRadius * sl.Value01, _radialCenter.Y + sl.DirY * _radialRadius * sl.Value01);
+                _radialSlots[i] = sl;
+            }
+
+            // 1) 외곽(100%) & 중간(50%) 가이드 다각형
+            GlNative.glLineWidth(1.2f);
+            GlNative.glColor4f(0.45f, 0.56f, 0.70f, 0.42f);
+            GlNative.glBegin(GlNative.GL_LINE_LOOP);
+            for (int i = 0; i < n; i++) GlNative.glVertex2f(_radialSlots[i].RimPos.X, _radialSlots[i].RimPos.Y);
+            GlNative.glEnd();
+
+            GlNative.glLineWidth(1.0f);
+            GlNative.glColor4f(0.45f, 0.56f, 0.70f, 0.22f);
+            GlNative.glBegin(GlNative.GL_LINE_LOOP);
+            for (int i = 0; i < n; i++)
+                GlNative.glVertex2f(_radialCenter.X + _radialSlots[i].DirX * _radialRadius * 0.5f, _radialCenter.Y + _radialSlots[i].DirY * _radialRadius * 0.5f);
+            GlNative.glEnd();
+
+            // 2) 중심 O → 외곽 축 레일
+            for (int i = 0; i < n; i++)
+            {
+                var sl = _radialSlots[i];
+                bool active = hud.ActiveRadialVertexSlot == sl.SlotIndex;
+                GlNative.glLineWidth(active ? 2.2f : 1.0f);
+                GlNative.glColor4f(active ? sl.R : 0.60f, active ? sl.G : 0.70f, active ? sl.B : 0.82f, active ? 0.85f : 0.26f);
+                GlNative.glBegin(GlNative.GL_LINES);
+                GlNative.glVertex2f(_radialCenter.X, _radialCenter.Y);
+                GlNative.glVertex2f(sl.RimPos.X, sl.RimPos.Y);
+                GlNative.glEnd();
+            }
+
+            // 3) 현재 실제 병력 비율 다각형 (시안 오버레이)
+            if (totalAct > 0 && sumVal01 > 0.01f)
+            {
+                PointF[] actPts = new PointF[n];
+                for (int i = 0; i < n; i++)
+                {
+                    float aFrac = Clamp((float)actCounts[i] / totalAct * sumVal01, 0f, 1f);
+                    actPts[i] = new PointF(_radialCenter.X + _radialSlots[i].DirX * _radialRadius * aFrac, _radialCenter.Y + _radialSlots[i].DirY * _radialRadius * aFrac);
+                }
+                GlNative.glBegin(GlNative.GL_TRIANGLES);
+                for (int i = 0; i < n; i++)
+                {
+                    int next = (i + 1) % n;
+                    GlNative.glColor4f(0.18f, 0.88f, 0.98f, 0.14f); GlNative.glVertex2f(_radialCenter.X, _radialCenter.Y);
+                    GlNative.glColor4f(0.18f, 0.88f, 0.98f, 0.22f); GlNative.glVertex2f(actPts[i].X, actPts[i].Y);
+                    GlNative.glColor4f(0.18f, 0.88f, 0.98f, 0.22f); GlNative.glVertex2f(actPts[next].X, actPts[next].Y);
+                }
+                GlNative.glEnd();
+
+                GlNative.glLineWidth(1.6f);
+                GlNative.glColor4f(0.20f, 0.92f, 1.0f, 0.88f);
+                GlNative.glBegin(GlNative.GL_LINE_LOOP);
+                for (int i = 0; i < n; i++) GlNative.glVertex2f(actPts[i].X, actPts[i].Y);
+                GlNative.glEnd();
+            }
+
+            // 4) 목표 조합 다각형 (중심 삼각팬 채움 → 어떤 오목/0% 형태도 깨지지 않음!)
+            if (sumVal01 > 0.01f)
+            {
+                GlNative.glBegin(GlNative.GL_TRIANGLES);
+                for (int i = 0; i < n; i++)
+                {
+                    var a = _radialSlots[i];
+                    var b = _radialSlots[(i + 1) % n];
+                    GlNative.glColor4f(0.98f, 0.78f, 0.22f, 0.18f); GlNative.glVertex2f(_radialCenter.X, _radialCenter.Y);
+                    GlNative.glColor4f(a.R, a.G, a.B, 0.44f); GlNative.glVertex2f(a.HandlePos.X, a.HandlePos.Y);
+                    GlNative.glColor4f(b.R, b.G, b.B, 0.44f); GlNative.glVertex2f(b.HandlePos.X, b.HandlePos.Y);
+                }
+                GlNative.glEnd();
+
+                GlNative.glLineWidth(2.2f);
+                GlNative.glColor4f(0.98f, 0.80f, 0.24f, 0.95f);
+                GlNative.glBegin(GlNative.GL_LINE_LOOP);
+                for (int i = 0; i < n; i++) GlNative.glVertex2f(_radialSlots[i].HandlePos.X, _radialSlots[i].HandlePos.Y);
+                GlNative.glEnd();
+            }
+
+            // 중심 원점(0%) 점
+            DrawDisc2D(_radialCenter.X, _radialCenter.Y, 2.8f * s, 0.70f, 0.78f, 0.88f, 0.75f);
+
+            // 5) 드래그 가능한 각 꼭짓점 핸들
+            for (int i = 0; i < n; i++)
+                DrawRadialVertexHandle(_radialSlots[i], hud, s);
+
+            // 6) 꼭짓점 외곽 라벨 + 유효 비중%
+            for (int i = 0; i < n; i++)
+            {
+                var sl = _radialSlots[i];
+                string lbl = $"{sl.ShortName} {sl.EffectivePct}%";
+                float cr = Math.Min(1f, sl.R + 0.24f), cg = Math.Min(1f, sl.G + 0.18f), cb = Math.Min(1f, sl.B + 0.12f);
+                if (n == 3 && i == 0)
+                    _text.DrawCentered(lbl, sl.RimPos.X, sl.RimPos.Y - 14f * s, fLbl, cr, cg, cb, 1f, bold: true);
+                else if (n == 3 && i == 1)
+                    _text.Draw(lbl, box.X + 8f * s, sl.RimPos.Y + 8f * s, fLbl, cr, cg, cb, 1f, bold: true);
+                else if (n == 3 && i == 2)
+                    _text.DrawRight(lbl, box.Right - 8f * s, sl.RimPos.Y + 8f * s, fLbl, cr, cg, cb, 1f, bold: true);
+                else
+                    _text.DrawCentered(lbl, sl.RimPos.X + sl.DirX * 14f * s, sl.RimPos.Y + sl.DirY * 14f * s, fLbl, cr, cg, cb, 1f, bold: true);
+            }
+        }
+
+        private void DrawRadialVertexHandle(RadialVertexSlot sl, GlHudState hud, float s)
+        {
+            float dx = hud.MousePos.X - sl.HandlePos.X;
+            float dy = hud.MousePos.Y - sl.HandlePos.Y;
+            bool hover = dx * dx + dy * dy <= (15f * s) * (15f * s);
+            bool active = hud.ActiveRadialVertexSlot == sl.SlotIndex;
+
+            float haloR = (active ? 13.5f : (hover ? 11.5f : 9.5f)) * s;
+            float coreR = (active ? 6.8f : (hover ? 6.2f : 5.5f)) * s;
+            DrawDisc2D(sl.HandlePos.X, sl.HandlePos.Y, haloR, sl.R, sl.G, sl.B, active ? 0.42f : 0.26f);
+            DrawDisc2D(sl.HandlePos.X, sl.HandlePos.Y, coreR, active ? 1f : sl.R, active ? 0.82f : sl.G, active ? 0.24f : sl.B, 1f);
+            DrawCircleOutline2D(sl.HandlePos.X, sl.HandlePos.Y, coreR, 1f, 1f, 1f, active || hover ? 1f : 0.90f, active ? 2.0f : 1.5f);
         }
 
         #endregion
 
-        #region ⑤ 우하단 카메라 미니바 & ⑥ 세션·프리셋 팝업 & 커서 배지
-
-        private void DrawBottomRightCameraBar(int viewW, int viewH, GlHudState hud, float s, float pad)
-        {
-            float barW = (float)Math.Round(246f * s);
-            float barH = (float)Math.Round(36f * s);
-            var barR = new RectangleF(viewW - pad - barW, viewH - pad - barH, barW, barH);
-            DrawGlassPanel(barR, 0.055f, 0.085f, 0.135f, 0.84f, 0.55f, 0.65f, 0.78f, 0.30f);
-            AddHit(barR, HudActionKind.BlockOnly, 0);
-
-            float gap = 4f * s;
-            float ip = 5f * s;
-            float bh = barH - ip * 2;
-            float y = barR.Y + ip;
-
-            HudActionKind[] acts = { HudActionKind.CameraFocusSquad, HudActionKind.CameraHome, HudActionKind.CameraRotLeft, HudActionKind.CameraRotRight, HudActionKind.CancelOrReturn };
-            string[] texts = { "Spc 부대", "Home 본진", "<", ">", "Esc 복귀" };
-            float[] weights = { 1.35f, 1.45f, 0.62f, 0.62f, 1.30f };
-            float wSum = 5.34f;
-            float avail = barW - ip * 2 - gap * 4;
-            float cx = barR.X + ip;
-            int f = Math.Max(9, (int)Math.Round(10.5f * s));
-
-            for (int i = 0; i < 5; i++)
-            {
-                float w = avail * (weights[i] / wSum);
-                var r = new RectangleF(cx, y, w, bh);
-                bool hover = r.Contains(hud.MousePos.X, hud.MousePos.Y);
-                FillRect(r.X, r.Y, r.Width, r.Height, hover ? 0.22f : 0.12f, hover ? 0.30f : 0.17f, hover ? 0.42f : 0.25f, 0.90f);
-                DrawRectOutline(r.X, r.Y, r.Width, r.Height, 0.50f, 0.60f, 0.74f, 0.35f, 1f);
-                _text.DrawCentered(texts[i], r.X + r.Width * 0.5f, r.Y + r.Height * 0.5f, f, i == 4 ? 1f : 0.90f, i == 4 ? 0.75f : 0.94f, i == 4 ? 0.78f : 1f, 1f, bold: true);
-                AddHit(r, acts[i], 0);
-                cx += w + gap;
-            }
-        }
+        #region ⑥ F12 세션·프리셋 팝업 & 커서 배지
 
         private void DrawSessionPopup(int viewW, int viewH, GlHudState hud, float s)
         {
-            // 반투명 딤 배경 (바깥 클릭 시 닫힘)
             FillRect(0, 0, viewW, viewH, 0.02f, 0.04f, 0.08f, 0.58f);
             AddHit(new RectangleF(0, 0, viewW, viewH), HudActionKind.ToggleSessionPopup, 0);
 
-            float pw = (float)Math.Round(460f * s);
-            float ph = (float)Math.Round((hud.IsNetworkMode ? 350f : 400f) * s);
+            float pw = (float)Math.Round(470f * s);
+            float ph = (float)Math.Round((hud.IsNetworkMode ? 368f : 474f) * s);
             var pr = new RectangleF((viewW - pw) * 0.5f, (viewH - ph) * 0.5f, pw, ph);
             DrawGlassPanel(pr, 0.06f, 0.09f, 0.15f, 0.95f, 0.45f, 0.68f, 0.92f, 0.55f);
             AddHit(pr, HudActionKind.BlockOnly, 0);
@@ -1207,9 +1268,7 @@ namespace LockstepKit.Playtest.Rendering
             float ip = 16f * s;
             int fH = Math.Max(13, (int)Math.Round(15f * s));
             int fSub = Math.Max(10, (int)Math.Round(11.5f * s));
-            float x = pr.X + ip;
-            float cw = pw - ip * 2;
-            float y = pr.Y + ip;
+            float x = pr.X + ip, cw = pw - ip * 2, y = pr.Y + ip;
 
             _text.Draw("세션 · 조작 프리셋 설정", x, y, fH, 0.95f, 0.98f, 1f, 1f, bold: true);
             var closeR = new RectangleF(pr.Right - ip - 78f * s, y - 2f, 78f * s, 26f * s);
@@ -1217,105 +1276,99 @@ namespace LockstepKit.Playtest.Rendering
             AddHit(closeR, HudActionKind.ToggleSessionPopup, 0);
             y += 32f * s;
 
-            // 조작 프리셋 2종
-            _text.Draw("키보드 조작 프리셋 (전환 시 모든 HUD 키캡 즉시 갱신)", x, y, fSub, 0.52f, 0.84f, 1f, 1f, bold: true);
+            _text.Draw("키보드 조작 프리셋 (화면 모든 키캡 즉시 동기화)", x, y, fSub, 0.52f, 0.84f, 1f, 1f, bold: true);
             y += 18f * s;
             float halfW = (cw - 8f * s) * 0.5f;
-            float preH = 48f * s;
+            float preH = 46f * s;
             var p1R = new RectangleF(x, y, halfW, preH);
             var p2R = new RectangleF(x + halfW + 8f * s, y, halfW, preH);
-            DrawButton(p1R, "A", "명령 중심 (권장)", "QWER/ASDF · 탭 G·B·T", hud.Preset == HudControlPreset.CommandFirst, false, false, p1R.Contains(hud.MousePos.X, hud.MousePos.Y), s);
-            DrawButton(p2R, "B", "WASD 카메라", "WASD이동 · RTYU/FGHJ", hud.Preset == HudControlPreset.WasdCamera, false, false, p2R.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+            DrawButton(p1R, "A", "명령 중심 (권장)", "QWERFD · 마우스/방향키", hud.Preset == HudControlPreset.CommandFirst, false, false, p1R.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+            DrawButton(p2R, "B", "WASD 카메라", "WASD이동 · RTYUGH", hud.Preset == HudControlPreset.WasdCamera, false, false, p2R.Contains(hud.MousePos.X, hud.MousePos.Y), s);
             AddHit(p1R, HudActionKind.SetPreset, 0);
             AddHit(p2R, HudActionKind.SetPreset, 1);
-            y += preH + 8f * s;
+            y += preH + 10f * s;
 
-            // 5초 자동 복귀 토글
-            var arR = new RectangleF(x, y, cw, 28f * s);
-            DrawButton(arR, "옵션", $"생산·연구 5초 무조작 시 전투 자동복귀: {(hud.AutoReturnEnabled ? "ON" : "OFF")}", null, false, hud.AutoReturnEnabled, false, arR.Contains(hud.MousePos.X, hud.MousePos.Y), s);
-            AddHit(arR, HudActionKind.ToggleAutoReturn, 0);
-            y += 36f * s;
-
-            // 2×2 세션 제어 버튼
             float btnH = 40f * s;
             var bSpd = new RectangleF(x, y, halfW, btnH);
             var bPau = new RectangleF(x + halfW + 8f * s, y, halfW, btnH);
             DrawButton(bSpd, "F9", $"게임 배속: {hud.SpeedMultiplier}x", "1x / 2x / 4x / 8x", false, hud.SpeedMultiplier > 1, false, bSpd.Contains(hud.MousePos.X, hud.MousePos.Y), s);
-            DrawButton(bPau, "P", hud.IsPaused ? "재개하기" : "일시정지", hud.IsPaused ? "현재 일시정지" : "진행 중", false, false, hud.IsPaused, bPau.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+            DrawButton(bPau, "P", hud.IsPaused ? "재개하기" : "일시정지", hud.IsPaused ? "현재 정지됨" : "진행 중", false, false, hud.IsPaused, bPau.Contains(hud.MousePos.X, hud.MousePos.Y), s);
             AddHit(bSpd, HudActionKind.ToggleSpeed, 0);
             AddHit(bPau, HudActionKind.TogglePause, 0);
             y += btnH + 8f * s;
 
             var bRep = new RectangleF(x, y, halfW, btnH);
             var bFF = new RectangleF(x + halfW + 8f * s, y, halfW, btnH);
-            DrawButton(bRep, "F10", "리플레이 검증", hud.HasRecordedReplay ? "현재 경기 재생" : "녹화 데이터 없음", hud.IsReplay, false, false, bRep.Contains(hud.MousePos.X, hud.MousePos.Y), s);
-            DrawButton(bFF, "F11", $"FlowField: {(hud.ShowFlowField ? "ON" : "OFF")}", "길찾기 벡터 오버레이", hud.ShowFlowField, false, false, bFF.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+            DrawButton(bRep, "F10", "리플레이 검증", hud.HasRecordedReplay ? "현재 경기 재생" : "녹화 없음", hud.IsReplay, false, false, bRep.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+            DrawButton(bFF, "F11", $"FlowField: {(hud.ShowFlowField ? "ON" : "OFF")}", "길찾기 벡터 표시", hud.ShowFlowField, false, false, bFF.Contains(hud.MousePos.X, hud.MousePos.Y), s);
             AddHit(bRep, HudActionKind.StartReplay, 0);
             AddHit(bFF, HudActionKind.ToggleFlowField, 0);
             y += btnH + 8f * s;
 
-            // 로컬/네트워크 전용 보조 버튼 행
+            var bBgm = new RectangleF(x, y, halfW, btnH);
+            var bSfx = new RectangleF(x + halfW + 8f * s, y, halfW, btnH);
+            DrawButton(bBgm, "Shift+M", $"합성 BGM: {(hud.BgmEnabled ? "ON" : "OFF")}", "종족별 실시간 신스 음악", hud.BgmEnabled, false, !hud.BgmEnabled, bBgm.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+            DrawButton(bSfx, "M", $"효과음(SFX): {(hud.SfxEnabled ? "ON" : "OFF")}", "전투·기믹·UI 스테레오", hud.SfxEnabled, false, !hud.SfxEnabled, bSfx.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+            AddHit(bBgm, HudActionKind.ToggleBgm, 0);
+            AddHit(bSfx, HudActionKind.ToggleSfx, 0);
+            y += btnH + 8f * s;
+
             if (hud.IsNetworkMode)
             {
                 var bAi = new RectangleF(x, y, cw, 34f * s);
                 DrawButton(bAi, "AI", $"내 자동 AI 대리조작: {(hud.NetAiEnabled ? "ON" : "OFF")}", null, false, hud.NetAiEnabled, false, bAi.Contains(hud.MousePos.X, hud.MousePos.Y), s);
                 AddHit(bAi, HudActionKind.ToggleNetAi, 0);
-                y += 42f * s;
             }
             else
             {
                 float w5 = (cw - 16f * s) / 5f;
-                float rh = 34f * s;
                 HudActionKind[] acts = { HudActionKind.ToggleView, HudActionKind.ToggleP1Ai, HudActionKind.ToggleP2Ai, HudActionKind.StartAiVsAi, HudActionKind.StartNewMatch };
                 string[] txts = { $"시점:P{hud.ViewedPlayerId}", $"P1 AI:{(hud.P1AiEnabled ? "ON" : "OFF")}", $"P2 AI:{(hud.P2AiEnabled ? "ON" : "OFF")}", "AI vs AI", "새 판" };
                 for (int i = 0; i < 5; i++)
                 {
-                    var r = new RectangleF(x + i * (w5 + 4f * s), y, w5, rh);
-                    bool hover = r.Contains(hud.MousePos.X, hud.MousePos.Y);
-                    bool tog = (i == 1 && hud.P1AiEnabled) || (i == 2 && hud.P2AiEnabled);
-                    bool warn = (i == 4);
-                    DrawCompactSlotButton(r, null, txts[i], null, tog, hover, s, warn);
+                    var r = new RectangleF(x + i * (w5 + 4f * s), y, w5, 34f * s);
+                    DrawCompactSlot(r, null, txts[i], (i == 1 && hud.P1AiEnabled) || (i == 2 && hud.P2AiEnabled), r.Contains(hud.MousePos.X, hud.MousePos.Y), s, warn: i == 4);
                     AddHit(r, acts[i], 0);
                 }
-                y += rh + 10f * s;
+                y += 40f * s;
+
+                // 종족 선택 (테란 / 프로토스 / 저그) + 헌터 인원 (2인 / 4인 / 8인 FFA)
+                float w6 = (cw - 20f * s) / 6f;
+                string[] raceNames = { "테란", "프로토스", "저그" };
+                for (int i = 0; i < 3; i++)
+                {
+                    var rr = new RectangleF(x + i * (w6 + 4f * s), y, w6, 32f * s);
+                    DrawCompactSlot(rr, null, raceNames[i], (int)hud.SelectedRace == i, rr.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+                    AddHit(rr, HudActionKind.SetPlayerRace, i);
+                }
+                int[] counts = { 2, 4, 8 };
+                string[] countLbls = { "2인", "4인", "8인FFA" };
+                for (int i = 0; i < 3; i++)
+                {
+                    var cr2 = new RectangleF(x + (3 + i) * (w6 + 4f * s), y, w6, 32f * s);
+                    DrawCompactSlot(cr2, null, countLbls[i], hud.ConfiguredPlayerCount == counts[i], cr2.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+                    AddHit(cr2, HudActionKind.SetPlayerCount, counts[i]);
+                }
             }
 
-            // 동기화 상세 바
-            var syncR = new RectangleF(x, pr.Bottom - ip - 38f * s, cw, 38f * s);
+            var syncR = new RectangleF(x, pr.Bottom - ip - 36f * s, cw, 36f * s);
             FillRect(syncR.X, syncR.Y, syncR.Width, syncR.Height, 0.03f, 0.05f, 0.09f, 0.88f);
             DrawRectOutline(syncR.X, syncR.Y, syncR.Width, syncR.Height, hud.SyncOk ? 0.25f : 0.95f, hud.SyncOk ? 0.80f : 0.30f, hud.SyncOk ? 0.48f : 0.30f, 0.55f, 1f);
-            _text.Draw(hud.SyncText, syncR.X + 10f * s, syncR.Y + 11f * s, fSub, hud.SyncOk ? 0.45f : 1f, hud.SyncOk ? 0.96f : 0.45f, hud.SyncOk ? 0.62f : 0.45f, 1f, bold: true, mono: true);
+            _text.Draw(hud.SyncText, syncR.X + 10f * s, syncR.Y + 10f * s, fSub, hud.SyncOk ? 0.45f : 1f, hud.SyncOk ? 0.96f : 0.45f, hud.SyncOk ? 0.62f : 0.45f, 1f, bold: true, mono: true);
         }
 
         private void DrawCursorModeBadge(int viewW, int viewH, GlHudState hud, float s)
         {
-            string badge = null;
+            string badge = "";
             float r = 0.24f, g = 0.74f, b = 0.98f;
-            if (hud.TargetMode != HudTargetMode.None)
+            switch (hud.TargetMode)
             {
-                switch (hud.TargetMode)
-                {
-                    case HudTargetMode.Move: badge = "[이동] 지점 좌클릭"; break;
-                    case HudTargetMode.AttackMove: badge = "[공격이동] 진격 지점 좌클릭"; r = 0.98f; g = 0.58f; b = 0.22f; break;
-                    case HudTargetMode.Attack: badge = "[집중공격] 적 클릭"; r = 0.98f; g = 0.36f; b = 0.36f; break;
-                    case HudTargetMode.Patrol: badge = "[순찰] 지점 좌클릭"; r = 0.76f; g = 0.52f; b = 0.98f; break;
-                    case HudTargetMode.Rally: badge = "[집결지] 합류 지점 좌클릭"; break;
-                    case HudTargetMode.Build: badge = $"[건설: {(hud.BuildPlacementKind.HasValue ? GetBuildingKoreanName(hud.BuildPlacementKind.Value) : "")}] 지면 좌클릭"; r = 0.98f; g = 0.76f; b = 0.22f; break;
-                    case HudTargetMode.Demolish: badge = "[철거·취소] 아군 건물 클릭"; r = 0.98f; g = 0.36f; b = 0.48f; break;
-                }
+                case HudTargetMode.Move: badge = "[이동] 지점 좌클릭"; break;
+                case HudTargetMode.Attack: badge = "[공격] 땅=공격이동 · 적=점사"; r = 0.98f; g = 0.58f; b = 0.22f; break;
+                case HudTargetMode.Rally: badge = "[집결지] 합류 지점 좌클릭"; break;
+                case HudTargetMode.Build: badge = $"[건설: {(hud.BuildPlacementKind.HasValue ? GetBuildingKoreanName(hud.BuildPlacementKind.Value) : "")}] 부족 시 자동예약"; r = 0.98f; g = 0.76f; b = 0.22f; break;
+                case HudTargetMode.Demolish: badge = "[철거·취소] 아군 건물 클릭"; r = 0.98f; g = 0.36f; b = 0.48f; break;
             }
-            else if (hud.CentralTab != HudCentralTab.Combat)
-            {
-                switch (hud.CentralTab)
-                {
-                    case HudCentralTab.Prod: badge = "[생산·채집] 우클릭=전투복귀"; r = 0.22f; g = 0.86f; b = 0.58f; break;
-                    case HudCentralTab.Build: badge = "[건설] 우클릭=전투복귀"; r = 0.98f; g = 0.76f; b = 0.22f; break;
-                    case HudCentralTab.Research: badge = "[연구] 우클릭=전투복귀"; r = 0.76f; g = 0.52f; b = 0.98f; break;
-                    case HudCentralTab.Building: badge = "[건물 선택] 우클릭=전투복귀"; r = 0.96f; g = 0.46f; b = 0.72f; break;
-                }
-            }
-            if (string.IsNullOrEmpty(badge)) return;
-
             int f = Math.Max(10, (int)Math.Round(11f * s));
             float bw = _text.Measure(badge, f, bold: true).Width + 14f * s;
             float bh = 22f * s;
@@ -1325,34 +1378,171 @@ namespace LockstepKit.Playtest.Rendering
             _text.DrawCentered(badge, bx + bw * 0.5f, by + bh * 0.5f, f, Math.Min(1f, r + 0.25f), Math.Min(1f, g + 0.25f), Math.Min(1f, b + 0.25f), 1f, bold: true);
         }
 
+        private void DrawUnitHoverTooltip(int viewW, int viewH, PlaytestRtsSystem rts, GlHudState hud, float s)
+        {
+            var u = rts.FindUnit(hud.HoveredUnitId);
+            if (u == null || u.Hp <= 0) return;
+
+            var race = rts.GetPlayerRace(u.OwnerId);
+            var auto = rts.GetPlayerAuto(u.OwnerId);
+            bool isBldg = PlaytestRtsSystem.IsBuilding(u.Kind);
+            bool isAlly = u.OwnerId == hud.ControlledPlayerId;
+
+            string name = isBldg
+                ? StarCraftSpecs.GetBuildingName(u.Kind, race)
+                : (u.Kind == UnitKind.Worker ? StarCraftSpecs.GetWorkerName(race) : GetUnitKoreanName(u.Kind));
+
+            // 활성 상태 배지
+            string tags = "";
+            if (u.IsFlying) tags += " [공중]";
+            if (u.IsSieged) tags += " [시즈모드]";
+            if (u.IsBurrowed) tags += " [매복]";
+            if (u.StimTicksLeft > 0) tags += " [스팀팩]";
+            if (u.PlagueTicksLeft > 0) tags += " [플레이그]";
+            if (u.IsUnderConstruction) tags += $" [건설 {(u.BuildTotalTicks > 0 ? u.BuildProgress * 100 / u.BuildTotalTicks : 0)}%]";
+
+            string ownerTag = $"{StarCraftSpecs.GetRaceKoreanName(race)} · P{u.OwnerId}{(isAlly ? " 아군" : " 적")}";
+
+            // 스탯 줄 구성
+            string lineStat;
+            string lineWeapon = null;
+            if (isBldg)
+            {
+                int totalArm = u.Armor + auto.ArmorLv;
+                lineStat = $"크기: 대형 · 방어: {totalArm}{(auto.ArmorLv > 0 ? $"(+{auto.ArmorLv})" : "")}";
+                if (u.Kind == UnitKind.Turret)
+                {
+                    StarCraftSpecs.GetBuildingStats(UnitKind.Turret, race, out _, out _, out _, out int gD, out int aD, out int rng, out _, out var dt);
+                    string dtStr = StarCraftSpecs.GetDamageTypeKoreanName(dt);
+                    lineWeapon = $"대지 {gD + auto.WeaponLv * 2} / 대공 {aD + auto.WeaponLv * 2} ({dtStr}) · 사거리 {rng / 1000.0:F1}m";
+                }
+                else if (u.TrainQueue.Count > 0)
+                {
+                    int pct = u.TrainTotalTicks > 0 ? ClampInt(u.TrainProgress * 100 / u.TrainTotalTicks, 0, 100) : 0;
+                    lineWeapon = $"생산 중: {GetUnitKoreanName(u.TrainQueue[0])} {pct}% (대기 {u.TrainQueue.Count}기)";
+                }
+            }
+            else if (u.Kind == UnitKind.Worker)
+            {
+                lineStat = $"크기: 소형 · 방어: {u.Armor + auto.ArmorLv} · 이속: {u.SpeedPerTickMm * 20 / 1000.0:F1}m/s";
+                lineWeapon = $"근접 공격: 5 (일반) · 적재량: {u.CarryAmount}";
+            }
+            else
+            {
+                ref readonly var sp = ref StarCraftSpecs.GetSpec(u.Kind);
+                int totalArm = sp.Armor + auto.ArmorLv * sp.ArmorPerUpgrade;
+                int effSpd = u.StimTicksLeft > 0 ? u.SpeedPerTickMm * 135 / 100 : u.SpeedPerTickMm;
+                lineStat = $"크기: {StarCraftSpecs.GetSizeKoreanName(sp.Size)} · 방어: {totalArm}{(auto.ArmorLv > 0 ? $"(+{auto.ArmorLv * sp.ArmorPerUpgrade})" : "")} · 이속: {effSpd * 20 / 1000.0:F1}m/s";
+
+                if (u.Kind == UnitKind.SiegeTank && u.IsSieged)
+                {
+                    int sd = StarCraftSpecs.SiegeDamage + auto.WeaponLv * StarCraftSpecs.SiegeDamagePerUpgrade;
+                    lineWeapon = $"대지: {sd} (폭발·광역) · 사거리 4.2~21.5m · 대공 불가";
+                }
+                else if (sp.GroundDamage > 0 || sp.AirDamage > 0)
+                {
+                    string gPart = sp.GroundDamage > 0
+                        ? $"대지 {sp.GroundDamage + auto.WeaponLv * sp.GroundDamagePerUpgrade}({StarCraftSpecs.GetDamageTypeKoreanName(sp.GroundDamageType)})"
+                        : "대지 불가";
+                    string aPart = sp.AirDamage > 0
+                        ? $"대공 {sp.AirDamage + auto.WeaponLv * sp.AirDamagePerUpgrade}({StarCraftSpecs.GetDamageTypeKoreanName(sp.AirDamageType)})"
+                        : "대공 불가";
+                    int maxR = Math.Max(sp.GroundRangeMm, sp.AirRangeMm) + (u.Kind == UnitKind.Marine && auto.WeaponLv >= 1 ? 1_400 : 0);
+                    lineWeapon = $"{gPart} · {aPart} · {maxR / 1000.0:F1}m";
+                }
+                else if (u.Kind == UnitKind.Carrier)
+                {
+                    lineWeapon = "인터셉터 원격 공격 · 사거리 15.5m (지/공)";
+                }
+            }
+
+            string lineGimmick = StarCraftSpecs.GetUnitGimmickSummary(u.Kind, race, u.IsSieged, u.IsBurrowed, u.MinesLeft);
+
+            int fTitle = Math.Max(11, (int)Math.Round(12.5f * s));
+            int fSub = Math.Max(9, (int)Math.Round(10.5f * s));
+            int fTiny = Math.Max(9, (int)Math.Round(9.8f * s));
+
+            float ip = 10f * s;
+            float lineH = 16f * s;
+            float vitalsH = 17f * s + (u.MaxShield > 0 ? 15f * s : 0f) + (u.MaxEnergy > 0 ? 15f * s : 0f);
+            float cardW = Math.Max(268f * s, Math.Min(355f * s, _text.Measure(lineGimmick, fTiny, bold: false).Width + ip * 2 + 12f * s));
+            if (lineWeapon != null)
+                cardW = Math.Max(cardW, _text.Measure(lineWeapon, fSub, bold: false).Width + ip * 2 + 10f * s);
+            cardW = Math.Min(370f * s, cardW);
+
+            float cardH = ip * 2 + 21f * s + 4f * s + vitalsH + 6f * s + lineH + (lineWeapon != null ? lineH : 0f) + (!string.IsNullOrEmpty(lineGimmick) ? lineH + 3f * s : 0f);
+
+            float offsetY = hud.TargetMode != HudTargetMode.None ? 44f : 18f;
+            float bx = hud.MousePos.X + 18f;
+            float by = hud.MousePos.Y + offsetY;
+            if (bx + cardW > viewW - 10f) bx = hud.MousePos.X - cardW - 14f;
+            if (by + cardH > viewH - 10f) by = hud.MousePos.Y - cardH - 14f;
+            bx = Clamp(bx, 8f, viewW - cardW - 8f);
+            by = Clamp(by, 8f, viewH - cardH - 8f);
+
+            OpenGlViewport.GetPlayerRgb(u.OwnerId, out float pr, out float pg, out float pb);
+            DrawGlassPanel(new RectangleF(bx, by, cardW, cardH), 0.04f, 0.07f, 0.12f, 0.94f, isAlly ? 0.30f : 0.96f, isAlly ? 0.80f : 0.36f, isAlly ? 1.0f : 0.38f, 0.88f);
+            FillRect(bx, by, cardW, 2.5f * s, pr, pg, pb, 0.98f);
+
+            float x = bx + ip;
+            float cw = cardW - ip * 2;
+            float y = by + ip;
+
+            // 1) 이름 + 상태 + 소속
+            FillRect(x, y + 4f * s, 8f * s, 8f * s, pr, pg, pb, 1f);
+            _text.Draw(name + tags, x + 12f * s, y, fTitle, 0.96f, 0.98f, 1f, 1f, bold: true);
+            _text.DrawRight(ownerTag, bx + cardW - ip, y + 1f * s, fTiny, isAlly ? 0.56f : 1f, isAlly ? 0.90f : 0.56f, isAlly ? 1f : 0.56f, 0.96f, bold: true);
+            y += 22f * s;
+
+            // 2) HP / 쉴드 / 에너지 바
+            DrawTooltipBar(x, y, cw, $"HP {u.Hp}/{u.MaxHp}", (float)u.Hp / Math.Max(1, u.MaxHp), 0.28f, 0.88f, 0.50f, fTiny, s);
+            y += 16f * s;
+            if (u.MaxShield > 0)
+            {
+                DrawTooltipBar(x, y, cw, $"쉴드 {u.Shield}/{u.MaxShield}", (float)u.Shield / Math.Max(1, u.MaxShield), 0.24f, 0.84f, 1.0f, fTiny, s);
+                y += 15f * s;
+            }
+            if (u.MaxEnergy > 0)
+            {
+                DrawTooltipBar(x, y, cw, $"에너지 {u.Energy / 10}/{u.MaxEnergy / 10}", (float)u.Energy / Math.Max(1, u.MaxEnergy), 0.76f, 0.44f, 1.0f, fTiny, s);
+                y += 15f * s;
+            }
+
+            y += 4f * s;
+            FillRect(x, y, cw, 1f, 0.45f, 0.56f, 0.70f, 0.28f);
+            y += 5f * s;
+
+            // 3) 스탯 · 무기 · 기믹 설명
+            _text.Draw(lineStat, x, y, fSub, 0.84f, 0.90f, 0.96f, 0.96f);
+            y += lineH;
+            if (lineWeapon != null)
+            {
+                _text.Draw(lineWeapon, x, y, fSub, 0.98f, 0.86f, 0.46f, 0.98f, bold: true);
+                y += lineH;
+            }
+            if (!string.IsNullOrEmpty(lineGimmick))
+            {
+                _text.Draw(lineGimmick, x, y + 1f * s, fTiny, 0.55f, 0.92f, 1.0f, 0.96f);
+            }
+        }
+
+        private void DrawTooltipBar(float x, float y, float w, string label, float ratio, float r, float g, float b, int fontSz, float s)
+        {
+            float barX = x + 98f * s;
+            float barW = Math.Max(40f * s, w - 98f * s);
+            _text.Draw(label, x, y, fontSz, Math.Min(1f, r + 0.22f), Math.Min(1f, g + 0.18f), Math.Min(1f, b + 0.18f), 1f, bold: true, mono: true);
+            FillRect(barX, y + 4f * s, barW, 6f * s, 0.10f, 0.14f, 0.20f, 0.95f);
+            FillRect(barX, y + 4f * s, barW * Clamp(ratio, 0f, 1f), 6f * s, r, g, b, 0.96f);
+        }
+
         #endregion
 
-        #region 2D 그리기 프리미티브 & 헬퍼
-
-        private void DrawTabPill(RectangleF r, string key, string label, HudCentralTab tab, bool active, bool hover, float s)
-        {
-            float ar = 0.12f, ag = 0.45f, ab = 0.62f;
-            if (tab == HudCentralTab.Prod) { ar = 0.08f; ag = 0.54f; ab = 0.36f; }
-            else if (tab == HudCentralTab.Build) { ar = 0.65f; ag = 0.36f; ab = 0.06f; }
-            else if (tab == HudCentralTab.Research) { ar = 0.46f; ag = 0.20f; ab = 0.70f; }
-
-            if (active)
-                FillRect(r.X, r.Y, r.Width, r.Height, ar, ag, ab, 0.92f);
-            else
-                FillRect(r.X, r.Y, r.Width, r.Height, hover ? 0.16f : 0.08f, hover ? 0.22f : 0.12f, hover ? 0.32f : 0.20f, 0.85f);
-
-            DrawRectOutline(r.X, r.Y, r.Width, r.Height, active ? Math.Min(1f, ar + 0.35f) : 0.45f, active ? Math.Min(1f, ag + 0.35f) : 0.55f, active ? Math.Min(1f, ab + 0.35f) : 0.68f, active ? 0.92f : 0.30f, 1.2f);
-
-            int f = Math.Max(10, (int)Math.Round(12f * s));
-            float kw = DrawKeycap(r.X + 6f * s, r.Y + (r.Height - 16f * s) * 0.5f, key, s);
-            _text.Draw(label, r.X + 6f * s + kw + 6f * s, r.Y + (r.Height - f) * 0.5f - 1f, f, active ? 1f : 0.78f, active ? 1f : 0.84f, active ? 1f : 0.92f, 1f, bold: true);
-        }
+        #region 2D 프리미티브 & 헬퍼
 
         private void DrawButton(RectangleF r, string key, string title, string sub, bool active, bool toggleOn, bool warn, bool hover, float s)
         {
             float bgR = 0.12f, bgG = 0.16f, bgB = 0.24f, bgA = 0.88f;
             float bdR = 0.50f, bdG = 0.60f, bdB = 0.74f, bdA = 0.32f;
-
             if (active) { bgR = 0.08f; bgG = 0.45f; bgB = 0.62f; bgA = 0.95f; bdR = 0.28f; bdG = 0.80f; bdB = 1.0f; bdA = 0.95f; }
             else if (warn) { bgR = 0.52f; bgG = 0.24f; bgB = 0.08f; bgA = 0.90f; bdR = 0.98f; bdG = 0.70f; bdB = 0.22f; bdA = 0.85f; }
             else if (toggleOn) { bgR = 0.10f; bgG = 0.42f; bgB = 0.24f; bgA = 0.88f; bdR = 0.30f; bdG = 0.88f; bdB = 0.52f; bdA = 0.85f; }
@@ -1371,9 +1561,7 @@ namespace LockstepKit.Playtest.Rendering
             int fTitle = Math.Max(10, (int)Math.Round(12f * s));
             int fSub = Math.Max(9, (int)Math.Round(9.5f * s));
             if (string.IsNullOrEmpty(sub))
-            {
                 _text.Draw(title, textX, r.Y + (r.Height - fTitle) * 0.5f - 1f, fTitle, 0.95f, 0.97f, 1f, 1f, bold: true);
-            }
             else
             {
                 _text.Draw(title, textX, r.Y + 4f * s, fTitle, 0.95f, 0.97f, 1f, 1f, bold: true);
@@ -1381,7 +1569,7 @@ namespace LockstepKit.Playtest.Rendering
             }
         }
 
-        private void DrawCompactSlotButton(RectangleF r, string key, string label, string sub, bool toggleOn, bool hover, float s, bool warn = false)
+        private void DrawCompactSlot(RectangleF r, string key, string label, bool toggleOn, bool hover, float s, bool warn = false)
         {
             float bgR = toggleOn ? 0.10f : (warn ? 0.50f : (hover ? 0.20f : 0.12f));
             float bgG = toggleOn ? 0.42f : (warn ? 0.16f : (hover ? 0.26f : 0.16f));
@@ -1389,18 +1577,15 @@ namespace LockstepKit.Playtest.Rendering
             FillRect(r.X, r.Y, r.Width, r.Height, bgR, bgG, bgB, 0.90f);
             DrawRectOutline(r.X, r.Y, r.Width, r.Height, toggleOn ? 0.30f : 0.50f, toggleOn ? 0.88f : 0.60f, toggleOn ? 0.52f : 0.74f, toggleOn ? 0.85f : 0.34f, 1f);
 
+            int f = Math.Max(10, (int)Math.Round(10.5f * s));
             if (!string.IsNullOrEmpty(key))
-                DrawKeycap(r.X + 3f, r.Y + 3f, key, s * 0.88f);
-
-            int f = Math.Max(10, (int)Math.Round(11f * s));
-            if (string.IsNullOrEmpty(sub))
             {
-                _text.DrawCentered(label, r.X + r.Width * 0.5f, r.Y + r.Height * 0.62f, f, 0.94f, 0.97f, 1f, 1f, bold: true);
+                DrawKeycap(r.X + 3f, r.Y + 2.5f, key, s * 0.82f);
+                _text.DrawCentered(label, r.X + r.Width * 0.5f, r.Y + r.Height * 0.68f, f, 0.94f, 0.97f, 1f, 1f, bold: true);
             }
             else
             {
-                _text.DrawCentered(label, r.X + r.Width * 0.5f, r.Y + r.Height * 0.50f, f, 0.94f, 0.97f, 1f, 1f, bold: true);
-                _text.DrawCentered(sub, r.X + r.Width * 0.5f, r.Y + r.Height * 0.82f, Math.Max(9, f - 1), 0.55f, 0.88f, 1f, 1f, bold: true, mono: true);
+                _text.DrawCentered(label, r.X + r.Width * 0.5f, r.Y + r.Height * 0.5f, f, 0.94f, 0.97f, 1f, 1f, bold: true);
             }
         }
 
@@ -1416,12 +1601,6 @@ namespace LockstepKit.Playtest.Rendering
             return w;
         }
 
-        private static void DrawEmptySlot(RectangleF r)
-        {
-            FillRect(r.X, r.Y, r.Width, r.Height, 0.04f, 0.06f, 0.10f, 0.35f);
-            DrawRectOutline(r.X, r.Y, r.Width, r.Height, 0.35f, 0.42f, 0.52f, 0.22f, 1f);
-        }
-
         private static void DrawGlassPanel(RectangleF r, float bgR, float bgG, float bgB, float bgA, float bdR, float bdG, float bdB, float bdA)
         {
             FillRect(r.X, r.Y, r.Width, r.Height, bgR, bgG, bgB, bgA);
@@ -1432,59 +1611,79 @@ namespace LockstepKit.Playtest.Rendering
         {
             GlNative.glColor4f(r, g, b, a);
             GlNative.glBegin(GlNative.GL_QUADS);
-            GlNative.glVertex2f(x, y);
-            GlNative.glVertex2f(x + w, y);
-            GlNative.glVertex2f(x + w, y + h);
-            GlNative.glVertex2f(x, y + h);
+            GlNative.glVertex2f(x, y); GlNative.glVertex2f(x + w, y); GlNative.glVertex2f(x + w, y + h); GlNative.glVertex2f(x, y + h);
             GlNative.glEnd();
         }
 
-        private static void DrawRectOutline(float x, float y, float w, float h, float r, float g, float b, float a, float lineWidth)
+        private static void DrawRectOutline(float x, float y, float w, float h, float r, float g, float b, float a, float lw)
         {
-            GlNative.glLineWidth(lineWidth);
+            GlNative.glLineWidth(lw);
             GlNative.glColor4f(r, g, b, a);
             GlNative.glBegin(GlNative.GL_LINE_LOOP);
-            GlNative.glVertex2f(x + 0.5f, y + 0.5f);
-            GlNative.glVertex2f(x + w - 0.5f, y + 0.5f);
-            GlNative.glVertex2f(x + w - 0.5f, y + h - 0.5f);
-            GlNative.glVertex2f(x + 0.5f, y + h - 0.5f);
+            GlNative.glVertex2f(x + 0.5f, y + 0.5f); GlNative.glVertex2f(x + w - 0.5f, y + 0.5f);
+            GlNative.glVertex2f(x + w - 0.5f, y + h - 0.5f); GlNative.glVertex2f(x + 0.5f, y + h - 0.5f);
+            GlNative.glEnd();
+        }
+
+        private static void DrawDisc2D(float cx, float cy, float rad, float r, float g, float b, float a)
+        {
+            const int segs = 18;
+            GlNative.glColor4f(r, g, b, a);
+            GlNative.glBegin(GlNative.GL_TRIANGLE_FAN);
+            GlNative.glVertex2f(cx, cy);
+            for (int i = 0; i <= segs; i++)
+            {
+                double ang = i * (Math.PI * 2.0 / segs);
+                GlNative.glVertex2f(cx + (float)Math.Cos(ang) * rad, cy + (float)Math.Sin(ang) * rad);
+            }
+            GlNative.glEnd();
+        }
+
+        private static void DrawCircleOutline2D(float cx, float cy, float rad, float r, float g, float b, float a, float lw)
+        {
+            const int segs = 18;
+            GlNative.glLineWidth(lw);
+            GlNative.glColor4f(r, g, b, a);
+            GlNative.glBegin(GlNative.GL_LINE_LOOP);
+            for (int i = 0; i < segs; i++)
+            {
+                double ang = i * (Math.PI * 2.0 / segs);
+                GlNative.glVertex2f(cx + (float)Math.Cos(ang) * rad, cy + (float)Math.Sin(ang) * rad);
+            }
             GlNative.glEnd();
         }
 
         private void AddHit(RectangleF r, HudActionKind action, int param)
             => _hits.Add(new HudHitRegion { Bounds = r, Action = action, Param = param });
 
-        private static int GetMaxTrainProgressPct(PlaytestRtsSystem rts, int ownerId, UnitKind unitKind, out int totalQueued)
+        private static int GetActiveCombatTrainPct(PlaytestRtsSystem rts, int ownerId, out UnitKind kind)
         {
-            totalQueued = 0;
+            kind = UnitKind.Infantry;
             int maxPct = 0;
             for (int i = 0; i < rts.Units.Count; i++)
             {
                 var u = rts.Units[i];
-                if (u.OwnerId != ownerId || u.Hp <= 0 || u.IsUnderConstruction || u.TrainQueue.Count == 0) continue;
-                for (int q = 0; q < u.TrainQueue.Count; q++)
-                    if (u.TrainQueue[q] == unitKind) totalQueued++;
-                if (u.TrainQueue[0] == unitKind && u.TrainTotalTicks > 0)
-                {
-                    int pct = ClampInt(u.TrainProgress * 100 / u.TrainTotalTicks, 0, 100);
-                    if (pct > maxPct) maxPct = pct;
-                }
+                if (u.OwnerId != ownerId || u.Hp <= 0 || u.IsUnderConstruction || u.TrainQueue.Count == 0 || u.TrainTotalTicks <= 0) continue;
+                var qk = u.TrainQueue[0];
+                if (!PlaytestRtsSystem.IsCombatUnit(qk)) continue;
+                int pct = ClampInt(u.TrainProgress * 100 / u.TrainTotalTicks, 0, 100);
+                if (pct >= maxPct) { maxPct = pct; kind = qk; }
             }
             return maxPct;
         }
 
-        public static string GetBuildingKoreanName(UnitKind kind)
+        private static bool HasCompletedProducerFor(PlaytestRtsSystem rts, int ownerId, UnitKind unitKind)
+            => rts.CountUnitsOfKind(ownerId, PlaytestRtsSystem.GetProducerBuilding(unitKind), completedOnly: true) > 0;
+
+        public static string GetUnitKoreanName(UnitKind kind)
         {
-            switch (kind)
-            {
-                case UnitKind.Base: return "본진";
-                case UnitKind.Barracks: return "병영";
-                case UnitKind.Range: return "사격장";
-                case UnitKind.Factory: return "군수공장";
-                case UnitKind.Turret: return "방어포탑";
-                default: return kind.ToString();
-            }
+            if (StarCraftSpecs.HasCombatSpec(kind)) return StarCraftSpecs.GetSpec(kind).FullName;
+            if (kind == UnitKind.Worker) return "일꾼";
+            return kind.ToString();
         }
+
+        public static string GetBuildingKoreanName(UnitKind kind, RaceKind race = RaceKind.Terran)
+            => StarCraftSpecs.GetBuildingName(kind, race);
 
         public static string GetResearchKoreanName(ResearchKind kind)
         {
@@ -1504,20 +1703,11 @@ namespace LockstepKit.Playtest.Rendering
         public void ReleaseGlResources()
         {
             _text.ReleaseGlResources();
-            if (_minimapTerrainTex != 0)
-            {
-                _texTmp[0] = _minimapTerrainTex;
-                GlNative.glDeleteTextures(1, _texTmp);
-                _minimapTerrainTex = 0;
-            }
+            if (_minimapTerrainTex != 0) { _texTmp[0] = _minimapTerrainTex; GlNative.glDeleteTextures(1, _texTmp); _minimapTerrainTex = 0; }
             _cachedMiniTerrainRev = -1;
         }
 
-        public void Dispose()
-        {
-            ReleaseGlResources();
-            _text.Dispose();
-        }
+        public void Dispose() { ReleaseGlResources(); _text.Dispose(); }
 
         #endregion
     }

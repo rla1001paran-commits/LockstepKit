@@ -69,9 +69,47 @@ namespace LockstepKit.Playtest
         internal byte[] RawHeights => _heights;
         internal byte[] RawBuildingBlocked => _buildingBlocked;
 
+        /// <summary>스타크래프트 '더 헌터(The Hunters)' 8인 방사형 본진·앞마당 좌표 (타일 단위).</summary>
+        public readonly struct HuntersBaseLayout
+        {
+            public readonly int MainX, MainY;
+            public readonly int NatX, NatY;
+            public readonly int RampFromX, RampFromY, RampToX, RampToY;
+            public readonly int OutDirX, OutDirY; // 본진 중심 → 외곽(미네랄 배치 방향)
+
+            public HuntersBaseLayout(int mx, int my, int nx, int ny, int rfx, int rfy, int rtx, int rty, int odx, int ody)
+            {
+                MainX = mx; MainY = my;
+                NatX = nx; NatY = ny;
+                RampFromX = rfx; RampFromY = rfy;
+                RampToX = rtx; RampToY = rty;
+                OutDirX = odx; OutDirY = ody;
+            }
+        }
+
+        public static readonly HuntersBaseLayout[] HuntersBases =
+        {
+            // P1: 12시
+            new HuntersBaseLayout(128, 30,  128, 72,  128, 48, 128, 57,   0, -1),
+            // P2: 1시 (북동)
+            new HuntersBaseLayout(204, 52,  176, 80,  191, 65, 184, 72,   1, -1),
+            // P3: 3시
+            new HuntersBaseLayout(226, 128, 184, 128, 208, 128, 199, 128, 1,  0),
+            // P4: 5시 (남동)
+            new HuntersBaseLayout(204, 204, 176, 176, 191, 191, 184, 184, 1,  1),
+            // P5: 6시
+            new HuntersBaseLayout(128, 226, 128, 184, 128, 208, 128, 199, 0,  1),
+            // P6: 7시 (남서)
+            new HuntersBaseLayout(52, 204,  80, 176,  65, 191, 72, 184,  -1,  1),
+            // P7: 9시
+            new HuntersBaseLayout(30, 128,  72, 128,  48, 128, 57, 128,  -1,  0),
+            // P8: 11시 (북서)
+            new HuntersBaseLayout(52, 52,   80, 80,   65, 65,  72, 72,   -1, -1),
+        };
+
         public TerrainMap()
         {
-            BuildDefault2v2RiverMap();
+            BuildHuntersMap();
         }
 
         public TileTerrain GetTile(int tx, int ty)
@@ -349,6 +387,116 @@ namespace LockstepKit.Playtest
         /// - 정중앙 (128,128): 얕은 물 분지 한가운데 솟아오른 Level 2 "왕좌의 고지"(반경 22) + 4방향 광폭 경사로
         /// - 산맥 능선(Obstacle) + 깊은 물 호수로 중앙과 외곽 4방 채널을 자연 분리
         /// </summary>
+        /// <summary>
+        /// 스타크래프트 '더 헌터(The Hunters)' 스타일 8인 FFA 해안 군도 입체 지형맵 (256x256):
+        /// - 외곽 전역 깊은 바다(DeepWater) + 8개 본진 사이로 파고드는 해안 만(Bay) & 얕은 바다 해변(ShallowWater)
+        /// - 12·1·3·5·6·7·9·11시 8개 고지대(Level 2) 반도 본진 요새 + 좁은 언덕 초크 경사로(Ramp)
+        /// - 8개 앞마당(Natural) 평지 + 정중앙 얕은 바다 분지·4방 깊은 바다 석호·중앙 전략 고지대
+        /// - 지상 유닛은 해안·초크·여울목을 따라 기동, 공중 유닛은 깊은 바다를 가로질러 직선 침투 가능!
+        /// </summary>
+        public void BuildHuntersMap()
+        {
+            Array.Clear(_buildingBlocked, 0, _buildingBlocked.Length);
+
+            // 1) 맵 전체를 깊은 바다(DeepWater)로 초기화 — 외곽 4코너와 해안선이 자연스러운 대양으로 펼쳐짐
+            for (int i = 0; i < TotalTiles; i++)
+            {
+                _tiles[i] = TileTerrain.DeepWater;
+                _heights[i] = 0;
+            }
+
+            // 2) 중앙 대륙 & 8개 본진 반도 육지 생성 (얕은 바다 해변 테두리 → 평지 육지)
+            FillCircle(128, 128, 108, TileTerrain.ShallowWater, 0);
+            FillCircle(128, 128, 101, TileTerrain.Ground, 1);
+
+            for (int i = 0; i < HuntersBases.Length; i++)
+            {
+                var hb = HuntersBases[i];
+                // 각 본진 외곽 얕은 해변 + 육지 반도 연결
+                FillCircle(hb.MainX, hb.MainY, 29, TileTerrain.ShallowWater, 0);
+                FillCircle(hb.MainX, hb.MainY, 26, TileTerrain.Ground, 1);
+                FillCapsule(hb.MainX, hb.MainY, 128, 128, 17, TileTerrain.Ground, 1);
+            }
+
+            // 3) 8개 진영(본진 + 앞마당) 완전 분리:
+            //    외곽 깊은 바다 만(r=126 → r=76) + 내곽 암벽 능선(r=76 → r=47)으로
+            //    인접 진영의 본진과 앞마당 사이 측면 직통로를 완전히 차단 → 중앙 광장을 통해서만 러쉬 가능 (정통 헌터 러쉬거리!)
+            //    8개 섹터 경계 각도: -67.5° + k * 45° (cos/sin x1000 정수 테이블)
+            int[,] sectorDir =
+            {
+                {  383, -924 }, // 12시-1시 사이
+                {  924, -383 }, // 1시-3시 사이
+                {  924,  383 }, // 3시-5시 사이
+                {  383,  924 }, // 5시-6시 사이
+                { -383,  924 }, // 6시-7시 사이
+                { -924,  383 }, // 7시-9시 사이
+                { -924, -383 }, // 9시-11시 사이
+                { -383, -924 }, // 11시-12시 사이
+            };
+            for (int i = 0; i < 8; i++)
+            {
+                int dx = sectorDir[i, 0];
+                int dy = sectorDir[i, 1];
+
+                // 외곽 바다 만 (r = 126 → r = 74): 본진 반도 사이를 깊은 바다와 얕은 해변으로 분리
+                int seaStartX = Clamp(128 + dx * 126 / 1000, 2, Width - 3);
+                int seaStartY = Clamp(128 + dy * 126 / 1000, 2, Height - 3);
+                int seaEndX = 128 + dx * 74 / 1000;
+                int seaEndY = 128 + dy * 74 / 1000;
+                FillCapsule(seaStartX, seaStartY, seaEndX, seaEndY, 10, TileTerrain.ShallowWater, 0);
+                FillCapsule(seaStartX, seaStartY, seaEndX, seaEndY, 7, TileTerrain.DeepWater, 0);
+
+                // 앞마당 분리 암벽 능선 (r = 76 → r = 47): 인접 앞마당 간 측면 이동 완전 차단 + 앞마당 입구 초크 형성!
+                int cliffStartX = 128 + dx * 76 / 1000;
+                int cliffStartY = 128 + dy * 76 / 1000;
+                int cliffEndX = 128 + dx * 47 / 1000;
+                int cliffEndY = 128 + dy * 47 / 1000;
+                FillCapsule(cliffStartX, cliffStartY, cliffEndX, cliffEndY, 5, TileTerrain.Obstacle, 3);
+                // 앞마당 입구 끝단 바위 곶 (선명한 초크 포인트)
+                FillCircle(cliffEndX, cliffEndY, 6, TileTerrain.Obstacle, 3);
+            }
+
+            // 5) 정중앙 해협 분지 (얕은 바다 반경 30 + 4대각선 깊은 바다 석호) + 중앙 왕좌 고지대(반경 18) + 4방 경사로
+            FillCircle(128, 128, 30, TileTerrain.ShallowWater, 0);
+            FillCircle(105, 105, 6, TileTerrain.DeepWater, 0);
+            FillCircle(151, 105, 6, TileTerrain.DeepWater, 0);
+            FillCircle(105, 151, 6, TileTerrain.DeepWater, 0);
+            FillCircle(151, 151, 6, TileTerrain.DeepWater, 0);
+
+            FillCircle(128, 128, 18, TileTerrain.Ground, 2);
+            FillCapsule(128, 111, 128, 105, 4, TileTerrain.Ramp, 1); // 북
+            FillCapsule(128, 145, 128, 151, 4, TileTerrain.Ramp, 1); // 남
+            FillCapsule(111, 128, 105, 128, 4, TileTerrain.Ramp, 1); // 서
+            FillCapsule(145, 128, 151, 128, 4, TileTerrain.Ramp, 1); // 동
+            // 4방향 경사로 앞 착지 여울목 평지
+            FillCircle(128, 101, 5, TileTerrain.Ground, 1);
+            FillCircle(128, 155, 5, TileTerrain.Ground, 1);
+            FillCircle(101, 128, 5, TileTerrain.Ground, 1);
+            FillCircle(155, 128, 5, TileTerrain.Ground, 1);
+            FillCircle(128, 128, 11, TileTerrain.Ground, 2);
+
+            // 6) 8개 방사형 고지대 본진 (Level 2, 반경 23) + 중앙 방향 초크 경사로(Ramp) + 앞마당 평지 보장
+            for (int i = 0; i < HuntersBases.Length; i++)
+            {
+                var hb = HuntersBases[i];
+                FillCircle(hb.MainX, hb.MainY, 23, TileTerrain.Ground, 2);
+                FillCapsule(hb.RampFromX, hb.RampFromY, hb.RampToX, hb.RampToY, 4, TileTerrain.Ramp, 1);
+                FillCircle(hb.MainX, hb.MainY, 15, TileTerrain.Ground, 2);
+                FillCircle(hb.NatX, hb.NatY, 11, TileTerrain.Ground, 1);
+            }
+
+            // 7) 최외곽 2타일은 깊은 바다로 마감 (지도 경계 자연 처리)
+            FillRect(0, 0, Width - 1, 1, TileTerrain.DeepWater, 0);
+            FillRect(0, Height - 2, Width - 1, Height - 1, TileTerrain.DeepWater, 0);
+            FillRect(0, 0, 1, Height - 1, TileTerrain.DeepWater, 0);
+            FillRect(Width - 2, 0, Width - 1, Height - 1, TileTerrain.DeepWater, 0);
+
+            ComputeRampVisualHeights();
+            BuildSmoothVertexHeights();
+            Revision++;
+            NavRevision++;
+        }
+
         public void BuildDefault2v2RiverMap()
         {
             Array.Clear(_buildingBlocked, 0, _buildingBlocked.Length);
@@ -640,6 +788,17 @@ namespace LockstepKit.Playtest
                         _heights[idx] = height;
                     }
                 }
+            }
+        }
+
+        private void FillCapsule(int x0, int y0, int x1, int y1, int radius, TileTerrain terrain, byte height)
+        {
+            int steps = Math.Max(1, Math.Max(Math.Abs(x1 - x0), Math.Abs(y1 - y0)) * 2);
+            for (int i = 0; i <= steps; i++)
+            {
+                int cx = x0 + (x1 - x0) * i / steps;
+                int cy = y0 + (y1 - y0) * i / steps;
+                FillCircle(cx, cy, radius, terrain, height);
             }
         }
 

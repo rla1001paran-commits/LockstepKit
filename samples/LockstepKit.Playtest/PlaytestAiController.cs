@@ -5,9 +5,8 @@ using LockstepKit.Simulation.Commands;
 namespace LockstepKit.Playtest
 {
     /// <summary>
-    /// 1v1 로컬, 4인 데디케이티드 네트워크, 헤드리스 진단에 공용으로 쓰이는 결정론적 RTS AI 컨트롤러.
-    /// - 본진 1개 + 일꾼 1기 시작 → A/B 자원 균형 채집 → 전용 생산 건물(병영/사격장/공장) 건설 → 멀티 본진 확장
-    /// - 중앙 집중 대신 북/남/서/동 외곽 공격 채널·적 멀티 견제·중앙 고지를 번갈아 공략
+    /// 8인 FFA '더 헌터' · 3종족(테란·프로토스·저그) 스타크래프트 풀유닛 ·
+    /// 상대 병력 수/조합 분석 카운터 생산 · 본진/앞마당/3~4멀티 확장 · 극후반 인구 상한 총공격 대응 결정론적 RTS AI 컨트롤러.
     /// </summary>
     public static class PlaytestAiController
     {
@@ -18,6 +17,8 @@ namespace LockstepKit.Playtest
             void Train(UnitKind unitKind);
             void AttackMove(int[] unitIds, int xMm, int yMm);
             void Heal(int[] unitIds);
+            void AutoConstructAssist(int buildingId);
+            void Research(ResearchKind kind);
         }
 
         public sealed class CollectorSink : ICommandSink
@@ -53,6 +54,16 @@ namespace LockstepKit.Playtest
                 _collector.SetSelectedUnits(unitIds);
                 _collector.AddCustomCommand(1, Array.Empty<byte>());
             }
+
+            public void AutoConstructAssist(int buildingId)
+            {
+                _collector.AddCustomCommand(6, BitConverter.GetBytes(buildingId));
+            }
+
+            public void Research(ResearchKind kind)
+            {
+                _collector.AddCustomCommand(8, new byte[] { 0, (byte)kind });
+            }
         }
 
         public sealed class DirectSink : ICommandSink
@@ -66,6 +77,19 @@ namespace LockstepKit.Playtest
             public void Train(UnitKind unitKind) => _rts.IssueTrain(_playerId, (int)unitKind);
             public void AttackMove(int[] unitIds, int xMm, int yMm) => _rts.IssueMove(_playerId, unitIds, xMm, yMm, attackMove: true);
             public void Heal(int[] unitIds) => _rts.IssueHealAbility(_playerId, unitIds);
+            public void AutoConstructAssist(int buildingId) => _rts.IssueAutoConstructAssist(_playerId, buildingId);
+            public void Research(ResearchKind kind) => _rts.IssueResearchAction(_playerId, new byte[] { 0, (byte)kind });
+        }
+
+        private struct EnemyIntel
+        {
+            public int AlivePlayerCount;
+            public int RivalPlayerId;
+            public int EnemyCombatTotal;
+            public int EnemyAir;
+            public int EnemyGround;
+            public int EnemySmall;
+            public int EnemyLarge;
         }
 
         public static void Decide(
@@ -78,39 +102,95 @@ namespace LockstepKit.Playtest
         {
             int resA = rts.GetResourceA(playerId);
             int resB = rts.GetResourceB(playerId);
+            var race = rts.GetPlayerRace(playerId);
 
             var myBases = new List<PlaytestRtsSystem.UnitState>(4);
             var readyBases = new List<PlaytestRtsSystem.UnitState>(4);
+            int combatCount = 0;
+            int myAntiAir = 0;
+            int myAntiGround = 0;
             for (int i = 0; i < rts.Units.Count; i++)
             {
                 var u = rts.Units[i];
-                if (u.OwnerId == playerId && u.Hp > 0 && u.Kind == UnitKind.Base)
+                if (u.OwnerId != playerId || u.Hp <= 0) continue;
+                if (u.Kind == UnitKind.Base)
                 {
                     myBases.Add(u);
                     if (!u.IsUnderConstruction) readyBases.Add(u);
                 }
+                else if (PlaytestRtsSystem.IsCombatUnit(u.Kind))
+                {
+                    combatCount++;
+                    if (UnitCanHitAir(u.Kind)) myAntiAir++;
+                    if (UnitCanHitGround(u.Kind)) myAntiGround++;
+                }
             }
             var primaryBase = readyBases.Count > 0 ? readyBases[0] : (myBases.Count > 0 ? myBases[0] : null);
+            if (primaryBase == null) return;
 
-            // ── 0) 일꾼 A/B 자원 균형 배치 + 유휴 일꾼 투입 + 멀티 본진 인력 분배 ──
+            // 상대 진영 병력 수 & 조합(공중/지상/소형/대형) 측정
+            var intel = GatherEnemyIntel(rts, playerId, primaryBase, myBases);
+            bool outnumbered = intel.EnemyCombatTotal >= combatCount + 4 && tick >= 1200;
+
+            // 본진/멀티 주변 적 위협 감지 (공격 가능한 위협 우선)
+            PlaytestRtsSystem.UnitState baseThreat = FindBaseThreat(rts, playerId, myBases, 28_000L, myAntiAir > 0);
+
+            // ── 0-A) 건설 중 일꾼이 사망한 미완성 건물 복구 ──
+            if (tick % 30 == 0)
+            {
+                for (int i = 0; i < rts.Units.Count; i++)
+                {
+                    var b = rts.Units[i];
+                    if (b.OwnerId != playerId || b.Hp <= 0 || !PlaytestRtsSystem.IsBuilding(b.Kind) || !b.IsUnderConstruction) continue;
+                    bool hasBuilder = false;
+                    for (int j = 0; j < rts.Units.Count; j++)
+                    {
+                        var w = rts.Units[j];
+                        if (w.OwnerId == playerId && w.Hp > 0 && w.Kind == UnitKind.Worker &&
+                            w.Order == UnitOrder.Construct && w.TargetUnitId == b.Id)
+                        { hasBuilder = true; break; }
+                    }
+                    if (!hasBuilder)
+                    {
+                        sink.AutoConstructAssist(b.Id);
+                        break;
+                    }
+                }
+            }
+
+            // ── 0-B) 일꾼 미네랄/가스 동적 균형 배치 & 완공 멀티로 일꾼 분산 이주 ──
             int workers = rts.CountUnitsOfKind(playerId, UnitKind.Worker);
             int aWorkers = rts.CountWorkersByResourceType(playerId, ResourceType.TypeA);
             int bWorkers = rts.CountWorkersByResourceType(playerId, ResourceType.TypeB);
-            int desiredB = workers < 4 ? 0 : Math.Max(1, (workers * 38) / 100);
-            if (resB < 60 && resA >= 150 && workers >= 4) desiredB = Math.Min(workers - 2, desiredB + 1);
+
+            int desiredB;
+            if (workers < 6)
+            {
+                desiredB = 0;
+            }
+            else if (resB >= 300 && resB > resA * 2)
+            {
+                // 가스 과잉 & 미네랄 부족 시 가스 일꾼을 미네랄로 즉각 전환!
+                desiredB = 0;
+            }
+            else if (resB >= 500 && resB > resA + 200)
+            {
+                desiredB = 1;
+            }
+            else
+            {
+                desiredB = Math.Min(readyBases.Count * 3, Math.Max(1, (workers * 28) / 100));
+                if (resB < 100 && resA >= 220) desiredB = Math.Min(workers - 3, desiredB + 1);
+            }
 
             for (int i = 0; i < rts.Units.Count; i++)
             {
                 var u = rts.Units[i];
                 if (u.OwnerId != playerId || u.Hp <= 0 || u.Kind != UnitKind.Worker || u.Order != UnitOrder.Idle) continue;
-
                 var nearBase = rts.FindNearestBase(playerId, u.Xmm, u.Ymm, completedOnly: true) ?? primaryBase;
-                int refX = nearBase != null ? nearBase.Xmm : u.Xmm;
-                int refY = nearBase != null ? nearBase.Ymm : u.Ymm;
-
                 var wantResType = (bWorkers < desiredB) ? ResourceType.TypeB : ResourceType.TypeA;
-                var rn = rts.FindBestResourceNode(refX, refY, wantResType, 400_000, playerId, u.Id)
-                      ?? rts.FindBestResourceNode(refX, refY, null, 400_000, playerId, u.Id);
+                var rn = rts.FindBestResourceNode(nearBase.Xmm, nearBase.Ymm, wantResType, 400_000, playerId, u.Id)
+                      ?? rts.FindBestResourceNode(nearBase.Xmm, nearBase.Ymm, null, 400_000, playerId, u.Id);
                 if (rn != null)
                 {
                     sink.Gather(new[] { u.Id }, rn.Id);
@@ -119,345 +199,499 @@ namespace LockstepKit.Playtest
                 }
             }
 
-            // A/B 비중이 크게 치우쳤으면(예: B일꾼이 0기인데 총 일꾼 4기 이상) 빈손 일꾼 1기만 부드럽게 전환
-            if (tick % 45 == 0 && primaryBase != null && workers >= 4)
+            if (tick % 45 == 0 && workers >= 6)
             {
-                if (bWorkers < desiredB && aWorkers > 2)
+                bool transferred = false;
+
+                // 완공된 멀티 기지(2·3·4멀티)로 포화 본진의 여유 일꾼 분산 이주
+                if (readyBases.Count >= 2 && workers >= 8)
                 {
-                    var candidate = FindReassignableWorker(rts, playerId, ResourceType.TypeA);
-                    if (candidate != null)
+                    PlaytestRtsSystem.UnitState underSat = null;
+                    int minW = int.MaxValue;
+                    PlaytestRtsSystem.UnitState overSat = null;
+                    int maxW = -1;
+                    for (int bi = 0; bi < readyBases.Count; bi++)
                     {
-                        var nearBase = rts.FindNearestBase(playerId, candidate.Xmm, candidate.Ymm, completedOnly: true) ?? primaryBase;
-                        var bNode = rts.FindBestResourceNode(nearBase.Xmm, nearBase.Ymm, ResourceType.TypeB, 400_000, playerId, candidate.Id);
-                        if (bNode != null)
+                        var b = readyBases[bi];
+                        int nw = rts.CountNearbyWorkers(playerId, b.Xmm, b.Ymm, 22_000);
+                        if (nw < minW) { minW = nw; underSat = b; }
+                        if (nw > maxW) { maxW = nw; overSat = b; }
+                    }
+
+                    if (underSat != null && overSat != null && underSat.Id != overSat.Id && minW < 6 && maxW >= minW + 2)
+                    {
+                        var migrant = FindTransferableWorkerNearBase(rts, playerId, overSat.Xmm, overSat.Ymm, 22_000);
+                        if (migrant != null)
                         {
-                            sink.Gather(new[] { candidate.Id }, bNode.Id);
-                            aWorkers--;
-                            bWorkers++;
+                            var wantType = (bWorkers < desiredB && minW >= 2) ? ResourceType.TypeB : ResourceType.TypeA;
+                            var expNode = rts.FindBestResourceNode(underSat.Xmm, underSat.Ymm, wantType, 28_000, playerId, migrant.Id, 26_000)
+                                       ?? rts.FindBestResourceNode(underSat.Xmm, underSat.Ymm, null, 28_000, playerId, migrant.Id, 26_000);
+                            if (expNode != null)
+                            {
+                                sink.Gather(new[] { migrant.Id }, expNode.Id);
+                                transferred = true;
+                            }
                         }
                     }
                 }
-                else if (aWorkers < 2 && bWorkers > 2)
+
+                if (!transferred)
                 {
-                    var candidate = FindReassignableWorker(rts, playerId, ResourceType.TypeB);
-                    if (candidate != null)
+                    if (bWorkers < desiredB && aWorkers > 4)
                     {
-                        var nearBase = rts.FindNearestBase(playerId, candidate.Xmm, candidate.Ymm, completedOnly: true) ?? primaryBase;
-                        var aNode = rts.FindBestResourceNode(nearBase.Xmm, nearBase.Ymm, ResourceType.TypeA, 400_000, playerId, candidate.Id);
-                        if (aNode != null)
+                        var cand = FindReassignableWorker(rts, playerId, ResourceType.TypeA);
+                        if (cand != null)
                         {
-                            sink.Gather(new[] { candidate.Id }, aNode.Id);
-                            bWorkers--;
-                            aWorkers++;
+                            var nearBase = rts.FindNearestBase(playerId, cand.Xmm, cand.Ymm, completedOnly: true) ?? primaryBase;
+                            var bNode = rts.FindBestResourceNode(nearBase.Xmm, nearBase.Ymm, ResourceType.TypeB, 400_000, playerId, cand.Id);
+                            if (bNode != null) { sink.Gather(new[] { cand.Id }, bNode.Id); aWorkers--; bWorkers++; }
+                        }
+                    }
+                    else if (bWorkers > desiredB && bWorkers > 0)
+                    {
+                        var cand = FindReassignableWorker(rts, playerId, ResourceType.TypeB);
+                        if (cand != null)
+                        {
+                            var nearBase = rts.FindNearestBase(playerId, cand.Xmm, cand.Ymm, completedOnly: true) ?? primaryBase;
+                            var aNode = rts.FindBestResourceNode(nearBase.Xmm, nearBase.Ymm, ResourceType.TypeA, 400_000, playerId, cand.Id);
+                            if (aNode != null) { sink.Gather(new[] { cand.Id }, aNode.Id); bWorkers--; aWorkers++; }
                         }
                     }
                 }
             }
 
-            // 완공된 멀티 본진에 근처 일꾼이 부족하면 잉여 일꾼 1기씩 파견
-            if (tick % 60 == 0 && readyBases.Count >= 2 && workers >= 8)
-            {
-                for (int bi = 1; bi < readyBases.Count; bi++)
-                {
-                    var expBase = readyBases[bi];
-                    int nearExpWorkers = CountWorkersNear(rts, playerId, expBase.Xmm, expBase.Ymm, 22_000);
-                    if (nearExpWorkers >= 4) continue;
-                    var donor = FindFarSpareWorker(rts, playerId, expBase.Xmm, expBase.Ymm, 40_000);
-                    if (donor != null)
-                    {
-                        var wantT = (nearExpWorkers % 3 == 2) ? ResourceType.TypeB : ResourceType.TypeA;
-                        var rn = rts.FindBestResourceNode(expBase.Xmm, expBase.Ymm, wantT, 35_000, playerId, donor.Id)
-                              ?? rts.FindBestResourceNode(expBase.Xmm, expBase.Ymm, null, 35_000, playerId, donor.Id);
-                        if (rn != null)
-                        {
-                            sink.Gather(new[] { donor.Id }, rn.Id);
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // ── 1) 경제·기술·멀티 건설 (1본진 1일꾼에서 시작해 생산 큐를 고려한 단계적 확장) ──
+            // ── 1) 테크 건물 · 스타식 본진/앞마당/3~4멀티 능동 확장 매크로 ──
+            int totalPop = rts.CountUnitsIncludingQueued(playerId);
             int workersWithQueue = rts.CountUnitsOfKindIncludingQueued(playerId, UnitKind.Worker);
             int totalBases = myBases.Count;
-            int totalBarracks = rts.CountUnitsOfKind(playerId, UnitKind.Barracks, completedOnly: false);
-            int totalRanges = rts.CountUnitsOfKind(playerId, UnitKind.Range, completedOnly: false);
-            int totalFactories = rts.CountUnitsOfKind(playerId, UnitKind.Factory, completedOnly: false);
-            int totalTurrets = rts.CountUnitsOfKind(playerId, UnitKind.Turret, completedOnly: false);
-
-            int targetWorkers = Math.Min(PlaytestRtsSystem.MaxWorkersPerPlayer, Math.Max(8, totalBases * 8));
-            bool builtOrTrainedMacro = false;
+            int totalBks = rts.CountUnitsOfKind(playerId, UnitKind.Barracks, completedOnly: false);
+            int totalFac = rts.CountUnitsOfKind(playerId, UnitKind.Factory, completedOnly: false);
+            int totalAir = rts.CountUnitsOfKind(playerId, UnitKind.Starport, completedOnly: false);
+            int totalTur = rts.CountUnitsOfKind(playerId, UnitKind.Turret, completedOnly: false);
+            int targetWorkers = Math.Min(PlaytestRtsSystem.MaxWorkersPerPlayer, Math.Max(9, totalBases * 9));
 
             PlaytestRtsSystem.GetUnitCost(UnitKind.Worker, out int wA, out int wB);
             PlaytestRtsSystem.GetUnitCost(UnitKind.Barracks, out int bksA, out int bksB);
-            PlaytestRtsSystem.GetUnitCost(UnitKind.Range, out int rngA, out int rngB);
             PlaytestRtsSystem.GetUnitCost(UnitKind.Factory, out int facA, out int facB);
+            PlaytestRtsSystem.GetUnitCost(UnitKind.Starport, out int airA, out int airB);
             PlaytestRtsSystem.GetUnitCost(UnitKind.Turret, out int turA, out int turB);
             PlaytestRtsSystem.GetUnitCost(UnitKind.Base, out int expA, out int expB);
 
-            // 초반 일꾼 최우선 확보 (대기열 포함 4기까지 본진당 최대 2큐로 충원)
-            if (workersWithQueue < 4 && resA >= wA && resB >= wB && rts.HasProducerWithCapacity(playerId, UnitKind.Base, maxQueue: 2))
+            // 앞마당(2멀티) · 3멀티 · 4멀티 확장 타이밍 판단 (병력 열세 시 3~4멀티 저축 보류하고 병력 증산!)
+            bool wantNatural = totalBases < 2 && totalBks >= 1 && workersWithQueue >= 7 &&
+                               (combatCount >= 3 || tick >= 1350) && baseThreat == null;
+            bool wantThird = totalBases == 2 && readyBases.Count >= 2 && totalFac >= 1 && workersWithQueue >= 13 &&
+                             (combatCount >= 6 || tick >= 3800) && !outnumbered && baseThreat == null;
+            bool wantFourth = totalBases == 3 && readyBases.Count >= 3 && tick >= 7200 &&
+                              combatCount >= 12 && !outnumbered && baseThreat == null && resA >= expA;
+
+            bool hasSafeExpSite = false;
+            int expX = 0, expY = 0;
+            if (wantNatural || wantThird || wantFourth)
+                hasSafeExpSite = TryFindExpansionSite(rts, playerId, primaryBase.Xmm, primaryBase.Ymm, out expX, out expY);
+
+            // 400M 저축 모드: 안전한 멀티 자리가 있고 방어 위협이 없으면 멀티 본진 우선 건설
+            bool savingForExpansion = (wantNatural || wantThird) && hasSafeExpSite && resA < expA;
+            bool builtMacro = false;
+
+            if (hasSafeExpSite && resA >= expA)
             {
-                sink.Train(UnitKind.Worker);
-                resA -= wA; resB -= wB;
-                builtOrTrainedMacro = true;
+                sink.Build(Array.Empty<int>(), UnitKind.Base, expX, expY);
+                resA -= expA;
+                builtMacro = true;
+                savingForExpansion = false;
             }
-            // 1차 병영 (생체 보병 생산 건물)
-            else if (primaryBase != null && totalBarracks == 0 && workersWithQueue >= 4 && resA >= bksA && resB >= bksB)
+            else if (workersWithQueue < 6 && resA >= wA && rts.HasProducerWithCapacity(playerId, UnitKind.Base, maxQueue: 2))
+            {
+                sink.Train(UnitKind.Worker); resA -= wA; builtMacro = true;
+            }
+            else if (totalBks == 0 && resA >= bksA && resB >= bksB)
             {
                 if (TryFindBuildSpot(rts, primaryBase, UnitKind.Barracks, out int bx, out int by))
-                {
-                    sink.Build(Array.Empty<int>(), UnitKind.Barracks, bx, by);
-                    resA -= bksA; resB -= bksB;
-                    builtOrTrainedMacro = true;
-                }
+                { sink.Build(Array.Empty<int>(), UnitKind.Barracks, bx, by); resA -= bksA; resB -= bksB; builtMacro = true; }
             }
-            // 2단계 일꾼 증원 (대기열 포함 7기까지)
-            else if (workersWithQueue < 7 && resA >= wA && resB >= wB && rts.HasProducerWithCapacity(playerId, UnitKind.Base, maxQueue: 2))
+            else if (workersWithQueue < 8 && !savingForExpansion && resA >= wA && rts.HasProducerWithCapacity(playerId, UnitKind.Base, maxQueue: 2))
             {
-                sink.Train(UnitKind.Worker);
-                resA -= wA; resB -= wB;
-                builtOrTrainedMacro = true;
+                sink.Train(UnitKind.Worker); resA -= wA; builtMacro = true;
             }
-            // 생체 원거리 사격장 (Range)
-            else if (primaryBase != null && totalBarracks >= 1 && totalRanges == 0 && resA >= rngA && resB >= rngB)
-            {
-                if (TryFindBuildSpot(rts, primaryBase, UnitKind.Range, out int rx, out int ry))
-                {
-                    sink.Build(Array.Empty<int>(), UnitKind.Range, rx, ry);
-                    resA -= rngA; resB -= rngB;
-                    builtOrTrainedMacro = true;
-                }
-            }
-            // 기계 군수공장 (Factory — B자원 기계 비중 핵심 건물!)
-            else if (primaryBase != null && totalBarracks >= 1 && totalFactories == 0 && resA >= facA && resB >= facB)
+            else if (!savingForExpansion && totalBks >= 1 && totalFac == 0 && (totalBases >= 2 || tick >= 2200) && resA >= facA && resB >= facB)
             {
                 if (TryFindBuildSpot(rts, primaryBase, UnitKind.Factory, out int fx, out int fy))
-                {
-                    sink.Build(Array.Empty<int>(), UnitKind.Factory, fx, fy);
-                    resA -= facA; resB -= facB;
-                    builtOrTrainedMacro = true;
-                }
+                { sink.Build(Array.Empty<int>(), UnitKind.Factory, fx, fy); resA -= facA; resB -= facB; builtMacro = true; }
             }
-            // 멀티 본진 확장 (규칙 11: 앞마당 → 외곽 전략 멀티!)
-            else if (primaryBase != null && totalBases < 2 && workers >= 7 && totalBarracks >= 1 && tick >= 260 && resA >= expA && resB >= expB)
+            else if (!savingForExpansion && totalFac >= 1 && totalAir == 0 && (tick >= 2600 || intel.EnemyAir >= 2) && resA >= airA && resB >= airB)
             {
-                if (TryFindExpansionSite(rts, playerId, primaryBase.Xmm, primaryBase.Ymm, out int ex, out int ey))
-                {
-                    sink.Build(Array.Empty<int>(), UnitKind.Base, ex, ey);
-                    resA -= expA; resB -= expB;
-                    builtOrTrainedMacro = true;
-                }
+                if (TryFindBuildSpot(rts, primaryBase, UnitKind.Starport, out int sx, out int sy))
+                { sink.Build(Array.Empty<int>(), UnitKind.Starport, sx, sy); resA -= airA; resB -= airB; builtMacro = true; }
             }
-            // 방어 포탑 (본진·멀티당 최대 2기)
-            else if (primaryBase != null && totalBarracks >= 1 && totalTurrets < Math.Min(4, totalBases * 2) && tick > 260 && resA >= turA + 40 && resB >= turB)
+            else if (!savingForExpansion && totalBks >= 1 && totalTur < Math.Min(4, totalBases * 2) && (tick >= 1500 || intel.EnemyAir >= 2) && resA >= turA + 60)
             {
-                var turBase = myBases[totalTurrets % myBases.Count];
+                var turBase = myBases[totalTur % myBases.Count];
                 if (TryFindBuildSpot(rts, turBase, UnitKind.Turret, out int tx, out int ty))
-                {
-                    sink.Build(Array.Empty<int>(), UnitKind.Turret, tx, ty);
-                    resA -= turA; resB -= turB;
-                    builtOrTrainedMacro = true;
-                }
+                { sink.Build(Array.Empty<int>(), UnitKind.Turret, tx, ty); resA -= turA; builtMacro = true; }
             }
-            // 3번째 멀티 확장 (중후반)
-            else if (primaryBase != null && totalBases < 3 && workers >= 12 && tick >= 900 && resA >= expA && resB >= expB)
+            else if (!savingForExpansion && totalBks < (resA >= 550 ? Math.Min(4, totalBases + 1) : (outnumbered ? 3 : 2)) && (totalBases >= 2 || outnumbered || resA >= 550) && tick >= 2000 && resA >= bksA + 120)
             {
-                if (TryFindExpansionSite(rts, playerId, primaryBase.Xmm, primaryBase.Ymm, out int ex, out int ey))
-                {
-                    sink.Build(Array.Empty<int>(), UnitKind.Base, ex, ey);
-                    resA -= expA; resB -= expB;
-                    builtOrTrainedMacro = true;
-                }
-            }
-            // 생산 건물 2차 증설
-            else if (primaryBase != null && totalBarracks < 2 && tick > 550 && resA >= bksA + 120)
-            {
-                var hostBase = readyBases.Count > 1 ? readyBases[1] : primaryBase;
+                var hostBase = readyBases.Count > 1 ? readyBases[totalBks % readyBases.Count] : primaryBase;
                 if (TryFindBuildSpot(rts, hostBase, UnitKind.Barracks, out int bx, out int by))
-                {
-                    sink.Build(Array.Empty<int>(), UnitKind.Barracks, bx, by);
-                    resA -= bksA; resB -= bksB;
-                    builtOrTrainedMacro = true;
-                }
+                { sink.Build(Array.Empty<int>(), UnitKind.Barracks, bx, by); resA -= bksA; builtMacro = true; }
             }
-            else if (primaryBase != null && totalFactories < 2 && tick > 720 && resA >= facA + 100 && resB >= facB + 80)
+            else if (!savingForExpansion && totalFac < (resA >= 650 && resB >= 200 ? Math.Min(3, totalBases) : 2) && totalBases >= 2 && tick >= 3400 && resA >= facA + 120 && resB >= facB + 80)
+            {
+                var hostBase = readyBases.Count > 1 ? readyBases[totalFac % readyBases.Count] : primaryBase;
+                if (TryFindBuildSpot(rts, hostBase, UnitKind.Factory, out int fx, out int fy))
+                { sink.Build(Array.Empty<int>(), UnitKind.Factory, fx, fy); resA -= facA; resB -= facB; builtMacro = true; }
+            }
+            else if (!savingForExpansion && totalAir < 2 && totalBases >= 2 && tick >= 5400 && resA >= airA + 200 && resB >= airB + 150)
             {
                 var hostBase = readyBases.Count > 1 ? readyBases[1] : primaryBase;
-                if (TryFindBuildSpot(rts, hostBase, UnitKind.Factory, out int fx, out int fy))
-                {
-                    sink.Build(Array.Empty<int>(), UnitKind.Factory, fx, fy);
-                    resA -= facA; resB -= facB;
-                    builtOrTrainedMacro = true;
-                }
+                if (TryFindBuildSpot(rts, hostBase, UnitKind.Starport, out int sx, out int sy))
+                { sink.Build(Array.Empty<int>(), UnitKind.Starport, sx, sy); resA -= airA; resB -= airB; builtMacro = true; }
             }
 
-            // 멀티 포함 목표 일꾼 수까지 지속 충원 (생산 큐 반영)
-            if (!builtOrTrainedMacro && workersWithQueue < targetWorkers && resA >= wA && resB >= wB &&
+            if (!builtMacro && !savingForExpansion && workersWithQueue < targetWorkers && resA >= wA &&
+                totalPop < PlaytestRtsSystem.MaxUnitsPerPlayer - 10 &&
                 rts.HasProducerWithCapacity(playerId, UnitKind.Base, maxQueue: 2) && tick % 30 == 0)
             {
-                sink.Train(UnitKind.Worker);
-                resA -= wA; resB -= wB;
+                sink.Train(UnitKind.Worker); resA -= wA;
             }
 
-            // ── 2) 전용 생산 건물에서 생체(A비중) + 기계(B비중) 병력 생산 (생산 큐 고려) ──
-            if (rts.CountUnitsIncludingQueued(playerId) < PlaytestRtsSystem.MaxUnitsPerPlayer - 2)
+            // 중후반 공/방 업그레이드 자동 투자 (병력 열세 시에는 병력 생산 우선)
+            if (!builtMacro && !savingForExpansion && !outnumbered && totalBases >= 2 && totalFac >= 1 && tick % 180 == 0 && resA >= 280 && resB >= 140)
             {
-                UnitKind[] cycle;
-                switch (playerId)
+                var auto = rts.GetPlayerAuto(playerId);
+                if (auto != null && auto.ActiveResearchKind < 0 && auto.ResearchQueue.Count == 0)
                 {
-                    case 1: cycle = new[] { UnitKind.Infantry, UnitKind.Heavy, UnitKind.Ranger, UnitKind.Infantry, UnitKind.Heavy }; break;
-                    case 2: cycle = new[] { UnitKind.Ranger, UnitKind.Heavy, UnitKind.Infantry, UnitKind.Ranger, UnitKind.Heavy }; break;
-                    case 3: cycle = new[] { UnitKind.Infantry, UnitKind.Ranger, UnitKind.Heavy, UnitKind.Infantry, UnitKind.Ranger }; break;
-                    default: cycle = new[] { UnitKind.Heavy, UnitKind.Infantry, UnitKind.Ranger, UnitKind.Heavy, UnitKind.Infantry }; break;
-                }
-
-                int combatCount = rts.CountUnits(playerId) - workers;
-                bool savingForExpansion = totalBases < 2 && workersWithQueue >= 7 && totalBarracks >= 1 && tick >= 350 && combatCount >= 4 && resA < expA;
-
-                if (!savingForExpansion)
-                {
-                    for (int attempt = 0; attempt < 3; attempt++)
-                    {
-                        var want = cycle[(trainIndex + attempt) % cycle.Length];
-                        var prodKind = PlaytestRtsSystem.GetProducerBuilding(want);
-                        if (!rts.HasProducerWithCapacity(playerId, prodKind, maxQueue: 2)) continue;
-
-                        PlaytestRtsSystem.GetUnitCost(want, out int cA, out int cB);
-                        if (resA >= cA && resB >= cB)
-                        {
-                            sink.Train(want);
-                            trainIndex = (trainIndex + attempt + 1) % cycle.Length;
-                            resA -= cA;
-                            resB -= cB;
-                            break;
-                        }
-                    }
+                    if (auto.WeaponLv <= auto.ArmorLv && auto.WeaponLv < 3) sink.Research(ResearchKind.Weapon);
+                    else if (auto.ArmorLv < 3) sink.Research(ResearchKind.Armor);
                 }
             }
 
-            // ── 3) 회복 스킬 ──
-            if (resA >= PlaytestRtsSystem.HealCostA && resB >= PlaytestRtsSystem.HealCostB && tick % 45 == 0)
+            // ── 2) 상대 병력 수·조합 분석 기반 스타 상성 카운터 유닛 생산 ──
+            bool allowCombatTrain = !savingForExpansion || combatCount < 2 || baseThreat != null || outnumbered;
+            if (allowCombatTrain && totalPop < PlaytestRtsSystem.MaxUnitsPerPlayer - 1)
             {
-                var injured = new List<int>();
-                for (int i = 0; i < rts.Units.Count; i++)
+                // 자원이 넉넉하거나 열세이면 1틱에 최대 2기까지 생산 큐 투입
+                int maxTrains = (outnumbered || resA >= 400) ? 2 : 1;
+                for (int tr = 0; tr < maxTrains && totalPop < PlaytestRtsSystem.MaxUnitsPerPlayer - 1; tr++)
                 {
-                    var u = rts.Units[i];
-                    if (u.OwnerId == playerId && u.Hp > 0 && PlaytestRtsSystem.IsCombatUnit(u.Kind) && u.Hp < u.MaxHp * 7 / 10)
-                        injured.Add(u.Id);
+                    if (!TryPickBestCounterUnit(rts, playerId, race, resA, resB, combatCount, myAntiAir, myAntiGround, intel, ref trainIndex, out UnitKind chosen))
+                        break;
+                    PlaytestRtsSystem.GetUnitCost(chosen, out int cA, out int cB);
+                    sink.Train(chosen);
+                    resA -= cA; resB -= cB;
+                    totalPop++;
+                    combatCount++;
+                    if (UnitCanHitAir(chosen)) myAntiAir++;
+                    if (UnitCanHitGround(chosen)) myAntiGround++;
                 }
-                if (injured.Count >= 3)
-                    sink.Heal(injured.ToArray());
             }
 
-            // ── 4) 다중 공격 채널(북·남·서·동 외곽 우회로 + 적 멀티 견제 + 중앙 왕좌) 전술 운용 ──
-            // Decide()가 15틱 주기이므로 phase도 15의 배수로 맞춰 모든 플레이어(P1~P4)가 균등하게 출격!
+            // ── 3) 헌터 8인 FFA 전술 공격 · 방어 · 극후반 인구 상한 총공격(교착 방지!) ──
             int wavePhase = (playerId - 1) * 15;
             if ((tick + wavePhase) % 60 == 0)
             {
-                var idleSquad = new List<int>();
+                bool nearPopCap = totalPop >= PlaytestRtsSystem.MaxUnitsPerPlayer - 8 || combatCount >= 28;
+                bool twoPlayersLeft = intel.AlivePlayerCount <= 2;
+
+                var idleSquad = new List<int>(64);
+                var allRallySquad = new List<int>(64);
+                bool idleHasAntiAir = false;
                 long sumX = 0, sumY = 0;
+
                 for (int i = 0; i < rts.Units.Count; i++)
                 {
                     var u = rts.Units[i];
-                    if (u.OwnerId == playerId && u.Hp > 0 && PlaytestRtsSystem.IsCombatUnit(u.Kind) && u.Order == UnitOrder.Idle)
+                    if (u.OwnerId != playerId || u.Hp <= 0 || !PlaytestRtsSystem.IsCombatUnit(u.Kind)) continue;
+                    if (u.Order == UnitOrder.Idle)
                     {
                         idleSquad.Add(u.Id);
-                        sumX += u.Xmm;
-                        sumY += u.Ymm;
+                        if (UnitCanHitAir(u.Kind)) idleHasAntiAir = true;
+                        sumX += u.Xmm; sumY += u.Ymm;
                     }
+                    // 극후반 인구 포화 총공격용: 대기 중이거나 현재 비교전(쿨다운 0) 이동 중인 유닛 합류
+                    if (nearPopCap && (u.Order == UnitOrder.Idle || (u.Order == UnitOrder.AttackMove && u.CooldownLeft == 0)))
+                        allRallySquad.Add(u.Id);
                 }
-                if (idleSquad.Count == 0) return;
 
-                // 4-1) 아군 본진/멀티 방어 최우선
-                PlaytestRtsSystem.UnitState threatNearBase = null;
-                const long threatR2 = 28_000L * 28_000L;
-                for (int bi = 0; bi < myBases.Count && threatNearBase == null; bi++)
+                // 3-1) 본진/멀티 방어 최우선 (단, 공격 불가한 공중 위협에 지상군이 묶이지 않도록 필터링!)
+                if (baseThreat != null && idleSquad.Count > 0 && (!baseThreat.IsFlying || idleHasAntiAir))
                 {
-                    var b = myBases[bi];
-                    for (int i = 0; i < rts.Units.Count; i++)
-                    {
-                        var e = rts.Units[i];
-                        if (e.Hp <= 0 || !PlaytestRtsSystem.IsEnemy(playerId, e.OwnerId)) continue;
-                        long dx = e.Xmm - b.Xmm, dy = e.Ymm - b.Ymm;
-                        if (dx * dx + dy * dy <= threatR2) { threatNearBase = e; break; }
-                    }
-                }
-                if (threatNearBase != null)
-                {
-                    sink.AttackMove(idleSquad.ToArray(), threatNearBase.Xmm, threatNearBase.Ymm);
+                    sink.AttackMove(idleSquad.ToArray(), baseThreat.Xmm, baseThreat.Ymm);
                     return;
                 }
 
-                int squadCx = (int)(sumX / idleSquad.Count);
-                int squadCy = (int)(sumY / idleSquad.Count);
+                var enemyBase = rts.FindNearestEnemyBase(playerId, primaryBase.Xmm, primaryBase.Ymm);
 
-                // 4-2) 이미 외곽 채널 중간 거점이나 중앙 고지에 도착한 분대는 즉시 가장 가까운 적 본진/멀티로 전진!
-                if (IsNearPoint(squadCx, squadCy, 128_000, 26_000, 26_000) ||
-                    IsNearPoint(squadCx, squadCy, 128_000, PlaytestRtsSystem.MapHeightMm - 26_000, 26_000) ||
-                    IsNearPoint(squadCx, squadCy, 26_000, 128_000, 26_000) ||
-                    IsNearPoint(squadCx, squadCy, PlaytestRtsSystem.MapWidthMm - 26_000, 128_000, 26_000) ||
-                    IsNearPoint(squadCx, squadCy, 128_000, 128_000, 28_000))
+                // 3-2) 극후반 인구 상한/대규모 병력 교착 해소: 전군 일제 총공격(All-In) 직공!
+                if (nearPopCap && enemyBase != null)
                 {
-                    var nextEnemyBase = rts.FindNearestEnemyBase(playerId, squadCx, squadCy);
-                    if (nextEnemyBase != null)
+                    if ((tick + wavePhase) % 480 == 0 && allRallySquad.Count >= 6)
                     {
-                        sink.AttackMove(idleSquad.ToArray(), nextEnemyBase.Xmm, nextEnemyBase.Ymm);
+                        sink.AttackMove(allRallySquad.ToArray(), enemyBase.Xmm, enemyBase.Ymm);
+                        return;
+                    }
+                    if (idleSquad.Count >= 1)
+                    {
+                        sink.AttackMove(idleSquad.ToArray(), enemyBase.Xmm, enemyBase.Ymm);
                         return;
                     }
                 }
 
-                // 4-3) 새 공격 웨이브 출격: 소규모 분산 투입 대신 적정 전술 편대(초반 4기, 중후반 7~10기)로 외곽 가로/세로 채널·멀티·중앙 순환 공격!
-                int minWaveSize = tick < 900 ? 4 : (tick < 2200 ? 7 : 10);
-                if (idleSquad.Count >= minWaveSize || (idleSquad.Count >= 3 && (tick + wavePhase) % 180 == 0))
+                if (idleSquad.Count == 0) return;
+
+                int squadCx = (int)(sumX / idleSquad.Count);
+                int squadCy = (int)(sumY / idleSquad.Count);
+
+                // 이미 중앙에 도착한 병력은 즉시 가장 가까운 적 본진 공략!
+                if (IsNearPoint(squadCx, squadCy, 128_000, 128_000, 30_000))
                 {
-                    int refX = primaryBase != null ? primaryBase.Xmm : ((playerId == 1 || playerId == 3) ? 24_000 : PlaytestRtsSystem.MapWidthMm - 24_000);
-                    int refY = primaryBase != null ? primaryBase.Ymm : (playerId <= 2 ? 24_000 : PlaytestRtsSystem.MapHeightMm - 24_000);
-                    bool isLeft = refX < PlaytestRtsSystem.MapWidthMm / 2;
-                    bool isTop = refY < PlaytestRtsSystem.MapHeightMm / 2;
+                    var nearEnemy = rts.FindNearestEnemyBase(playerId, squadCx, squadCy);
+                    if (nearEnemy != null) { sink.AttackMove(idleSquad.ToArray(), nearEnemy.Xmm, nearEnemy.Ymm); return; }
+                }
 
-                    int route = (waveCounter + playerId) % 4;
+                // 상대 병력 수 반영 + 스타 Fastest 템포 출격 규모
+                int minWave = tick < 2400 ? 4 : (tick < 4800 ? 7 : 9);
+                if (twoPlayersLeft) minWave = Math.Min(minWave, 6);
+                if (intel.EnemyCombatTotal >= 12 && combatCount < intel.EnemyCombatTotal - 3 && !nearPopCap)
+                    minWave = Math.Max(minWave, 10); // 열세일 때는 소규모 각개격파 방지, 모아서 반격!
+
+                if (idleSquad.Count >= minWave || (idleSquad.Count >= 3 && tick >= 1800 && (tick + wavePhase) % 300 == 0))
+                {
+                    int route = (twoPlayersLeft || nearPopCap) ? 1 : ((waveCounter + playerId) % 3);
                     waveCounter++;
-
                     int targetX, targetY;
                     if (route == 0)
                     {
-                        // 북부 또는 남부 외곽 공격 채널로 우회 진입!
-                        targetX = 128_000;
-                        targetY = isTop ? 26_000 : PlaytestRtsSystem.MapHeightMm - 26_000;
-                    }
-                    else if (route == 1)
-                    {
-                        // 서부 또는 동부 외곽 공격 채널로 우회 진입!
-                        targetX = isLeft ? 26_000 : PlaytestRtsSystem.MapWidthMm - 26_000;
-                        targetY = 128_000;
-                    }
-                    else if (route == 2)
-                    {
-                        // 가장 가까운 적 멀티/본진 직접 타격!
-                        var enemyBase = rts.FindNearestEnemyBase(playerId, refX, refY);
-                        if (enemyBase != null) { targetX = enemyBase.Xmm; targetY = enemyBase.Ymm; }
-                        else { targetX = 128_000; targetY = 128_000; }
+                        // 중앙 헌터 고지대 장악 (초중반 다자 난전)
+                        targetX = 128_000 + ((playerId % 2 == 0) ? 5_000 : -5_000);
+                        targetY = 128_000 + ((playerId <= 4) ? -5_000 : 5_000);
                     }
                     else
                     {
-                        // 중앙 왕좌 고지 장악 (후반 대군이면 바로 적 본진/멀티 진격)
-                        var enemyBase = rts.FindNearestEnemyBase(playerId, 128_000, 128_000);
-                        if (tick >= 2000 && idleSquad.Count >= 10 && enemyBase != null)
-                        {
-                            targetX = enemyBase.Xmm;
-                            targetY = enemyBase.Ymm;
-                        }
-                        else
-                        {
-                            targetX = 128_000 + (isLeft ? -4_000 : 4_000);
-                            targetY = 128_000 + (isTop ? -4_000 : 4_000);
-                        }
+                        if (enemyBase != null) { targetX = enemyBase.Xmm; targetY = enemyBase.Ymm; }
+                        else { targetX = 128_000; targetY = 128_000; }
                     }
-
                     sink.AttackMove(idleSquad.ToArray(), targetX, targetY);
                 }
             }
+        }
+
+        private static bool TryPickBestCounterUnit(
+            PlaytestRtsSystem rts,
+            int playerId,
+            RaceKind race,
+            int resA,
+            int resB,
+            int myCombatTotal,
+            int myAntiAir,
+            int myAntiGround,
+            in EnemyIntel intel,
+            ref int trainIndex,
+            out UnitKind bestUnit)
+        {
+            bestUnit = UnitKind.Marine;
+            var roster = StarCraftSpecs.GetRaceCombatUnits(race);
+            int bestScore = int.MinValue;
+            int bestOffset = -1;
+
+            for (int attempt = 0; attempt < roster.Length; attempt++)
+            {
+                int idx = (trainIndex + attempt) % roster.Length;
+                var cand = roster[idx];
+
+                var prodKind = PlaytestRtsSystem.GetProducerBuilding(cand);
+                if (!rts.HasProducerWithCapacity(playerId, prodKind, maxQueue: 2)) continue;
+                PlaytestRtsSystem.GetUnitCost(cand, out int cA, out int cB);
+                if (resA < cA || resB < cB) continue;
+
+                int existing = rts.CountUnitsOfKindIncludingQueued(playerId, cand);
+
+                // 1) 비공격 지원·마법 유닛 상한
+                if (cand == UnitKind.Medic || cand == UnitKind.HighTemplar || cand == UnitKind.Defiler)
+                {
+                    int supCap = myCombatTotal >= 20 ? 3 : 2;
+                    if (myCombatTotal < 4 || existing >= supCap) continue;
+                }
+
+                // 2) 대공 전용 유닛(커세어·스커지) — 적 공중이 없으면 절대 생산 금지! 적 공중 수에 비례해 제한
+                if (cand == UnitKind.Corsair || cand == UnitKind.Scourge)
+                {
+                    if (intel.EnemyAir <= 0) continue;
+                    int aaCap = cand == UnitKind.Scourge ? Math.Min(6, intel.EnemyAir * 2) : Math.Min(5, intel.EnemyAir + 1);
+                    if (existing >= aaCap) continue;
+                }
+
+                // 3) 초저속 공성 유닛(리버) 과다 편중 방지
+                if (cand == UnitKind.Reaver)
+                {
+                    int reaverCap = Math.Min(4, Math.Max(1, myCombatTotal / 6));
+                    if (existing >= reaverCap) continue;
+                }
+
+                ref readonly var sp = ref StarCraftSpecs.GetSpec(cand);
+                bool canAir = UnitCanHitAir(cand);
+                bool canGround = UnitCanHitGround(cand);
+
+                int score = 100 + (attempt == 0 ? 12 : 0);
+
+                // 주력 코어 병종은 중복 페널티를 낮춰 안정적 물량 형성
+                bool isCore = cand == UnitKind.Marine || cand == UnitKind.Goliath || cand == UnitKind.SiegeTank ||
+                              cand == UnitKind.Zealot || cand == UnitKind.Dragoon || cand == UnitKind.Archon ||
+                              cand == UnitKind.Zergling || cand == UnitKind.Hydralisk || cand == UnitKind.Mutalisk;
+                score -= existing * (isCore ? 7 : 15);
+
+                // 대지 최소 화력 보장 (적 본진 파괴 불능 방지!)
+                if (myAntiGround < 5 && canGround) score += 75;
+
+                // [카운터 1] 적 공중 병력 대응
+                if (intel.EnemyAir >= 1)
+                {
+                    if (myAntiAir < intel.EnemyAir + 2)
+                    {
+                        if (canAir)
+                        {
+                            score += 85;
+                            if (cand == UnitKind.Goliath || cand == UnitKind.Dragoon || cand == UnitKind.Hydralisk ||
+                                cand == UnitKind.Corsair || cand == UnitKind.Scourge)
+                                score += 30;
+                        }
+                        else
+                        {
+                            score -= 55;
+                        }
+                    }
+                    else if (canAir)
+                    {
+                        score += 20;
+                    }
+                }
+
+                // [카운터 2] 적 소형(물량: 저글링·마린·질럿) 대응 — 광역·진동형 우대
+                if (intel.EnemySmall >= 4)
+                {
+                    if (sp.Splash != SplashKind.None || sp.GroundDamageType == DamageType.Concussive ||
+                        cand == UnitKind.Firebat || cand == UnitKind.Vulture || cand == UnitKind.Archon ||
+                        cand == UnitKind.HighTemplar || cand == UnitKind.Lurker || cand == UnitKind.Mutalisk)
+                        score += 45;
+                }
+
+                // [카운터 3] 적 대형(중장갑: 탱크·드라군·울트라·리버) 대응 — 폭발형·고화력 우대
+                if (intel.EnemyLarge >= 3)
+                {
+                    if (sp.GroundDamageType == DamageType.Explosive || cand == UnitKind.SiegeTank ||
+                        cand == UnitKind.Battlecruiser || cand == UnitKind.Dragoon || cand == UnitKind.Carrier ||
+                        cand == UnitKind.Reaver || cand == UnitKind.Hydralisk || cand == UnitKind.Ultralisk ||
+                        cand == UnitKind.Defiler)
+                        score += 45;
+                }
+
+                // 후반 고급 유닛(캐리어·배틀·울트라·아콘) 화력 보너스
+                if (myCombatTotal >= 12 && (cand == UnitKind.Battlecruiser || cand == UnitKind.Carrier ||
+                    cand == UnitKind.Ultralisk || cand == UnitKind.Archon || cand == UnitKind.SiegeTank))
+                    score += 22;
+
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestUnit = cand;
+                    bestOffset = attempt;
+                }
+            }
+
+            if (bestOffset < 0) return false;
+            trainIndex = (trainIndex + bestOffset + 1) % roster.Length;
+            return true;
+        }
+
+        private static EnemyIntel GatherEnemyIntel(
+            PlaytestRtsSystem rts, int playerId, PlaytestRtsSystem.UnitState primaryBase, List<PlaytestRtsSystem.UnitState> myBases)
+        {
+            var intel = new EnemyIntel();
+            int aliveMask = 0;
+            for (int i = 0; i < rts.Units.Count; i++)
+            {
+                var u = rts.Units[i];
+                if (u.Hp > 0 && u.Kind == UnitKind.Base)
+                {
+                    int bit = 1 << u.OwnerId;
+                    if ((aliveMask & bit) == 0) { aliveMask |= bit; intel.AlivePlayerCount++; }
+                }
+            }
+
+            var rivalBase = rts.FindNearestEnemyBase(playerId, primaryBase.Xmm, primaryBase.Ymm);
+            intel.RivalPlayerId = rivalBase != null ? rivalBase.OwnerId : -1;
+
+            const long nearAlertR2 = 42_000L * 42_000L;
+            for (int i = 0; i < rts.Units.Count; i++)
+            {
+                var u = rts.Units[i];
+                if (u.Hp <= 0 || !PlaytestRtsSystem.IsEnemy(playerId, u.OwnerId) || !PlaytestRtsSystem.IsCombatUnit(u.Kind))
+                    continue;
+
+                bool countIt = (u.OwnerId == intel.RivalPlayerId);
+                if (!countIt)
+                {
+                    for (int bi = 0; bi < myBases.Count; bi++)
+                    {
+                        long dx = u.Xmm - myBases[bi].Xmm, dy = u.Ymm - myBases[bi].Ymm;
+                        if (dx * dx + dy * dy <= nearAlertR2) { countIt = true; break; }
+                    }
+                }
+                if (!countIt) continue;
+
+                intel.EnemyCombatTotal++;
+                if (u.IsFlying)
+                {
+                    intel.EnemyAir++;
+                }
+                else
+                {
+                    intel.EnemyGround++;
+                    if (StarCraftSpecs.HasCombatSpec(u.Kind))
+                    {
+                        var sz = StarCraftSpecs.GetSpec(u.Kind).Size;
+                        if (sz == UnitSize.Small) intel.EnemySmall++;
+                        else if (sz == UnitSize.Large) intel.EnemyLarge++;
+                    }
+                }
+            }
+            return intel;
+        }
+
+        private static bool UnitCanHitAir(UnitKind kind)
+        {
+            if (kind == UnitKind.Carrier) return true;
+            if (!StarCraftSpecs.HasCombatSpec(kind)) return false;
+            return StarCraftSpecs.GetSpec(kind).AirDamage > 0;
+        }
+
+        private static bool UnitCanHitGround(UnitKind kind)
+        {
+            if (kind == UnitKind.Carrier) return true;
+            if (!StarCraftSpecs.HasCombatSpec(kind)) return false;
+            return StarCraftSpecs.GetSpec(kind).GroundDamage > 0;
+        }
+
+        private static PlaytestRtsSystem.UnitState FindBaseThreat(
+            PlaytestRtsSystem rts, int playerId, List<PlaytestRtsSystem.UnitState> myBases, long threatRadiusMm, bool hasAnyAntiAir)
+        {
+            long r2 = threatRadiusMm * threatRadiusMm;
+            PlaytestRtsSystem.UnitState airFallback = null;
+            for (int bi = 0; bi < myBases.Count; bi++)
+            {
+                var b = myBases[bi];
+                for (int i = 0; i < rts.Units.Count; i++)
+                {
+                    var e = rts.Units[i];
+                    if (e.Hp <= 0 || !PlaytestRtsSystem.IsEnemy(playerId, e.OwnerId)) continue;
+                    long dx = e.Xmm - b.Xmm, dy = e.Ymm - b.Ymm;
+                    if (dx * dx + dy * dy > r2) continue;
+                    if (!e.IsFlying) return e; // 지상 위협 최우선
+                    if (hasAnyAntiAir && airFallback == null) airFallback = e;
+                }
+            }
+            return airFallback;
         }
 
         private static bool IsNearPoint(int x, int y, int px, int py, int radiusMm)
@@ -480,30 +714,17 @@ namespace LockstepKit.Playtest
             return null;
         }
 
-        private static int CountWorkersNear(PlaytestRtsSystem rts, int playerId, int xMm, int yMm, int radiusMm)
+        private static PlaytestRtsSystem.UnitState FindTransferableWorkerNearBase(
+            PlaytestRtsSystem rts, int playerId, int baseXmm, int baseYmm, int radiusMm)
         {
             long r2 = (long)radiusMm * radiusMm;
-            int c = 0;
-            for (int i = 0; i < rts.Units.Count; i++)
-            {
-                var u = rts.Units[i];
-                if (u.OwnerId != playerId || u.Hp <= 0 || u.Kind != UnitKind.Worker) continue;
-                long dx = u.Xmm - xMm, dy = u.Ymm - yMm;
-                if (dx * dx + dy * dy <= r2) c++;
-            }
-            return c;
-        }
-
-        private static PlaytestRtsSystem.UnitState FindFarSpareWorker(PlaytestRtsSystem rts, int playerId, int targetX, int targetY, int minDistMm)
-        {
-            long minD2 = (long)minDistMm * minDistMm;
             for (int i = 0; i < rts.Units.Count; i++)
             {
                 var u = rts.Units[i];
                 if (u.OwnerId != playerId || u.Hp <= 0 || u.Kind != UnitKind.Worker) continue;
                 if (u.Order != UnitOrder.Gather || u.CarryAmount > 0 || u.GatherWorkTicks > 5) continue;
-                long dx = u.Xmm - targetX, dy = u.Ymm - targetY;
-                if (dx * dx + dy * dy >= minD2) return u;
+                long dx = u.Xmm - baseXmm, dy = u.Ymm - baseYmm;
+                if (dx * dx + dy * dy <= r2) return u;
             }
             return null;
         }
@@ -513,42 +734,42 @@ namespace LockstepKit.Playtest
             outX = 0; outY = 0;
             long bestD2 = long.MaxValue;
             bool found = false;
-
             var sites = rts.ExpansionSites;
+            int[,] nudges =
+            {
+                { 0, 0 }, { 2_500, 0 }, { -2_500, 0 }, { 0, 2_500 }, { 0, -2_500 },
+                { 2_500, 2_500 }, { -2_500, 2_500 }, { 2_500, -2_500 }, { -2_500, -2_500 },
+            };
+
             for (int i = 0; i < sites.Count; i++)
             {
                 var s = sites[i];
-                if (!rts.CanPlaceBuilding(UnitKind.Base, s.Xmm, s.Ymm)) continue;
 
-                // 이미 어느 플레이어든 본진이 지어진 자리 제외 + 적 전투 유닛 밀집지 제외
                 bool occupied = false;
                 for (int uIdx = 0; uIdx < rts.Units.Count; uIdx++)
                 {
                     var u = rts.Units[uIdx];
                     if (u.Hp <= 0) continue;
                     long udx = u.Xmm - s.Xmm, udy = u.Ymm - s.Ymm;
-                    if (u.Kind == UnitKind.Base && udx * udx + udy * udy <= 18_000L * 18_000L)
-                    {
-                        occupied = true;
-                        break;
-                    }
-                    if (PlaytestRtsSystem.IsEnemy(playerId, u.OwnerId) && udx * udx + udy * udy <= 22_000L * 22_000L)
-                    {
-                        occupied = true;
-                        break;
-                    }
+                    if (u.Kind == UnitKind.Base && udx * udx + udy * udy <= 18_000L * 18_000L) { occupied = true; break; }
+                    if (PlaytestRtsSystem.IsEnemy(playerId, u.OwnerId) && udx * udx + udy * udy <= 22_000L * 22_000L) { occupied = true; break; }
                 }
                 if (occupied) continue;
 
-                long dx = s.Xmm - refXmm, dy = s.Ymm - refYmm;
-                long d2 = dx * dx + dy * dy;
-                if (d2 < bestD2)
+                int placeX = s.Xmm, placeY = s.Ymm;
+                bool canPlace = false;
+                for (int n = 0; n < nudges.GetLength(0); n++)
                 {
-                    bestD2 = d2;
-                    outX = s.Xmm;
-                    outY = s.Ymm;
-                    found = true;
+                    int cx = s.Xmm + nudges[n, 0];
+                    int cy = s.Ymm + nudges[n, 1];
+                    if (rts.CanPlaceBuilding(UnitKind.Base, cx, cy))
+                    { placeX = cx; placeY = cy; canPlace = true; break; }
                 }
+                if (!canPlace) continue;
+
+                long dx = placeX - refXmm, dy = placeY - refYmm;
+                long d2 = dx * dx + dy * dy;
+                if (d2 < bestD2) { bestD2 = d2; outX = placeX; outY = placeY; found = true; }
             }
             return found;
         }
@@ -556,30 +777,27 @@ namespace LockstepKit.Playtest
         public static bool TryFindBuildSpot(PlaytestRtsSystem rts, PlaytestRtsSystem.UnitState myBase, UnitKind kind, out int outX, out int outY)
         {
             outX = 0; outY = 0;
-            int dirX = myBase.Xmm < PlaytestRtsSystem.MapWidthMm / 2 ? 1 : -1;
-            int dirY = myBase.Ymm < PlaytestRtsSystem.MapHeightMm / 2 ? 1 : -1;
+            // 본진 중심에서 중앙 방향(안쪽)을 우선으로 반경 7m~16m 원형 탐색 (8방 헌터 고지대 어디서나 안정적 배치!)
+            int toCenterX = PlaytestRtsSystem.MapWidthMm / 2 - myBase.Xmm;
+            int toCenterY = PlaytestRtsSystem.MapHeightMm / 2 - myBase.Ymm;
+            int dirX = toCenterX >= 0 ? 1 : -1;
+            int dirY = toCenterY >= 0 ? 1 : -1;
 
-            int[,] offsets = kind == UnitKind.Turret
-                ? new[,] {
-                    { 14_500, 11_500 }, { 11_500, 14_500 }, { 16_500, 3_500 }, { 3_500, 16_500 },
-                    { 10_500, 10_500 }, { 13_500, -3_500 }, { -3_500, 13_500 }, { 8_500, 14_500 }
-                }
-                : new[,] {
-                    { 8_500, 2_500 }, { 2_500, 8_500 }, { 14_500, 2_500 }, { 2_500, 14_500 },
-                    { 9_500, 9_500 }, { 15_000, -3_500 }, { -3_500, 15_000 }, { 15_500, 9_500 },
-                    { 9_500, 15_500 }, { 10_500, -5_500 }, { -5_500, 10_500 }, { 16_500, 16_500 }
-                };
+            int[,] offsets =
+            {
+                { 8_000, 2_000 }, { 2_000, 8_000 }, { 7_500, 7_500 },
+                { -7_500, 4_000 }, { 4_000, -7_500 }, { 11_500, 3_500 },
+                { 3_500, 11_500 }, { 10_500, 10_500 }, { -9_500, -2_000 },
+                { -2_000, -9_500 }, { 12_500, -4_500 }, { -4_500, 12_500 },
+                { 14_000, 0 }, { 0, 14_000 }, { -11_000, 7_000 }, { 7_000, -11_000 },
+            };
 
             for (int i = 0; i < offsets.GetLength(0); i++)
             {
                 int cx = myBase.Xmm + dirX * offsets[i, 0];
                 int cy = myBase.Ymm + dirY * offsets[i, 1];
                 if (rts.CanPlaceBuilding(kind, cx, cy))
-                {
-                    outX = cx;
-                    outY = cy;
-                    return true;
-                }
+                { outX = cx; outY = cy; return true; }
             }
             return false;
         }

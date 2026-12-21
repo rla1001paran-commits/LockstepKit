@@ -1,0 +1,913 @@
+using System;
+using System.Collections.Generic;
+
+namespace LockstepKit.Playtest.Rendering
+{
+    /// <summary>
+    /// 이미지·텍스처 0바이트 — 순수 OpenGL 3D 폴리곤 타격·폭발·기믹 파티클 시스템 (클라이언트 표현 계층 전용, Zero-GC 링 풀).
+    /// - 공격 타입(일반/화염/폭발/러커가시/스톰/힐) × 피격 표면(생체/저그유기체/기계/프로토스쉴드/건물)에 따라
+    ///   서로 다른 3D 폴리곤 도형(삼각침 스파크, 정사면체 체액, 육각 쉴드 파동, 팔면체 화구, 회전 파편 큐브, 가시 피라미드, 십자 힐)을 생성합니다.
+    /// </summary>
+    internal sealed class PolygonParticleSystem
+    {
+        private enum PolyShape : byte
+        {
+            Spark = 0,     // 속도 방향 3D 삼각 침 스파크 (금속/레이저/번개)
+            Tetra = 1,     // 회전하는 3D 정사면체 (생체 적색/저그 녹보라 체액)
+            Diamond = 2,   // 팔면체/다이아몬드 (화염·쉴드 결정·폭발 화구·채굴 스파크)
+            Cube = 3,      // 회전하며 지면에 튀는 3D 큐브 (폭발 파편·건물 잔해·플레이그 포자)
+            HexRing = 4,   // 확장되는 육각형 쉴드 파동 링 (프로토스 쉴드 피격)
+            Spike = 5,     // 지면에서 솟구치는 삼각뿔 (러커 가시 파편)
+            Cross = 6,     // 위로 떠오르는 십자(+) 폴리곤 (메딕 힐)
+            ShockRing = 7, // 빠르게 퍼지는 12각 충격파 링 (시즈/리버/마인/건물폭발/스톰)
+        }
+
+        private struct Particle
+        {
+            public bool Active;
+            public PolyShape Shape;
+            public float X, Y, Z;
+            public float Vx, Vy, Vz;
+            public float Gravity;
+            public float Drag;
+            public float Size;
+            public float EndSize;
+            public float Age;
+            public float Life;
+            public float RotDeg;
+            public float RotSpeed;
+            public float R, G, B, A;
+            public float EndR, EndG, EndB;
+            public bool Bounce;
+        }
+
+        private struct TrackedUnit
+        {
+            public UnitKind Kind;
+            public RaceKind Race;
+            public bool IsFlying;
+            public bool HadShield;
+            public int Xmm;
+            public int Ymm;
+        }
+
+        private const int MaxParticles = 560;
+        private readonly Particle[] _pool = new Particle[MaxParticles];
+        private int _cursor;
+        private uint _rng = 0x51A7C3E9u;
+
+        private int _lastTick = -1;
+        private float _spellEmitAccum;
+        private readonly Dictionary<int, TrackedUnit> _prevUnits = new Dictionary<int, TrackedUnit>(256);
+        private readonly HashSet<int> _aliveScratch = new HashSet<int>();
+        private readonly List<int> _deadScratch = new List<int>(16);
+
+        public void Clear()
+        {
+            for (int i = 0; i < MaxParticles; i++) _pool[i].Active = false;
+            _cursor = 0;
+            _lastTick = -1;
+            _prevUnits.Clear();
+        }
+
+        public void UpdateAndRender(PlaytestRtsSystem rts, float dt, int currentTick, float camX, float camZ, float camDist)
+        {
+            if (rts == null) return;
+            if (currentTick < _lastTick) Clear();
+
+            float maxVisDist = Math.Max(78f, camDist * 1.25f);
+            float maxVisDist2 = maxVisDist * maxVisDist;
+            var terrain = rts.Terrain;
+
+            // 1) 신규 틱의 타격·작업 이펙트 및 사망 폭발 스폰
+            if (currentTick > _lastTick)
+            {
+                SpawnFromAttackEffects(rts, terrain, camX, camZ, maxVisDist2);
+                SpawnFromWorkEffects(rts, terrain, camX, camZ, maxVisDist2);
+                SpawnFromUnitDeaths(rts, terrain, camX, camZ, maxVisDist2);
+                _lastTick = currentTick;
+            }
+
+            // 2) 진행 중인 스톰/플레이그 장판 내 연속 폴리곤 파티클
+            _spellEmitAccum += dt;
+            if (_spellEmitAccum >= 0.08f && rts.SpellZones.Count > 0)
+            {
+                _spellEmitAccum = 0f;
+                SpawnFromSpellZones(rts, terrain, camX, camZ, maxVisDist2);
+            }
+
+            // 3) 물리 적분 + 순수 3D 폴리곤 일괄 렌더링
+            StepParticles(dt, terrain);
+            RenderParticles();
+        }
+
+        private void SpawnFromAttackEffects(PlaytestRtsSystem rts, TerrainMap terrain, float camX, float camZ, float maxDist2)
+        {
+            var effects = rts.RecentEffects;
+            for (int i = 0; i < effects.Count; i++)
+            {
+                var fx = effects[i];
+                if (fx.SpawnTick <= _lastTick) continue;
+
+                float tx = fx.ToXmm / 1000f;
+                float tz = fx.ToYmm / 1000f;
+                float cdx = tx - camX, cdz = tz - camZ;
+                if (cdx * cdx + cdz * cdz > maxDist2) continue;
+
+                float groundY = terrain != null ? terrain.GetVisualHeightM(tx, tz) : 0f;
+                float ty = groundY + (fx.ToAir ? 4.45f : 1.05f);
+                var attackerRace = rts.GetPlayerRace(fx.OwnerId);
+
+                // (A) 공격 스타일별 특화 폴리곤
+                switch (fx.EffectStyle)
+                {
+                    case 2: // 메딕 힐링 십자(+) 상승
+                        SpawnHealCrosses(tx, ty + 0.35f, tz);
+                        continue;
+
+                    case 1: // 파이어뱃 화염 / 아콘·커세어 플라즈마 스플래시
+                        if (attackerRace == RaceKind.Protoss)
+                            SpawnProtossPlasmaBurst(tx, ty, tz, fx.RadiusMm > 0 ? fx.RadiusMm / 1000f : 2.2f);
+                        else
+                            SpawnFlameLine(fx.FromXmm / 1000f, fx.FromYmm / 1000f, tx, tz, terrain);
+                        break;
+
+                    case 3: // 시즈탱크·리버·마인·스커지·야마토 폭발
+                    {
+                        float rad = fx.RadiusMm > 0 ? Math.Max(1.6f, fx.RadiusMm / 1000f) : 2.4f;
+                        SpawnExplosion(tx, ty, tz, rad, big: rad >= 3.2f);
+                        break;
+                    }
+
+                    case 4: // 러커 지면 관통 가시 삼각뿔
+                        SpawnLurkerSpines(fx.FromXmm / 1000f, fx.FromYmm / 1000f, tx, tz, terrain);
+                        break;
+
+                    case 5: // 사이오닉 스톰 / 플레이그 시전 폭발
+                        SpawnPsionicBurst(tx, ty, tz, fx.RadiusMm > 0 ? fx.RadiusMm / 1000f : 4.2f, attackerRace == RaceKind.Zerg);
+                        break;
+
+                    default: // 일반/진동/폭발 단일 타격 (프로토스 레이저/폭발형이면 보조 플래시)
+                        if (fx.DmgType == DamageType.Explosive)
+                            SpawnMiniExplosion(tx, ty, tz);
+                        else if (attackerRace == RaceKind.Protoss || fx.FromAir)
+                            SpawnLaserFlash(tx, ty, tz);
+                        break;
+                }
+
+                // (B) 피격 유닛 표면 타입별 고유 폴리곤 파편!
+                SpawnSurfaceHitParticles(tx, ty, tz, fx.HitSurface, fx.DmgType);
+            }
+        }
+
+        private void SpawnSurfaceHitParticles(float x, float y, float z, byte hitSurface, DamageType dmgType)
+        {
+            int extra = dmgType == DamageType.Explosive ? 2 : 0;
+            switch (hitSurface)
+            {
+                case 3: // 프로토스 쉴드: 시안 육각형 파동 링 + 반짝이는 결정 다이아몬드!
+                {
+                    Emit(new Particle
+                    {
+                        Shape = PolyShape.HexRing,
+                        X = x, Y = y + 0.15f, Z = z,
+                        Size = 0.55f, EndSize = 1.95f,
+                        Life = 0.28f, RotDeg = NextFloat() * 60f, RotSpeed = 90f,
+                        R = 0.30f, G = 0.94f, B = 1.0f, A = 0.95f,
+                        EndR = 0.12f, EndG = 0.52f, EndB = 1.0f,
+                    });
+                    int cnt = 4 + extra;
+                    for (int k = 0; k < cnt; k++)
+                    {
+                        RandomDir3D(out float dx, out float dy, out float dz);
+                        float spd = 3.2f + NextFloat() * 3.8f;
+                        Emit(new Particle
+                        {
+                            Shape = PolyShape.Diamond,
+                            X = x, Y = y, Z = z,
+                            Vx = dx * spd, Vy = Math.Abs(dy) * spd * 0.7f + 1.4f, Vz = dz * spd,
+                            Gravity = 5.5f, Drag = 2.2f,
+                            Size = 0.26f + NextFloat() * 0.14f, EndSize = 0.05f,
+                            Life = 0.24f + NextFloat() * 0.16f,
+                            RotDeg = NextFloat() * 360f, RotSpeed = (NextFloat() - 0.5f) * 520f,
+                            R = 0.48f, G = 0.96f, B = 1.0f, A = 0.95f,
+                            EndR = 0.16f, EndG = 0.48f, EndB = 0.98f,
+                        });
+                    }
+                    break;
+                }
+                case 0: // 테란·프로토스 생체(체력): 적색 정사면체 방울
+                {
+                    int cnt = 4 + extra;
+                    for (int k = 0; k < cnt; k++)
+                    {
+                        RandomDir3D(out float dx, out float dy, out float dz);
+                        float spd = 2.4f + NextFloat() * 3.2f;
+                        Emit(new Particle
+                        {
+                            Shape = PolyShape.Tetra,
+                            X = x, Y = y, Z = z,
+                            Vx = dx * spd, Vy = Math.Abs(dy) * spd + 2.2f, Vz = dz * spd,
+                            Gravity = 13.5f, Drag = 1.2f,
+                            Size = 0.24f + NextFloat() * 0.14f, EndSize = 0.08f,
+                            Life = 0.28f + NextFloat() * 0.20f,
+                            RotDeg = NextFloat() * 360f, RotSpeed = (NextFloat() - 0.5f) * 480f,
+                            R = 0.96f, G = 0.16f, B = 0.14f, A = 0.94f,
+                            EndR = 0.52f, EndG = 0.04f, EndB = 0.06f,
+                        });
+                    }
+                    break;
+                }
+                case 1: // 저그 유기체: 선명한 연두/보라 체액 정사면체
+                {
+                    int cnt = 4 + extra;
+                    for (int k = 0; k < cnt; k++)
+                    {
+                        RandomDir3D(out float dx, out float dy, out float dz);
+                        float spd = 2.6f + NextFloat() * 3.4f;
+                        bool green = (k & 1) == 0;
+                        Emit(new Particle
+                        {
+                            Shape = PolyShape.Tetra,
+                            X = x, Y = y, Z = z,
+                            Vx = dx * spd, Vy = Math.Abs(dy) * spd + 2.4f, Vz = dz * spd,
+                            Gravity = 12.5f, Drag = 1.2f,
+                            Size = 0.26f + NextFloat() * 0.14f, EndSize = 0.08f,
+                            Life = 0.30f + NextFloat() * 0.20f,
+                            RotDeg = NextFloat() * 360f, RotSpeed = (NextFloat() - 0.5f) * 500f,
+                            R = green ? 0.45f : 0.78f, G = green ? 0.98f : 0.24f, B = green ? 0.18f : 0.88f, A = 0.94f,
+                            EndR = green ? 0.18f : 0.38f, EndG = green ? 0.52f : 0.08f, EndB = green ? 0.08f : 0.48f,
+                        });
+                    }
+                    break;
+                }
+                case 4: // 건물 구조물: 황금 스파크 + 회전 콘크리트/장갑 큐브 파편
+                {
+                    int spCnt = 3 + extra;
+                    for (int k = 0; k < spCnt; k++)
+                    {
+                        RandomDir3D(out float dx, out float dy, out float dz);
+                        float spd = 4.2f + NextFloat() * 5.2f;
+                        Emit(new Particle
+                        {
+                            Shape = PolyShape.Spark,
+                            X = x, Y = y + 0.3f, Z = z,
+                            Vx = dx * spd, Vy = Math.Abs(dy) * spd + 2.4f, Vz = dz * spd,
+                            Gravity = 14.0f, Drag = 1.4f,
+                            Size = 0.48f + NextFloat() * 0.24f, EndSize = 0.10f,
+                            Life = 0.22f + NextFloat() * 0.14f,
+                            R = 1.0f, G = 0.92f, B = 0.46f, A = 0.98f,
+                            EndR = 1.0f, EndG = 0.42f, EndB = 0.10f,
+                        });
+                    }
+                    for (int k = 0; k < 2 + extra; k++)
+                    {
+                        RandomDir3D(out float dx, out float dy, out float dz);
+                        float spd = 2.6f + NextFloat() * 3.5f;
+                        Emit(new Particle
+                        {
+                            Shape = PolyShape.Cube,
+                            X = x, Y = y + 0.4f, Z = z,
+                            Vx = dx * spd, Vy = Math.Abs(dy) * spd + 3.2f, Vz = dz * spd,
+                            Gravity = 15.0f, Drag = 0.8f, Bounce = true,
+                            Size = 0.28f + NextFloat() * 0.16f, EndSize = 0.16f,
+                            Life = 0.42f + NextFloat() * 0.25f,
+                            RotDeg = NextFloat() * 360f, RotSpeed = (NextFloat() - 0.5f) * 580f,
+                            R = 0.62f, G = 0.64f, B = 0.68f, A = 0.95f,
+                            EndR = 0.28f, EndG = 0.28f, EndB = 0.32f,
+                        });
+                    }
+                    break;
+                }
+                default: // 기계/장갑 유닛: 날카로운 금속 스파크 침
+                {
+                    int cnt = 4 + extra;
+                    for (int k = 0; k < cnt; k++)
+                    {
+                        RandomDir3D(out float dx, out float dy, out float dz);
+                        float spd = 4.6f + NextFloat() * 5.6f;
+                        Emit(new Particle
+                        {
+                            Shape = PolyShape.Spark,
+                            X = x, Y = y, Z = z,
+                            Vx = dx * spd, Vy = Math.Abs(dy) * spd + 2.2f, Vz = dz * spd,
+                            Gravity = 14.5f, Drag = 1.5f,
+                            Size = 0.46f + NextFloat() * 0.22f, EndSize = 0.08f,
+                            Life = 0.20f + NextFloat() * 0.14f,
+                            R = 1.0f, G = 0.94f, B = 0.58f, A = 0.98f,
+                            EndR = 1.0f, EndG = 0.46f, EndB = 0.12f,
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+
+        private void SpawnLaserFlash(float x, float y, float z)
+        {
+            for (int k = 0; k < 3; k++)
+            {
+                RandomDir3D(out float dx, out float dy, out float dz);
+                float spd = 4.0f + NextFloat() * 4.0f;
+                Emit(new Particle
+                {
+                    Shape = PolyShape.Spark,
+                    X = x, Y = y, Z = z,
+                    Vx = dx * spd, Vy = dy * spd + 1.2f, Vz = dz * spd,
+                    Gravity = 4.0f, Drag = 2.5f,
+                    Size = 0.42f, EndSize = 0.08f,
+                    Life = 0.18f + NextFloat() * 0.10f,
+                    R = 0.55f, G = 0.95f, B = 1.0f, A = 0.96f,
+                    EndR = 0.25f, EndG = 0.55f, EndB = 1.0f,
+                });
+            }
+        }
+
+        private void SpawnMiniExplosion(float x, float y, float z)
+        {
+            Emit(new Particle
+            {
+                Shape = PolyShape.Diamond,
+                X = x, Y = y, Z = z,
+                Vy = 1.2f, Drag = 2.0f,
+                Size = 0.45f, EndSize = 1.35f,
+                Life = 0.24f, RotDeg = NextFloat() * 360f, RotSpeed = 240f,
+                R = 1.0f, G = 0.85f, B = 0.28f, A = 0.90f,
+                EndR = 0.95f, EndG = 0.24f, EndB = 0.06f,
+            });
+        }
+
+        private void SpawnExplosion(float x, float y, float z, float radiusM, bool big)
+        {
+            // 1) 충격파 링
+            Emit(new Particle
+            {
+                Shape = PolyShape.ShockRing,
+                X = x, Y = y + 0.12f, Z = z,
+                Size = 0.5f, EndSize = radiusM * 1.15f,
+                Life = big ? 0.42f : 0.30f,
+                R = 1.0f, G = 0.78f, B = 0.24f, A = 0.95f,
+                EndR = 0.95f, EndG = 0.25f, EndB = 0.06f,
+            });
+
+            // 2) 중심 팽창 팔면체 화구
+            int fireCount = big ? 5 : 3;
+            for (int k = 0; k < fireCount; k++)
+            {
+                RandomDir3D(out float dx, out float dy, out float dz);
+                float off = k == 0 ? 0f : radiusM * 0.25f;
+                Emit(new Particle
+                {
+                    Shape = PolyShape.Diamond,
+                    X = x + dx * off, Y = y + Math.Abs(dy) * off * 0.6f, Z = z + dz * off,
+                    Vx = dx * 1.8f, Vy = 1.6f + NextFloat() * 2.2f, Vz = dz * 1.8f,
+                    Drag = 2.2f,
+                    Size = (big ? 0.95f : 0.62f) * (0.8f + NextFloat() * 0.4f),
+                    EndSize = (big ? 2.15f : 1.45f),
+                    Life = 0.30f + NextFloat() * 0.18f,
+                    RotDeg = NextFloat() * 360f, RotSpeed = (NextFloat() - 0.5f) * 320f,
+                    R = 1.0f, G = 0.92f, B = 0.42f, A = 0.92f,
+                    EndR = 0.88f, EndG = 0.18f, EndB = 0.05f,
+                });
+            }
+
+            // 3) 튀어 오르는 폭발 파편 큐브 + 불꽃 스파크
+            int debCnt = big ? 10 : 5;
+            for (int k = 0; k < debCnt; k++)
+            {
+                RandomDir3D(out float dx, out float dy, out float dz);
+                float spd = (big ? 5.2f : 3.8f) + NextFloat() * 4.5f;
+                Emit(new Particle
+                {
+                    Shape = (k & 1) == 0 ? PolyShape.Cube : PolyShape.Spark,
+                    X = x, Y = y + 0.3f, Z = z,
+                    Vx = dx * spd, Vy = Math.Abs(dy) * spd + (big ? 4.5f : 3.0f), Vz = dz * spd,
+                    Gravity = 15.5f, Drag = 0.9f, Bounce = true,
+                    Size = (k & 1) == 0 ? (0.28f + NextFloat() * 0.20f) : (0.58f + NextFloat() * 0.25f),
+                    EndSize = 0.12f,
+                    Life = 0.42f + NextFloat() * 0.32f,
+                    RotDeg = NextFloat() * 360f, RotSpeed = (NextFloat() - 0.5f) * 640f,
+                    R = 1.0f, G = (k & 1) == 0 ? 0.58f : 0.95f, B = (k & 1) == 0 ? 0.18f : 0.42f, A = 0.96f,
+                    EndR = 0.24f, EndG = 0.22f, EndB = 0.24f,
+                });
+            }
+        }
+
+        private void SpawnFlameLine(float fx, float fz, float tx, float tz, TerrainMap terrain)
+        {
+            for (int s = 1; s <= 5; s++)
+            {
+                float t = s / 5f;
+                float px = fx + (tx - fx) * t + (NextFloat() - 0.5f) * 0.8f;
+                float pz = fz + (tz - fz) * t + (NextFloat() - 0.5f) * 0.8f;
+                float py = (terrain != null ? terrain.GetVisualHeightM(px, pz) : 0f) + 0.75f;
+                Emit(new Particle
+                {
+                    Shape = PolyShape.Diamond,
+                    X = px, Y = py, Z = pz,
+                    Vx = (tx - fx) * 0.45f + (NextFloat() - 0.5f) * 1.2f,
+                    Vy = 2.4f + NextFloat() * 2.0f,
+                    Vz = (tz - fz) * 0.45f + (NextFloat() - 0.5f) * 1.2f,
+                    Drag = 1.8f,
+                    Size = 0.36f + t * 0.22f, EndSize = 0.85f,
+                    Life = 0.28f + NextFloat() * 0.16f,
+                    RotDeg = NextFloat() * 360f, RotSpeed = (NextFloat() - 0.5f) * 360f,
+                    R = 1.0f, G = 0.88f, B = 0.26f, A = 0.92f,
+                    EndR = 0.92f, EndG = 0.16f, EndB = 0.04f,
+                });
+            }
+        }
+
+        private void SpawnProtossPlasmaBurst(float x, float y, float z, float rad)
+        {
+            Emit(new Particle
+            {
+                Shape = PolyShape.ShockRing,
+                X = x, Y = y + 0.1f, Z = z,
+                Size = 0.4f, EndSize = rad,
+                Life = 0.26f,
+                R = 0.45f, G = 0.95f, B = 1.0f, A = 0.94f,
+                EndR = 0.24f, EndG = 0.52f, EndB = 1.0f,
+            });
+            for (int k = 0; k < 6; k++)
+            {
+                RandomDir3D(out float dx, out float dy, out float dz);
+                float spd = 3.8f + NextFloat() * 4.0f;
+                Emit(new Particle
+                {
+                    Shape = PolyShape.Spark,
+                    X = x, Y = y, Z = z,
+                    Vx = dx * spd, Vy = dy * spd + 1.0f, Vz = dz * spd,
+                    Drag = 2.6f,
+                    Size = 0.55f, EndSize = 0.12f,
+                    Life = 0.22f + NextFloat() * 0.12f,
+                    R = 0.72f, G = 0.98f, B = 1.0f, A = 0.98f,
+                    EndR = 0.20f, EndG = 0.62f, EndB = 1.0f,
+                });
+            }
+        }
+
+        private void SpawnLurkerSpines(float fx, float fz, float tx, float tz, TerrainMap terrain)
+        {
+            for (int s = 1; s <= 5; s++)
+            {
+                float t = s / 5f;
+                float px = fx + (tx - fx) * t + (NextFloat() - 0.5f) * 0.6f;
+                float pz = fz + (tz - fz) * t + (NextFloat() - 0.5f) * 0.6f;
+                float py = (terrain != null ? terrain.GetVisualHeightM(px, pz) : 0f) + 0.1f;
+                Emit(new Particle
+                {
+                    Shape = PolyShape.Spike,
+                    X = px, Y = py, Z = pz,
+                    Vy = 5.4f + NextFloat() * 2.6f,
+                    Gravity = 16.0f, Drag = 1.0f,
+                    Size = 0.42f + NextFloat() * 0.24f, EndSize = 0.18f,
+                    Life = 0.34f + NextFloat() * 0.14f,
+                    RotDeg = NextFloat() * 360f, RotSpeed = (NextFloat() - 0.5f) * 180f,
+                    R = 0.86f, G = 0.34f, B = 0.98f, A = 0.96f,
+                    EndR = 0.46f, EndG = 0.26f, EndB = 0.22f,
+                });
+            }
+        }
+
+        private void SpawnPsionicBurst(float x, float y, float z, float rad, bool isPlague)
+        {
+            Emit(new Particle
+            {
+                Shape = PolyShape.ShockRing,
+                X = x, Y = y + 0.15f, Z = z,
+                Size = 0.6f, EndSize = rad,
+                Life = 0.40f,
+                R = isPlague ? 0.45f : 0.38f, G = isPlague ? 1.0f : 0.96f, B = isPlague ? 0.18f : 1.0f, A = 0.92f,
+                EndR = isPlague ? 0.18f : 0.12f, EndG = isPlague ? 0.55f : 0.45f, EndB = isPlague ? 0.08f : 0.98f,
+            });
+            for (int k = 0; k < 8; k++)
+            {
+                float ang = NextFloat() * (float)(Math.PI * 2.0);
+                float r = NextFloat() * rad * 0.85f;
+                Emit(new Particle
+                {
+                    Shape = isPlague ? PolyShape.Cube : PolyShape.Spark,
+                    X = x + (float)Math.Cos(ang) * r,
+                    Y = y + (isPlague ? 0.4f : 2.6f + NextFloat() * 1.4f),
+                    Z = z + (float)Math.Sin(ang) * r,
+                    Vx = (NextFloat() - 0.5f) * 2.8f,
+                    Vy = isPlague ? (1.8f + NextFloat() * 1.5f) : (-5.5f - NextFloat() * 3.5f),
+                    Vz = (NextFloat() - 0.5f) * 2.8f,
+                    Drag = 1.6f,
+                    Size = isPlague ? 0.34f : 0.72f, EndSize = 0.10f,
+                    Life = 0.30f + NextFloat() * 0.20f,
+                    RotDeg = NextFloat() * 360f, RotSpeed = (NextFloat() - 0.5f) * 420f,
+                    R = isPlague ? 0.50f : 0.72f, G = 1.0f, B = isPlague ? 0.20f : 1.0f, A = 0.96f,
+                    EndR = isPlague ? 0.14f : 0.18f, EndG = isPlague ? 0.52f : 0.58f, EndB = isPlague ? 0.06f : 1.0f,
+                });
+            }
+        }
+
+        private void SpawnHealCrosses(float x, float y, float z)
+        {
+            for (int k = 0; k < 2; k++)
+            {
+                Emit(new Particle
+                {
+                    Shape = PolyShape.Cross,
+                    X = x + (NextFloat() - 0.5f) * 0.9f,
+                    Y = y + k * 0.35f,
+                    Z = z + (NextFloat() - 0.5f) * 0.9f,
+                    Vy = 2.0f + NextFloat() * 0.8f,
+                    Drag = 1.2f,
+                    Size = 0.36f, EndSize = 0.52f,
+                    Life = 0.48f + NextFloat() * 0.18f,
+                    R = 0.28f, G = 1.0f, B = 0.62f, A = 0.96f,
+                    EndR = 0.75f, EndG = 1.0f, EndB = 0.88f,
+                });
+            }
+        }
+
+        private void SpawnFromWorkEffects(PlaytestRtsSystem rts, TerrainMap terrain, float camX, float camZ, float maxDist2)
+        {
+            var works = rts.RecentWorkEffects;
+            for (int i = 0; i < works.Count; i++)
+            {
+                var w = works[i];
+                if (w.SpawnTick <= _lastTick) continue;
+                float tx = w.ToXmm / 1000f, tz = w.ToYmm / 1000f;
+                float cdx = tx - camX, cdz = tz - camZ;
+                if (cdx * cdx + cdz * cdz > maxDist2) continue;
+
+                float ty = (terrain != null ? terrain.GetVisualHeightM(tx, tz) : 0f) + (w.IsBuild ? 1.25f : 0.95f);
+                RandomDir3D(out float dx, out float dy, out float dz);
+                float spd = 2.4f + NextFloat() * 2.4f;
+                Emit(new Particle
+                {
+                    Shape = w.IsBuild ? PolyShape.Spark : PolyShape.Diamond,
+                    X = tx, Y = ty, Z = tz,
+                    Vx = dx * spd, Vy = Math.Abs(dy) * spd + 1.8f, Vz = dz * spd,
+                    Gravity = 11.0f, Drag = 1.5f,
+                    Size = 0.22f, EndSize = 0.05f,
+                    Life = 0.22f + NextFloat() * 0.12f,
+                    RotDeg = NextFloat() * 360f, RotSpeed = 320f,
+                    R = w.IsBuild ? 1.0f : (w.ResourceType == ResourceType.TypeB ? 0.24f : (w.IsRich ? 1.0f : 0.32f)),
+                    G = w.IsBuild ? 0.80f : (w.ResourceType == ResourceType.TypeB ? 0.98f : (w.IsRich ? 0.88f : 0.92f)),
+                    B = w.IsBuild ? 0.22f : (w.ResourceType == ResourceType.TypeB ? 0.48f : (w.IsRich ? 0.24f : 1.0f)),
+                    A = 0.92f,
+                    EndR = 1f, EndG = 1f, EndB = 1f,
+                });
+            }
+        }
+
+        private void SpawnFromSpellZones(PlaytestRtsSystem rts, TerrainMap terrain, float camX, float camZ, float maxDist2)
+        {
+            for (int i = 0; i < rts.SpellZones.Count; i++)
+            {
+                var sz = rts.SpellZones[i];
+                float cx = sz.Xmm / 1000f, cz = sz.Ymm / 1000f;
+                float cdx = cx - camX, cdz = cz - camZ;
+                if (cdx * cdx + cdz * cdz > maxDist2) continue;
+
+                float rad = sz.RadiusMm / 1000f;
+                bool isStorm = sz.Kind == SpellZoneKind.PsionicStorm;
+                for (int k = 0; k < 2; k++)
+                {
+                    float ang = NextFloat() * (float)(Math.PI * 2.0);
+                    float r = NextFloat() * rad * 0.9f;
+                    float px = cx + (float)Math.Cos(ang) * r;
+                    float pz = cz + (float)Math.Sin(ang) * r;
+                    float gy = terrain != null ? terrain.GetVisualHeightM(px, pz) : 0f;
+                    Emit(new Particle
+                    {
+                        Shape = isStorm ? PolyShape.Spark : PolyShape.Cube,
+                        X = px, Y = gy + (isStorm ? 2.8f + NextFloat() * 1.4f : 0.4f), Z = pz,
+                        Vx = (NextFloat() - 0.5f) * 1.8f,
+                        Vy = isStorm ? -6.5f : 1.8f,
+                        Vz = (NextFloat() - 0.5f) * 1.8f,
+                        Size = isStorm ? 0.68f : 0.28f, EndSize = 0.10f,
+                        Life = 0.28f + NextFloat() * 0.12f,
+                        RotDeg = NextFloat() * 360f, RotSpeed = 360f,
+                        R = isStorm ? 0.65f : 0.45f, G = 1.0f, B = isStorm ? 1.0f : 0.20f, A = 0.94f,
+                        EndR = isStorm ? 0.20f : 0.15f, EndG = isStorm ? 0.55f : 0.48f, EndB = isStorm ? 1.0f : 0.08f,
+                    });
+                }
+            }
+        }
+
+        private void SpawnFromUnitDeaths(PlaytestRtsSystem rts, TerrainMap terrain, float camX, float camZ, float maxDist2)
+        {
+            _aliveScratch.Clear();
+            for (int i = 0; i < rts.Units.Count; i++)
+            {
+                var u = rts.Units[i];
+                if (u.Hp <= 0) continue;
+                _aliveScratch.Add(u.Id);
+                _prevUnits[u.Id] = new TrackedUnit
+                {
+                    Kind = u.Kind,
+                    Race = rts.GetPlayerRace(u.OwnerId),
+                    IsFlying = u.IsFlying,
+                    HadShield = u.MaxShield > 0,
+                    Xmm = u.Xmm,
+                    Ymm = u.Ymm,
+                };
+            }
+
+            if (_lastTick < 0) return;
+
+            _deadScratch.Clear();
+            foreach (var kv in _prevUnits)
+            {
+                if (_aliveScratch.Contains(kv.Key)) continue;
+                _deadScratch.Add(kv.Key);
+                var info = kv.Value;
+                if (StarCraftSpecs.IsSubEntity(info.Kind)) continue;
+
+                float x = info.Xmm / 1000f, z = info.Ymm / 1000f;
+                float cdx = x - camX, cdz = z - camZ;
+                if (cdx * cdx + cdz * cdz > maxDist2) continue;
+
+                float gy = terrain != null ? terrain.GetVisualHeightM(x, z) : 0f;
+                float y = gy + (info.IsFlying ? 4.45f : 1.05f);
+
+                if (PlaytestRtsSystem.IsBuilding(info.Kind))
+                {
+                    SpawnExplosion(x, y + 0.5f, z, 4.2f, big: true);
+                }
+                else if (info.Race == RaceKind.Zerg)
+                {
+                    SpawnSurfaceHitParticles(x, y, z, hitSurface: 1, dmgType: DamageType.Explosive);
+                    SpawnSurfaceHitParticles(x, y, z, hitSurface: 1, dmgType: DamageType.Normal);
+                }
+                else if (info.IsFlying || info.Kind == UnitKind.SiegeTank || info.Kind == UnitKind.Goliath ||
+                         info.Kind == UnitKind.Vulture || info.Kind == UnitKind.Reaver || info.Kind == UnitKind.Dragoon)
+                {
+                    SpawnExplosion(x, y, z, 2.3f, big: false);
+                }
+                else
+                {
+                    SpawnSurfaceHitParticles(x, y, z, hitSurface: 0, dmgType: DamageType.Explosive);
+                    if (info.HadShield)
+                        SpawnSurfaceHitParticles(x, y, z, hitSurface: 3, dmgType: DamageType.Normal);
+                }
+            }
+            for (int i = 0; i < _deadScratch.Count; i++)
+                _prevUnits.Remove(_deadScratch[i]);
+        }
+
+        private void StepParticles(float dt, TerrainMap terrain)
+        {
+            if (dt <= 0f) return;
+            for (int i = 0; i < MaxParticles; i++)
+            {
+                if (!_pool[i].Active) continue;
+                ref var p = ref _pool[i];
+                p.Age += dt;
+                if (p.Age >= p.Life) { p.Active = false; continue; }
+
+                if (p.Drag > 0f)
+                {
+                    float damp = Math.Max(0f, 1f - p.Drag * dt);
+                    p.Vx *= damp;
+                    p.Vz *= damp;
+                }
+                p.Vy -= p.Gravity * dt;
+                p.X += p.Vx * dt;
+                p.Y += p.Vy * dt;
+                p.Z += p.Vz * dt;
+                p.RotDeg += p.RotSpeed * dt;
+
+                if (p.Bounce && terrain != null)
+                {
+                    float gy = terrain.GetVisualHeightM(p.X, p.Z) + 0.12f;
+                    if (p.Y < gy)
+                    {
+                        p.Y = gy;
+                        p.Vy = Math.Abs(p.Vy) * 0.42f;
+                        p.Vx *= 0.65f;
+                        p.Vz *= 0.65f;
+                    }
+                }
+            }
+        }
+
+        private void RenderParticles()
+        {
+            GlNative.glDepthMask(false);
+            for (int i = 0; i < MaxParticles; i++)
+            {
+                if (!_pool[i].Active) continue;
+                ref readonly var p = ref _pool[i];
+                float t = p.Age / Math.Max(0.001f, p.Life);
+                float inv = 1f - t;
+                float size = p.Size + (p.EndSize - p.Size) * t;
+                float r = p.R + (p.EndR - p.R) * t;
+                float g = p.G + (p.EndG - p.G) * t;
+                float b = p.B + (p.EndB - p.B) * t;
+                float a = p.A * inv;
+                if (a <= 0.02f || size <= 0.02f) continue;
+
+                switch (p.Shape)
+                {
+                    case PolyShape.Spark:
+                        DrawSparkTriangle(p, size, r, g, b, a);
+                        break;
+                    case PolyShape.Tetra:
+                        DrawTetrahedron(p, size, r, g, b, a);
+                        break;
+                    case PolyShape.Diamond:
+                        DrawDiamondOcta(p, size, r, g, b, a);
+                        break;
+                    case PolyShape.Cube:
+                        DrawTumblingCube(p, size, r, g, b, a);
+                        break;
+                    case PolyShape.HexRing:
+                        DrawPolygonRing(p.X, p.Y, p.Z, size, 6, p.RotDeg, 2.4f, r, g, b, a);
+                        break;
+                    case PolyShape.ShockRing:
+                        DrawPolygonRing(p.X, p.Y, p.Z, size, 12, p.RotDeg, 2.8f, r, g, b, a);
+                        break;
+                    case PolyShape.Spike:
+                        DrawSpikePyramid(p, size, r, g, b, a);
+                        break;
+                    case PolyShape.Cross:
+                        DrawHealCross(p, size, r, g, b, a);
+                        break;
+                }
+            }
+            GlNative.glDepthMask(true);
+        }
+
+        private static void DrawSparkTriangle(in Particle p, float size, float r, float g, float b, float a)
+        {
+            float spd = (float)Math.Sqrt(p.Vx * p.Vx + p.Vy * p.Vy + p.Vz * p.Vz);
+            float dx = spd > 0.05f ? p.Vx / spd : 0f;
+            float dy = spd > 0.05f ? p.Vy / spd : 1f;
+            float dz = spd > 0.05f ? p.Vz / spd : 0f;
+
+            // 수직 사이드 벡터
+            float sx = -dz, sz = dx;
+            float sl = (float)Math.Sqrt(sx * sx + sz * sz);
+            if (sl < 0.05f) { sx = 1f; sz = 0f; }
+            else { sx /= sl; sz /= sl; }
+
+            float tipX = p.X + dx * size * 1.45f;
+            float tipY = p.Y + dy * size * 1.45f;
+            float tipZ = p.Z + dz * size * 1.45f;
+            float tailX = p.X - dx * size * 0.7f;
+            float tailY = p.Y - dy * size * 0.7f;
+            float tailZ = p.Z - dz * size * 0.7f;
+            float w = size * 0.24f;
+
+            GlNative.glBegin(GlNative.GL_TRIANGLES);
+            GlNative.glColor4f(Math.Min(1f, r + 0.25f), Math.Min(1f, g + 0.25f), Math.Min(1f, b + 0.25f), a);
+            GlNative.glVertex3f(tipX, tipY, tipZ);
+            GlNative.glColor4f(r, g, b, a * 0.45f);
+            GlNative.glVertex3f(tailX + sx * w, tailY, tailZ + sz * w);
+            GlNative.glVertex3f(tailX - sx * w, tailY, tailZ - sz * w);
+            GlNative.glEnd();
+        }
+
+        private static void DrawTetrahedron(in Particle p, float s, float r, float g, float b, float a)
+        {
+            GlNative.glPushMatrix();
+            GlNative.glTranslatef(p.X, p.Y, p.Z);
+            GlNative.glRotatef(p.RotDeg, 0.7f, 1f, 0.4f);
+            GlNative.glBegin(GlNative.GL_TRIANGLES);
+            GlNative.glColor4f(r, g, b, a);
+            GlNative.glVertex3f(0f, s, 0f); GlNative.glVertex3f(-s, -s * 0.6f, s); GlNative.glVertex3f(s, -s * 0.6f, s);
+            GlNative.glColor4f(r * 0.85f, g * 0.85f, b * 0.85f, a);
+            GlNative.glVertex3f(0f, s, 0f); GlNative.glVertex3f(s, -s * 0.6f, s); GlNative.glVertex3f(0f, -s * 0.6f, -s);
+            GlNative.glColor4f(r * 0.70f, g * 0.70f, b * 0.70f, a);
+            GlNative.glVertex3f(0f, s, 0f); GlNative.glVertex3f(0f, -s * 0.6f, -s); GlNative.glVertex3f(-s, -s * 0.6f, s);
+            GlNative.glEnd();
+            GlNative.glPopMatrix();
+        }
+
+        private static void DrawDiamondOcta(in Particle p, float s, float r, float g, float b, float a)
+        {
+            GlNative.glPushMatrix();
+            GlNative.glTranslatef(p.X, p.Y, p.Z);
+            GlNative.glRotatef(p.RotDeg, 0.4f, 1f, 0.3f);
+            GlNative.glBegin(GlNative.GL_TRIANGLES);
+            GlNative.glColor4f(Math.Min(1f, r + 0.15f), Math.Min(1f, g + 0.15f), Math.Min(1f, b + 0.15f), a);
+            GlNative.glVertex3f(0f, s, 0f); GlNative.glVertex3f(s, 0f, 0f); GlNative.glVertex3f(0f, 0f, s);
+            GlNative.glVertex3f(0f, s, 0f); GlNative.glVertex3f(0f, 0f, s); GlNative.glVertex3f(-s, 0f, 0f);
+            GlNative.glVertex3f(0f, s, 0f); GlNative.glVertex3f(-s, 0f, 0f); GlNative.glVertex3f(0f, 0f, -s);
+            GlNative.glVertex3f(0f, s, 0f); GlNative.glVertex3f(0f, 0f, -s); GlNative.glVertex3f(s, 0f, 0f);
+            GlNative.glColor4f(r * 0.78f, g * 0.78f, b * 0.78f, a);
+            GlNative.glVertex3f(0f, -s, 0f); GlNative.glVertex3f(0f, 0f, s); GlNative.glVertex3f(s, 0f, 0f);
+            GlNative.glVertex3f(0f, -s, 0f); GlNative.glVertex3f(-s, 0f, 0f); GlNative.glVertex3f(0f, 0f, s);
+            GlNative.glVertex3f(0f, -s, 0f); GlNative.glVertex3f(0f, 0f, -s); GlNative.glVertex3f(-s, 0f, 0f);
+            GlNative.glVertex3f(0f, -s, 0f); GlNative.glVertex3f(s, 0f, 0f); GlNative.glVertex3f(0f, 0f, -s);
+            GlNative.glEnd();
+            GlNative.glPopMatrix();
+        }
+
+        private static void DrawTumblingCube(in Particle p, float s, float r, float g, float b, float a)
+        {
+            float h = s * 0.65f;
+            GlNative.glPushMatrix();
+            GlNative.glTranslatef(p.X, p.Y, p.Z);
+            GlNative.glRotatef(p.RotDeg, 1f, 0.8f, 0.5f);
+            GlNative.glBegin(GlNative.GL_QUADS);
+            GlNative.glColor4f(r, g, b, a);
+            GlNative.glVertex3f(-h, h, -h); GlNative.glVertex3f(h, h, -h); GlNative.glVertex3f(h, h, h); GlNative.glVertex3f(-h, h, h);
+            GlNative.glColor4f(r * 0.82f, g * 0.82f, b * 0.82f, a);
+            GlNative.glVertex3f(-h, -h, h); GlNative.glVertex3f(h, -h, h); GlNative.glVertex3f(h, h, h); GlNative.glVertex3f(-h, h, h);
+            GlNative.glVertex3f(h, -h, -h); GlNative.glVertex3f(-h, -h, -h); GlNative.glVertex3f(-h, h, -h); GlNative.glVertex3f(h, h, -h);
+            GlNative.glColor4f(r * 0.68f, g * 0.68f, b * 0.68f, a);
+            GlNative.glVertex3f(-h, -h, -h); GlNative.glVertex3f(-h, -h, h); GlNative.glVertex3f(-h, h, h); GlNative.glVertex3f(-h, h, -h);
+            GlNative.glVertex3f(h, -h, h); GlNative.glVertex3f(h, -h, -h); GlNative.glVertex3f(h, h, -h); GlNative.glVertex3f(h, h, h);
+            GlNative.glEnd();
+            GlNative.glPopMatrix();
+        }
+
+        private static void DrawSpikePyramid(in Particle p, float s, float r, float g, float b, float a)
+        {
+            float bw = s * 0.45f;
+            float h = s * 2.1f;
+            GlNative.glPushMatrix();
+            GlNative.glTranslatef(p.X, p.Y, p.Z);
+            GlNative.glRotatef(p.RotDeg, 0f, 1f, 0f);
+            GlNative.glBegin(GlNative.GL_TRIANGLES);
+            GlNative.glColor4f(r, g, b, a);
+            GlNative.glVertex3f(0f, h, 0f); GlNative.glVertex3f(-bw, 0f, bw); GlNative.glVertex3f(bw, 0f, bw);
+            GlNative.glColor4f(r * 0.8f, g * 0.8f, b * 0.8f, a);
+            GlNative.glVertex3f(0f, h, 0f); GlNative.glVertex3f(bw, 0f, bw); GlNative.glVertex3f(bw, 0f, -bw);
+            GlNative.glVertex3f(0f, h, 0f); GlNative.glVertex3f(bw, 0f, -bw); GlNative.glVertex3f(-bw, 0f, -bw);
+            GlNative.glVertex3f(0f, h, 0f); GlNative.glVertex3f(-bw, 0f, -bw); GlNative.glVertex3f(-bw, 0f, bw);
+            GlNative.glEnd();
+            GlNative.glPopMatrix();
+        }
+
+        private static void DrawHealCross(in Particle p, float s, float r, float g, float b, float a)
+        {
+            float arm = s;
+            float thick = s * 0.30f;
+            GlNative.glPushMatrix();
+            GlNative.glTranslatef(p.X, p.Y, p.Z);
+            GlNative.glColor4f(r, g, b, a);
+            GlNative.glBegin(GlNative.GL_QUADS);
+            // 수직 바 (XY 평면 + ZY 교차로 어느 카메라 각도에서도 선명!)
+            GlNative.glVertex3f(-thick, -arm, 0f); GlNative.glVertex3f(thick, -arm, 0f); GlNative.glVertex3f(thick, arm, 0f); GlNative.glVertex3f(-thick, arm, 0f);
+            GlNative.glVertex3f(-arm, -thick, 0f); GlNative.glVertex3f(arm, -thick, 0f); GlNative.glVertex3f(arm, thick, 0f); GlNative.glVertex3f(-arm, thick, 0f);
+            GlNative.glVertex3f(0f, -arm, -thick); GlNative.glVertex3f(0f, -arm, thick); GlNative.glVertex3f(0f, arm, thick); GlNative.glVertex3f(0f, arm, -thick);
+            GlNative.glVertex3f(0f, -thick, -arm); GlNative.glVertex3f(0f, -thick, arm); GlNative.glVertex3f(0f, thick, arm); GlNative.glVertex3f(0f, thick, -arm);
+            GlNative.glEnd();
+            GlNative.glPopMatrix();
+        }
+
+        private static void DrawPolygonRing(float cx, float cy, float cz, float radius, int sides, float rotDeg, float lineW, float r, float g, float b, float a)
+        {
+            GlNative.glLineWidth(lineW);
+            GlNative.glColor4f(r, g, b, a);
+            float baseRad = rotDeg * (float)(Math.PI / 180.0);
+            GlNative.glBegin(GlNative.GL_LINE_LOOP);
+            for (int i = 0; i < sides; i++)
+            {
+                float ang = baseRad + i * (float)(Math.PI * 2.0 / sides);
+                GlNative.glVertex3f(cx + (float)Math.Cos(ang) * radius, cy, cz + (float)Math.Sin(ang) * radius);
+            }
+            GlNative.glEnd();
+
+            // 내부 반투명 폴리곤 플래시 (쉴드/충격파 느낌 강화)
+            if (sides == 6)
+            {
+                GlNative.glColor4f(r, g, b, a * 0.24f);
+                GlNative.glBegin(GlNative.GL_TRIANGLE_FAN);
+                GlNative.glVertex3f(cx, cy, cz);
+                for (int i = 0; i <= sides; i++)
+                {
+                    float ang = baseRad + (i % sides) * (float)(Math.PI * 2.0 / sides);
+                    GlNative.glVertex3f(cx + (float)Math.Cos(ang) * radius, cy, cz + (float)Math.Sin(ang) * radius);
+                }
+                GlNative.glEnd();
+            }
+        }
+
+        private void Emit(in Particle p)
+        {
+            var copy = p;
+            copy.Active = true;
+            _pool[_cursor] = copy;
+            _cursor = (_cursor + 1) % MaxParticles;
+        }
+
+        private float NextFloat()
+        {
+            uint x = _rng;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            _rng = x;
+            return (x & 0xFFFF) * (1f / 65535f);
+        }
+
+        private void RandomDir3D(out float dx, out float dy, out float dz)
+        {
+            float ang = NextFloat() * (float)(Math.PI * 2.0);
+            dy = NextFloat() * 2f - 1f;
+            float rad = (float)Math.Sqrt(Math.Max(0f, 1f - dy * dy));
+            dx = (float)Math.Cos(ang) * rad;
+            dz = (float)Math.Sin(ang) * rad;
+        }
+    }
+}

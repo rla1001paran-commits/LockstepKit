@@ -66,9 +66,14 @@ namespace LockstepKit.Playtest.Rendering
         private string _pendingCapturePath;
         private string _pendingCaptureBanner;
         private readonly GlHudRenderer _hudRenderer = new GlHudRenderer();
+        private readonly PolygonParticleSystem _particles = new PolygonParticleSystem();
+
+        public void ClearParticles() => _particles.Clear();
 
         public bool HitTestHud(Point screenPt, out HudHitRegion hit) => _hudRenderer.HitTest(screenPt, out hit);
         public bool MinimapScreenToWorldMm(Point screenPt, out int wxMm, out int wyMm) => _hudRenderer.MinimapScreenToWorldMm(screenPt, out wxMm, out wyMm);
+        public bool TryPickRadialVertex(Point screenPt, out int slotIndex, out int value0To100) => _hudRenderer.TryPickRadialVertex(screenPt, out slotIndex, out value0To100);
+        public bool TryComputeRadialDragValue(Point screenPt, int slotIndex, out int value0To100) => _hudRenderer.TryComputeRadialDragValue(screenPt, slotIndex, out value0To100);
 
         /// <summary>다음 RenderFrame 직후 OpenGL 백버퍼를 PNG로 직접 저장합니다 (화면 잠금 중에도 동작).</summary>
         public void RequestScreenshot(string pngPath, string hudBanner = null)
@@ -313,6 +318,46 @@ namespace LockstepKit.Playtest.Rendering
             return true;
         }
 
+        /// <summary>3D 화면 투영 기준 마우스 커서 아래 최인접 유닛/건물 ID를 반환합니다 (공중 유닛 포함 정확 픽킹).</summary>
+        public int PickHoveredUnitId(PlaytestRtsSystem rts, float alpha, Point screenPt)
+        {
+            if (rts == null || !_matricesValid) return -1;
+            var terrain = rts.Terrain;
+            int bestId = -1;
+            float bestScore = float.MaxValue;
+
+            for (int i = 0; i < rts.Units.Count; i++)
+            {
+                var u = rts.Units[i];
+                if (u.Hp <= 0) continue;
+                float x = Lerp(u.PrevXmm, u.Xmm, alpha) / 1000f;
+                float z = Lerp(u.PrevYmm, u.Ymm, alpha) / 1000f;
+                float gy = terrain != null ? terrain.GetVisualHeightM(x, z) : 0f;
+                bool isBldg = PlaytestRtsSystem.IsBuilding(u.Kind);
+                float cy = gy + (u.IsFlying ? 4.7f : (isBldg ? 1.5f : 0.9f));
+
+                if (!WorldToScreen(x, cy, z, out var sp)) continue;
+                float dx = sp.X - screenPt.X;
+                float dy = sp.Y - screenPt.Y;
+                float d2 = dx * dx + dy * dy;
+
+                float hitPx = isBldg ? 34f : (u.IsFlying ? 28f : 22f);
+                // 줌 아웃 시 히트 반경 적절히 보정
+                float zoomScale = Clamp(95f / Math.Max(30f, CamDist), 0.55f, 1.45f);
+                float effR = Math.Max(14f, hitPx * zoomScale);
+                if (d2 > effR * effR) continue;
+
+                // 소형 유닛이 건물/대형 유닛과 겹칠 때 살짝 우선권 부여
+                float score = d2 + (isBldg ? 36f : 0f);
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    bestId = u.Id;
+                }
+            }
+            return bestId;
+        }
+
         /// <summary>3D 월드 좌표를 2D 화면 픽셀 좌표로 투영합니다 (드래그 박스·HP 바 오버레이용).</summary>
         public bool WorldToScreen(float wx, float wy, float wz, out PointF screenPt)
         {
@@ -379,19 +424,28 @@ namespace LockstepKit.Playtest.Rendering
                 // 1.5) 광물 자원 노드 (일반 시안 / 고지대 황금 수정 클러스터)
                 DrawResourceNodes3D(rts);
 
-                // 2) 유닛 & 건물 (고도·회전·건설 진행도 반영 3D 조명 메시 + 접지 그림자 + 얕은 물 물결)
+                // 2) 유닛 & 건물 (고도·공중레이어·회전·건설 진행도 반영 3D 조명 메시 + 접지 그림자 + 얕은 물 물결)
+                int hoveredId = hudState != null ? hudState.HoveredUnitId : -1;
                 for (int i = 0; i < rts.Units.Count; i++)
-                    DrawUnit3D(rts.Units[i], rts.Terrain, alpha, selectedIds != null && selectedIds.Contains(rts.Units[i].Id));
+                {
+                    var u = rts.Units[i];
+                    DrawUnit3D(rts, u, rts.Terrain, alpha, selectedIds != null && selectedIds.Contains(u.Id), u.Id == hoveredId);
+                }
 
-                // 3) 비조명 3D 전술 오버레이 (플로우필드 디버그 · 건설 고스트 · 경로선 · 채굴/용접 빔 · 공격 빔 · 클릭 펄스)
+                // 3) 비조명 3D 전술 오버레이 (투사체 · 마법장판 · 플로우필드 · 건설 고스트 · 경로선 · 빔 · 클릭 펄스)
                 GlNative.glDisable(GlNative.GL_LIGHTING);
+                DrawProjectiles3D(rts, alpha);
+                DrawSpellZones3D(rts);
                 if (ShowFlowFieldDebug)
                     DrawFlowFieldDebug3D(rts, selectedIds);
                 if (buildGhost.HasValue)
                     DrawBuildGhost3D(buildGhost.Value, rts.Terrain);
+                if (hudState != null)
+                    DrawPlannedBuildBlueprints3D(rts, hudState.ControlledPlayerId);
                 DrawOrderLines3D(rts, alpha, selectedIds);
                 DrawWorkEffects3D(rts);
                 DrawAttackBeams3D(rts);
+                _particles.UpdateAndRender(rts, dt, hudState != null ? hudState.CurrentTick : 0, CamX, CamZ, CamDist);
                 DrawClickPulses3D(pulses, rts.Terrain);
             }
             else
@@ -779,14 +833,18 @@ namespace LockstepKit.Playtest.Rendering
             GlNative.glDepthMask(true);
         }
 
-        private static void GetPlayerRgb(int ownerId, out float r, out float g, out float b)
+        public static void GetPlayerRgb(int ownerId, out float r, out float g, out float b)
         {
             switch (ownerId)
             {
-                case 1: r = 0.24f; g = 0.53f; b = 0.96f; break; // P1 파랑 (FFA)
-                case 2: r = 0.93f; g = 0.27f; b = 0.27f; break; // P2 빨강 (FFA)
-                case 3: r = 0.06f; g = 0.78f; b = 0.88f; break; // P3 시안 (FFA)
-                default: r = 0.98f; g = 0.54f; b = 0.16f; break; // P4 주황 (FFA)
+                case 1: r = 0.24f; g = 0.54f; b = 0.98f; break; // P1 파랑
+                case 2: r = 0.95f; g = 0.25f; b = 0.25f; break; // P2 빨강
+                case 3: r = 0.08f; g = 0.84f; b = 0.78f; break; // P3 청록
+                case 4: r = 0.74f; g = 0.34f; b = 0.96f; break; // P4 보라
+                case 5: r = 0.98f; g = 0.55f; b = 0.14f; break; // P5 주황
+                case 6: r = 0.96f; g = 0.88f; b = 0.20f; break; // P6 노랑
+                case 7: r = 0.88f; g = 0.92f; b = 0.98f; break; // P7 흰색
+                default: r = 0.34f; g = 0.90f; b = 0.32f; break; // P8 연두
             }
         }
 
@@ -849,47 +907,53 @@ namespace LockstepKit.Playtest.Rendering
             }
         }
 
-        private void DrawUnit3D(PlaytestRtsSystem.UnitState u, TerrainMap terrain, float alpha, bool selected)
+        private void DrawUnit3D(PlaytestRtsSystem rts, PlaytestRtsSystem.UnitState u, TerrainMap terrain, float alpha, bool selected, bool hovered = false)
         {
             float x = Lerp(u.PrevXmm, u.Xmm, alpha) / 1000f;
             float z = Lerp(u.PrevYmm, u.Ymm, alpha) / 1000f;
             float groundY = terrain != null ? terrain.GetVisualHeightM(x, z) : 0f;
+            float flyOffset = u.IsFlying ? (4.4f + (float)Math.Sin(_animTime * 2.8f + u.Id) * 0.22f) : 0f;
+            float unitY = groundY + flyOffset;
             float r = u.RadiusMm / 1000f;
+            var race = rts.GetPlayerRace(u.OwnerId);
 
-            // 접지 그림자 · 얕은 물 물결 링 · 고지대 우위 링 · 선택 링 (비조명)
+            // 접지 그림자 · 물결 · 고지대 · 스팀/쉴드/플레이그 오라 · 선택 링
             GlNative.glDisable(GlNative.GL_LIGHTING);
-            DrawFilledDisc(x, groundY + 0.03f, z, r * 1.1f, 0f, 0f, 0f, 0.44f);
-            if (u.InShallowWater && !PlaytestRtsSystem.IsBuilding(u.Kind))
+            DrawFilledDisc(x, groundY + 0.03f, z, r * (u.IsFlying ? 0.95f : 1.1f), 0f, 0f, 0f, u.IsFlying ? 0.30f : 0.44f);
+            if (!u.IsFlying && u.InShallowWater && !PlaytestRtsSystem.IsBuilding(u.Kind))
             {
                 float ripple = r * (1.2f + 0.35f * (float)((_animTime * 2.2f + u.Id * 0.3f) % 1.0));
                 float rippleY = Math.Max(groundY + 0.05f, TerrainMap.WaterSurfaceY + 0.03f);
                 DrawRing(x, rippleY, z, ripple, 1.8f, 0.55f, 0.92f, 1.0f, 0.80f);
             }
-            else if (u.HeightLevel >= 2 && !PlaytestRtsSystem.IsBuilding(u.Kind))
+            else if (!u.IsFlying && u.HeightLevel >= 2 && !PlaytestRtsSystem.IsBuilding(u.Kind))
             {
-                // 고지대 점령 유닛 은은한 황금빛 오라 링
-                DrawRing(x, groundY + 0.045f, z, r * 1.18f, 1.4f, 0.98f, 0.82f, 0.28f, 0.42f);
+                DrawRing(x, groundY + 0.045f, z, r * 1.16f, 1.3f, 0.98f, 0.82f, 0.28f, 0.38f);
             }
+            if (u.StimTicksLeft > 0)
+                DrawRing(x, unitY + 0.07f, z, r * 1.32f, 2.0f, 1.0f, 0.25f, 0.20f, 0.88f);
+            if (u.PlagueTicksLeft > 0)
+                DrawRing(x, unitY + 0.09f, z, r * 1.28f, 2.0f, 0.42f, 0.98f, 0.20f, 0.88f);
+            if (u.MaxShield > 0 && u.Shield > 0 && !PlaytestRtsSystem.IsBuilding(u.Kind))
+                DrawRing(x, unitY + 0.05f, z, r * 1.22f, 1.3f, 0.25f, 0.86f, 1.0f, 0.50f);
             if (selected)
-                DrawRing(x, groundY + 0.065f, z, r * 1.38f, 2.2f, 0.29f, 0.87f, 0.50f, 0.95f);
+                DrawRing(x, unitY + 0.065f, z, r * 1.40f, 2.2f, 0.29f, 0.87f, 0.50f, 0.95f);
+            else if (hovered)
+                DrawRing(x, unitY + 0.065f, z, r * 1.38f, 2.0f, 1.0f, 0.92f, 0.45f, 0.92f);
 
-            // 건설 중 건물: 하늘색 와이어프레임 비계(Scaffold) 표시
             if (u.IsUnderConstruction)
             {
                 float fullH = u.Kind == UnitKind.Base ? 4.4f : (u.Kind == UnitKind.Factory ? 3.5f : 3.1f);
                 DrawWireBox(x, groundY + fullH * 0.5f, z, r * 2.0f, fullH, r * 2.0f, 0.30f, 0.88f, 1.0f, 0.85f);
             }
-            // 자원 대기 중 일꾼: 은은한 흰/시안 대기 링 표시
             if (u.Kind == UnitKind.Worker && u.IsWaitingForResource)
-            {
                 DrawRing(x, groundY + 0.055f, z, r * 1.25f, 1.5f, 0.90f, 0.96f, 1.0f, 0.60f);
-            }
             GlNative.glEnable(GlNative.GL_LIGHTING);
 
             GetPlayerRgb(u.OwnerId, out float cr, out float cg, out float cb);
 
             GlNative.glPushMatrix();
-            GlNative.glTranslatef(x, groundY, z);
+            GlNative.glTranslatef(x, unitY, z);
 
             if (u.IsUnderConstruction)
             {
@@ -903,111 +967,618 @@ namespace LockstepKit.Playtest.Rendering
                 GlNative.glRotatef(facingDeg, 0f, 1f, 0f);
             }
 
+            // ── 프로시저럴 3D 유닛 애니메이션 파라미터 (제로 에셋 · 클라이언트 표현 전용) ──
+            int moveDx = u.Xmm - u.PrevXmm;
+            int moveDy = u.Ymm - u.PrevYmm;
+            bool isMoving = !PlaytestRtsSystem.IsBuilding(u.Kind) && (moveDx * moveDx + moveDy * moveDy > 16);
+            float turnDiff = u.FacingDeg - u.PrevFacingDeg;
+            while (turnDiff > 180f) turnDiff -= 360f;
+            while (turnDiff < -180f) turnDiff += 360f;
+
+            // 공격 직후 날렵한 반동/베기 펄스 (0..1)
+            float atkPunch = 0f;
+            if (u.CooldownLeft > 0 && u.AttackCooldownTicks > 0)
+            {
+                float sinceFire = (u.AttackCooldownTicks - u.CooldownLeft) + alpha;
+                if (sinceFire >= 0f && sinceFire < 5.0f)
+                    atkPunch = Clamp(1f - sinceFire / 5.0f, 0f, 1f);
+            }
+
+            float phase = _animTime * (isMoving ? 12.0f : 2.6f) + u.Id * 1.73f;
+            float walkSin = isMoving ? (float)Math.Sin(phase) : 0f;
+            float walkBob = isMoving ? Math.Abs(walkSin) : 0f;
+            float breath = (float)Math.Sin(_animTime * 2.8f + u.Id * 1.37f);
+            float prodPulse = (PlaytestRtsSystem.IsBuilding(u.Kind) && u.TrainQueue.Count > 0)
+                ? (0.045f * (float)Math.Sin(_animTime * 7.5f + u.Id))
+                : 0f;
+
+            // 변신 진행도 (0=해제 상태, 1=시즈/버로우 완료 상태)
+            float morphFrac = (u.IsSieged || u.IsBurrowed) ? 1f : 0f;
+            if (u.MorphTicksLeft > 0)
+            {
+                float p01 = Clamp(1f - u.MorphTicksLeft / (float)StarCraftSpecs.MorphDurationTicks, 0f, 1f);
+                morphFrac = (u.IsSieged || u.IsBurrowed) ? (1f - p01) : p01;
+            }
+
             switch (u.Kind)
             {
                 case UnitKind.Base:
-                    DrawBox(0f, 0.9f, 0f, r * 1.9f, 1.8f, r * 1.9f, cr * 0.72f, cg * 0.72f, cb * 0.72f);
-                    DrawBox(0f, 2.5f, 0f, r * 1.05f, 1.6f, r * 1.05f, cr, cg, cb);
-                    GlNative.glPushMatrix();
-                    GlNative.glTranslatef(0f, 4.4f + (float)Math.Sin(_animTime * 3.0f) * 0.25f, 0f);
-                    GlNative.glRotatef(_animTime * 70f, 0f, 1f, 0f);
-                    DrawOctahedron(1.0f, Math.Min(1f, cr + 0.35f), Math.Min(1f, cg + 0.35f), Math.Min(1f, cb + 0.35f));
-                    GlNative.glPopMatrix();
-                    break;
-
-                case UnitKind.Barracks:
-                    // 병영(보병 생산): 넓은 군수 기단 + 팀 컬러 본관 + 지붕 능선 + 출격 게이트
-                    DrawBox(0f, 0.35f, 0f, r * 1.95f, 0.70f, r * 1.85f, 0.22f, 0.26f, 0.32f);
-                    DrawBox(0f, 1.45f, 0f, r * 1.68f, 1.60f, r * 1.48f, cr * 0.78f, cg * 0.78f, cb * 0.78f);
-                    DrawBox(0f, 2.48f, 0f, r * 1.25f, 0.55f, r * 1.08f, cr, cg, cb);
-                    DrawBox(0f, 1.05f, r * 0.78f, r * 0.75f, 0.95f, 0.22f, 0.95f, 0.86f, 0.42f);
-                    break;
-
-                case UnitKind.Range:
-                    // 사격장(원거리 생산): 정밀 관측탑 + 레이더 안테나 + 청록 조준 링
-                    DrawBox(0f, 0.35f, 0f, r * 1.85f, 0.70f, r * 1.85f, 0.20f, 0.28f, 0.34f);
-                    DrawBox(0f, 1.35f, 0f, r * 1.45f, 1.35f, r * 1.45f, cr * 0.72f, cg * 0.82f, cb * 0.88f);
-                    DrawPyramid(0f, 2.02f, 0f, r * 1.15f, 1.15f, cr, cg, cb);
-                    DrawBox(0f, 3.35f, 0f, 0.22f, 0.90f, 0.22f, 0.45f, 0.96f, 1.0f);
-                    DrawBox(0f, 1.15f, r * 0.74f, r * 0.65f, 0.55f, 0.22f, 0.35f, 0.95f, 1.0f);
-                    break;
-
-                case UnitKind.Factory:
-                    // 군수공장(기계 전차 생산): 대형 강철 격납고 + 쌍굴뚝 + 에메랄드 에너지 램프
-                    DrawBox(0f, 0.40f, 0f, r * 2.05f, 0.80f, r * 1.95f, 0.24f, 0.26f, 0.30f);
-                    DrawBox(0f, 1.65f, 0f, r * 1.80f, 1.75f, r * 1.60f, cr * 0.66f, cg * 0.68f, cb * 0.72f);
-                    DrawBox(-r * 0.58f, 3.05f, -r * 0.42f, 0.48f, 1.45f, 0.48f, 0.35f, 0.38f, 0.44f);
-                    DrawBox(r * 0.58f, 3.05f, -r * 0.42f, 0.48f, 1.45f, 0.48f, 0.35f, 0.38f, 0.44f);
-                    DrawBox(0f, 2.65f, r * 0.15f, r * 1.15f, 0.42f, r * 0.85f, cr, cg, cb);
-                    DrawBox(0f, 1.10f, r * 0.82f, r * 0.95f, 1.10f, 0.24f, 0.22f, 0.95f, 0.52f);
-                    break;
-
-                case UnitKind.Turret:
-                    // 방어 포탑: 고정 콘크리트 포대 + 적을 향해 회전하는 쌍열 포탑 헤드!
-                    DrawBox(0f, 0.65f, 0f, r * 1.65f, 1.30f, r * 1.65f, 0.30f, 0.34f, 0.40f);
-                    DrawBox(0f, 1.45f, 0f, r * 1.20f, 0.42f, r * 1.20f, cr * 0.8f, cg * 0.8f, cb * 0.8f);
-                    GlNative.glPushMatrix();
-                    float turretYaw = LerpAngleDeg(u.PrevFacingDeg, u.FacingDeg, alpha);
-                    GlNative.glRotatef(turretYaw, 0f, 1f, 0f);
-                    DrawBox(0f, 2.05f, -0.10f, r * 1.05f, 0.78f, r * 1.15f, cr, cg, cb);
-                    DrawBox(-0.26f, 2.10f, r * 0.95f, 0.20f, 0.20f, r * 1.25f, 0.88f, 0.92f, 0.98f);
-                    DrawBox(0.26f, 2.10f, r * 0.95f, 0.20f, 0.20f, r * 1.25f, 0.88f, 0.92f, 0.98f);
-                    GlNative.glPopMatrix();
-                    break;
-
-                case UnitKind.Worker:
-                    // 일꾼/수확기: 노란 작업 캡 + 전방 채굴 집게 + 적재 광물 수정 표시!
-                    DrawBox(0f, 0.48f, 0f, r * 1.35f, 0.74f, r * 1.55f, cr * 0.85f, cg * 0.85f, cb * 0.85f);
-                    DrawBox(0f, 1.05f, r * 0.18f, r * 0.85f, 0.48f, r * 0.75f, 0.96f, 0.80f, 0.22f);
-                    DrawBox(-r * 0.44f, 0.48f, r * 0.92f, 0.16f, 0.20f, r * 0.65f, 0.85f, 0.90f, 0.96f);
-                    DrawBox(r * 0.44f, 0.48f, r * 0.92f, 0.16f, 0.20f, r * 0.65f, 0.85f, 0.90f, 0.96f);
-                    if (u.CarryAmount > 0)
+                    if (race == RaceKind.Protoss) // 넥서스: 황금 피라미드 + 청록 수정
                     {
-                        bool richCargo = u.CarryAmount > 20;
-                        bool isB = u.CarryType == ResourceType.TypeB;
+                        DrawBox(0f, 0.55f, 0f, r * 1.95f, 1.1f, r * 1.95f, 0.78f, 0.66f, 0.26f);
+                        DrawPyramid(0f, 1.1f, 0f, r * 1.65f, 2.8f, cr, cg, cb);
                         GlNative.glPushMatrix();
-                        GlNative.glTranslatef(0f, 1.42f, -r * 0.28f);
-                        GlNative.glRotatef(_animTime * 90f, 0f, 1f, 0f);
-                        if (isB)
-                            DrawOctahedron(0.44f, richCargo ? 0.82f : 0.18f, richCargo ? 0.38f : 0.96f, richCargo ? 1.0f : 0.45f);
-                        else
-                            DrawOctahedron(0.42f, richCargo ? 1.0f : 0.25f, richCargo ? 0.82f : 0.92f, richCargo ? 0.20f : 1.0f);
+                        GlNative.glTranslatef(0f, 4.4f + (float)Math.Sin(_animTime * 3.0f) * 0.25f, 0f);
+                        GlNative.glRotatef(_animTime * (u.TrainQueue.Count > 0 ? 150f : 75f), 0f, 1f, 0f);
+                        DrawOctahedron(0.95f + prodPulse * 2.5f, 0.30f, 0.94f, 1.0f);
+                        GlNative.glPopMatrix();
+                    }
+                    else if (race == RaceKind.Zerg) // 해처리: 유기체 군락 돔 (호흡 박동)
+                    {
+                        float zb = 1f + breath * 0.035f + prodPulse;
+                        GlNative.glPushMatrix();
+                        GlNative.glScalef(zb, 1f / (0.5f + 0.5f * zb), zb);
+                        DrawBox(0f, 0.6f, 0f, r * 2.0f, 1.2f, r * 2.0f, 0.38f, 0.22f, 0.32f);
+                        DrawBox(0f, 1.55f, 0f, r * 1.35f, 1.1f, r * 1.35f, cr * 0.75f, cg * 0.75f, cb * 0.75f);
+                        DrawPyramid(-r * 0.55f, 1.2f, -r * 0.45f, 0.9f, 1.8f, cr, cg, cb);
+                        DrawPyramid(r * 0.55f, 1.2f, r * 0.45f, 0.9f, 1.6f, cr, cg, cb);
+                        GlNative.glPopMatrix();
+                    }
+                    else // 테란 커맨드센터
+                    {
+                        DrawBox(0f, 0.9f, 0f, r * 1.9f, 1.8f, r * 1.9f, cr * 0.72f, cg * 0.72f, cb * 0.72f);
+                        DrawBox(0f, 2.5f, 0f, r * 1.05f, 1.6f, r * 1.05f, cr, cg, cb);
+                        GlNative.glPushMatrix();
+                        GlNative.glTranslatef(0f, 4.4f + (float)Math.Sin(_animTime * 3.0f) * 0.25f, 0f);
+                        GlNative.glRotatef(_animTime * (u.TrainQueue.Count > 0 ? 140f : 70f), 0f, 1f, 0f);
+                        DrawOctahedron(0.95f + prodPulse * 2.2f, Math.Min(1f, cr + 0.35f), Math.Min(1f, cg + 0.35f), Math.Min(1f, cb + 0.35f));
                         GlNative.glPopMatrix();
                     }
                     break;
 
-                case UnitKind.Heavy:
-                    // 좌·우 무한궤도 (앞방향 = +Z)
-                    DrawBox(-r * 0.74f, 0.34f, 0f, r * 0.38f, 0.64f, r * 2.05f, 0.22f, 0.25f, 0.30f);
-                    DrawBox(r * 0.74f, 0.34f, 0f, r * 0.38f, 0.64f, r * 2.05f, 0.22f, 0.25f, 0.30f);
-                    // 차체 + 전방 장갑판
-                    DrawBox(0f, 0.62f, -r * 0.05f, r * 1.28f, 0.86f, r * 1.82f, cr * 0.76f, cg * 0.76f, cb * 0.76f);
-                    DrawBox(0f, 0.60f, r * 0.88f, r * 1.15f, 0.44f, r * 0.22f, Math.Min(1f, cr + 0.25f), Math.Min(1f, cg + 0.25f), Math.Min(1f, cb + 0.25f));
-                    // 포탑 + 전방(+Z) 장포신
-                    DrawBox(0f, 1.38f, -r * 0.08f, r * 1.02f, 0.68f, r * 1.12f, cr, cg, cb);
-                    DrawBox(0f, 1.42f, r * 0.92f, 0.28f, 0.28f, r * 1.32f, 0.84f, 0.88f, 0.94f);
-                    DrawBox(0f, 1.42f, r * 1.60f, 0.36f, 0.36f, 0.22f, 1.0f, 0.82f, 0.38f);
+                case UnitKind.Barracks:
+                    DrawBox(0f, 0.35f, 0f, r * 1.95f, 0.70f, r * 1.85f, race == RaceKind.Protoss ? 0.72f : 0.22f, race == RaceKind.Protoss ? 0.60f : 0.26f, race == RaceKind.Protoss ? 0.25f : 0.32f);
+                    DrawBox(0f, 1.45f, 0f, r * 1.68f, 1.60f, r * 1.48f, cr * 0.78f, cg * 0.78f, cb * 0.78f);
+                    DrawBox(0f, 2.48f + prodPulse * 1.8f, 0f, r * 1.25f, 0.55f, r * 1.08f, cr, cg, cb);
+                    DrawBox(0f, 1.05f, r * 0.78f, r * 0.75f, 0.95f, 0.22f, 0.35f + prodPulse * 4f, 0.92f, 1.0f);
                     break;
 
-                case UnitKind.Ranger:
-                    // 본체 + 상단 조준 코어 + 전방(+Z) 장거리 레일건
-                    DrawPyramid(0f, 0.08f, -r * 0.06f, r * 1.50f, 1.92f, cr, cg, cb);
-                    DrawBox(0f, 2.12f, -r * 0.05f, 0.44f, 0.44f, 0.44f, 0.96f, 0.95f, 0.62f);
-                    DrawBox(0f, 1.18f, r * 0.72f, 0.20f, 0.22f, r * 1.48f, 0.88f, 0.92f, 0.98f);
-                    DrawBox(0f, 1.18f, r * 1.48f, 0.24f, 0.24f, 0.20f, 0.55f, 0.95f, 1.0f);
+                case UnitKind.Starport:
+                    DrawBox(0f, 0.35f, 0f, r * 1.90f, 0.70f, r * 1.90f, 0.20f, 0.28f, 0.34f);
+                    DrawBox(0f, 1.35f, 0f, r * 1.45f, 1.35f, r * 1.45f, cr * 0.72f, cg * 0.82f, cb * 0.88f);
+                    DrawPyramid(0f, 2.02f + prodPulse * 2.0f, 0f, r * 1.15f, 1.45f, cr, cg, cb);
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, 3.65f, 0f);
+                    GlNative.glRotatef(_animTime * (u.TrainQueue.Count > 0 ? 180f : 50f), 0f, 1f, 0f);
+                    DrawBox(0f, 0f, 0f, 0.65f, 0.24f, 0.24f, 0.45f, 0.96f, 1.0f);
+                    GlNative.glPopMatrix();
                     break;
 
-                default: // Infantry
-                    // 몸통 + 헬멧 + 전방 바이저 + 우측 전방(+Z) 소총 + 좌측 방패
-                    DrawBox(0f, 0.75f, 0f, r * 1.16f, 1.38f, r * 0.96f, cr, cg, cb);
-                    DrawBox(0f, 1.72f, 0f, r * 0.76f, 0.58f, r * 0.76f, Math.Min(1f, cr + 0.30f), Math.Min(1f, cg + 0.30f), Math.Min(1f, cb + 0.30f));
-                    DrawBox(0f, 1.72f, r * 0.40f, r * 0.54f, 0.20f, 0.12f, 0.95f, 0.98f, 1.0f);
-                    DrawBox(r * 0.58f, 0.96f, r * 0.52f, 0.18f, 0.20f, r * 1.18f, 0.82f, 0.86f, 0.92f);
-                    DrawBox(-r * 0.62f, 0.82f, r * 0.34f, 0.16f, 0.82f, r * 0.62f, cr * 0.65f, cg * 0.65f, cb * 0.65f);
+                case UnitKind.Factory:
+                    DrawBox(0f, 0.40f, 0f, r * 2.05f, 0.80f, r * 1.95f, 0.24f, 0.26f, 0.30f);
+                    DrawBox(0f, 1.65f, 0f, r * 1.80f, 1.75f, r * 1.60f, cr * 0.66f, cg * 0.68f, cb * 0.72f);
+                    DrawBox(-r * 0.58f, 3.05f + prodPulse * 2.4f, -r * 0.42f, 0.48f, 1.45f, 0.48f, 0.35f, 0.38f, 0.44f);
+                    DrawBox(r * 0.58f, 3.05f - prodPulse * 2.4f, -r * 0.42f, 0.48f, 1.45f, 0.48f, 0.35f, 0.38f, 0.44f);
+                    DrawBox(0f, 2.65f, r * 0.15f, r * 1.15f, 0.42f, r * 0.85f, cr, cg, cb);
+                    break;
+
+                case UnitKind.Turret:
+                    DrawBox(0f, 0.65f, 0f, r * 1.65f, 1.30f, r * 1.65f, race == RaceKind.Protoss ? 0.76f : 0.30f, race == RaceKind.Protoss ? 0.64f : 0.34f, race == RaceKind.Protoss ? 0.24f : 0.40f);
+                    GlNative.glPushMatrix();
+                    GlNative.glRotatef(LerpAngleDeg(u.PrevFacingDeg, u.FacingDeg, alpha), 0f, 1f, 0f);
+                    if (race == RaceKind.Protoss)
+                    {
+                        GlNative.glTranslatef(0f, 1.85f + breath * 0.12f, 0f);
+                        GlNative.glRotatef(_animTime * 95f + atkPunch * 60f, 0f, 1f, 0f);
+                        DrawOctahedron(0.75f + atkPunch * 0.22f, 0.30f, 0.92f, 1.0f);
+                    }
+                    else
+                    {
+                        float rec = atkPunch * 0.38f;
+                        DrawBox(0f, 2.00f, -0.10f - rec * 0.35f, r * 1.05f, 0.78f, r * 1.15f, cr, cg, cb);
+                        DrawBox(-0.26f, 2.05f, r * 0.95f - rec, 0.20f, 0.20f, r * 1.25f, 0.88f, 0.92f, 0.98f);
+                        DrawBox(0.26f, 2.05f, r * 0.95f - rec, 0.20f, 0.20f, r * 1.25f, 0.88f, 0.92f, 0.98f);
+                    }
+                    GlNative.glPopMatrix();
+                    break;
+
+                case UnitKind.Worker:
+                {
+                    bool working = u.GatherWorkTicks > 0 || (u.Order == UnitOrder.Construct && !isMoving);
+                    float wHover = (race == RaceKind.Protoss ? 0.14f + breath * 0.08f : walkBob * 0.12f);
+                    float wPitch = working ? (float)Math.Sin(_animTime * 16f + u.Id) * 10f : (isMoving ? 7f : 0f);
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, wHover, 0f);
+                    GlNative.glRotatef(wPitch, 1f, 0f, 0f);
+                    DrawBox(0f, 0.48f, 0f, r * 1.35f, 0.74f, r * 1.55f, cr * 0.85f, cg * 0.85f, cb * 0.85f);
+                    DrawBox(0f, 1.05f, r * 0.18f, r * 0.85f, 0.48f, r * 0.75f, 0.96f, 0.80f, 0.22f);
+                    if (u.CarryAmount > 0)
+                    {
+                        bool isB = u.CarryType == ResourceType.TypeB;
+                        GlNative.glPushMatrix();
+                        GlNative.glTranslatef(0f, 1.45f, -r * 0.28f);
+                        GlNative.glRotatef(_animTime * 90f, 0f, 1f, 0f);
+                        DrawOctahedron(0.42f, isB ? 0.18f : 0.25f, isB ? 0.96f : 0.92f, isB ? 0.45f : 1.0f);
+                        GlNative.glPopMatrix();
+                    }
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                // ── 테란 유닛 ──
+                case UnitKind.Marine:
+                {
+                    float kick = atkPunch * 0.30f;
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, walkBob * 0.18f, -kick * 0.35f);
+                    GlNative.glRotatef(walkSin * 8f, 0f, 0f, 1f);
+                    GlNative.glRotatef(isMoving ? 6f : -atkPunch * 9f, 1f, 0f, 0f);
+                    DrawBox(0f, 0.72f, 0f, r * 1.15f, 1.35f, r * 0.95f, cr, cg, cb);
+                    DrawBox(0f, 1.65f + breath * 0.03f, 0f, r * 0.75f, 0.55f, r * 0.75f, Math.Min(1f, cr + 0.25f), Math.Min(1f, cg + 0.25f), Math.Min(1f, cb + 0.25f));
+                    DrawBox(r * 0.55f, 0.95f + atkPunch * 0.08f, r * 0.55f - kick, 0.18f, 0.20f, r * 1.25f, 0.85f, 0.90f, 0.96f);
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Firebat:
+                {
+                    float thrust = atkPunch * 0.28f;
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, walkBob * 0.16f, thrust * 0.25f);
+                    GlNative.glRotatef(walkSin * 7f, 0f, 0f, 1f);
+                    DrawBox(0f, 0.75f, 0f, r * 1.35f, 1.35f, r * 1.05f, cr, cg, cb);
+                    DrawBox(0f, 0.85f, -r * 0.55f, r * 1.0f, 0.95f, 0.35f, 0.96f, 0.46f, 0.16f); // 연료탱크
+                    DrawBox(-r * 0.55f, 0.90f, r * 0.65f + thrust, 0.22f, 0.22f, r * 1.1f, 1.0f, 0.55f + atkPunch * 0.3f, 0.15f);
+                    DrawBox(r * 0.55f, 0.90f, r * 0.65f + thrust, 0.22f, 0.22f, r * 1.1f, 1.0f, 0.55f + atkPunch * 0.3f, 0.15f);
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Medic:
+                {
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, walkBob * 0.17f, 0f);
+                    GlNative.glRotatef(walkSin * 7f, 0f, 0f, 1f);
+                    DrawBox(0f, 0.72f, 0f, r * 1.1f, 1.35f, r * 0.95f, 0.92f, 0.95f, 0.98f);
+                    DrawBox(0f, 1.65f + breath * 0.03f, 0f, r * 0.72f, 0.55f, r * 0.72f, cr, cg, cb);
+                    DrawBox(-r * 0.58f, 0.85f + atkPunch * 0.16f, r * 0.35f, 0.18f, 0.85f, r * 0.65f, 0.96f, 0.24f, 0.24f); // 방패+적십자
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Vulture:
+                {
+                    float hover = 0.16f + (float)Math.Sin(_animTime * 6.5f + u.Id) * 0.09f;
+                    float bank = Clamp(-turnDiff * 1.4f, -24f, 24f);
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, hover, -atkPunch * 0.20f);
+                    GlNative.glRotatef(isMoving ? 9f : -atkPunch * 6f, 1f, 0f, 0f);
+                    GlNative.glRotatef(bank, 0f, 0f, 1f);
+                    DrawBox(0f, 0.50f, 0f, r * 1.1f, 0.52f, r * 2.2f, cr, cg, cb); // 고속 호버바이크
+                    DrawBox(0f, 0.95f, -r * 0.15f, r * 0.70f, 0.55f, r * 0.80f, 0.95f, 0.82f, 0.28f);
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.SiegeTank:
+                {
+                    float rumble = isMoving ? (float)Math.Sin(_animTime * 24f + u.Id) * 0.04f : 0f;
+                    if (morphFrac > 0.05f)
+                    {
+                        // 시즈 모드 & 변신 전개 애니메이션: 4방향 지지다리 전개 + 장포신 신장 + 포격 반동!
+                        float legOut = 0.65f + morphFrac * 0.50f;
+                        float legH = 0.25f + morphFrac * 0.40f;
+                        float siegeKick = atkPunch * 0.62f;
+                        DrawBox(-r * legOut, legH * 0.5f, -r * 0.95f, 0.55f, legH, 0.55f, 0.35f, 0.38f, 0.44f);
+                        DrawBox(r * legOut, legH * 0.5f, -r * 0.95f, 0.55f, legH, 0.55f, 0.35f, 0.38f, 0.44f);
+                        DrawBox(-r * legOut, legH * 0.5f, r * 0.95f, 0.55f, legH, 0.55f, 0.35f, 0.38f, 0.44f);
+                        DrawBox(r * legOut, legH * 0.5f, r * 0.95f, 0.55f, legH, 0.55f, 0.35f, 0.38f, 0.44f);
+                        DrawBox(0f, 0.72f + morphFrac * 0.08f, -siegeKick * 0.25f, r * (1.45f + morphFrac * 0.30f), 0.95f, r * 1.75f, cr * 0.78f, cg * 0.78f, cb * 0.78f);
+                        GlNative.glPushMatrix();
+                        GlNative.glTranslatef(0f, 1.48f + morphFrac * 0.07f, -siegeKick * 0.35f);
+                        GlNative.glRotatef(-atkPunch * 8f, 1f, 0f, 0f);
+                        DrawBox(0f, 0f, 0f, r * 1.25f, 0.80f, r * 1.25f, cr, cg, cb);
+                        DrawBox(0f, 0.20f, r * (0.95f + morphFrac * 0.30f) - siegeKick, 0.35f + morphFrac * 0.07f, 0.35f + morphFrac * 0.07f, r * (1.45f + morphFrac * 0.65f), 1.0f, 0.80f, 0.30f);
+                        GlNative.glPopMatrix();
+                    }
+                    else
+                    {
+                        float tankKick = atkPunch * 0.40f;
+                        DrawBox(-r * 0.74f, 0.34f, 0f, r * 0.38f, 0.64f, r * 2.05f, 0.22f, 0.25f, 0.30f);
+                        DrawBox(r * 0.74f, 0.34f, 0f, r * 0.38f, 0.64f, r * 2.05f, 0.22f, 0.25f, 0.30f);
+                        DrawBox(0f, 0.62f + rumble, -r * 0.05f, r * 1.28f, 0.86f, r * 1.82f, cr * 0.76f, cg * 0.76f, cb * 0.76f);
+                        DrawBox(0f, 1.38f + rumble, -r * 0.08f - tankKick * 0.3f, r * 1.02f, 0.68f, r * 1.12f, cr, cg, cb);
+                        DrawBox(0f, 1.42f + rumble, r * 0.95f - tankKick, 0.28f, 0.28f, r * 1.40f, 0.88f, 0.92f, 0.98f);
+                    }
+                    break;
+                }
+
+                case UnitKind.Goliath:
+                {
+                    // 이족 보행 교차 다리 스윙 + 미사일 포드 반동
+                    float legSwing = walkSin * 26f;
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(-r * 0.45f, 1.05f, 0f);
+                    GlNative.glRotatef(legSwing, 1f, 0f, 0f);
+                    DrawBox(0f, -0.50f, 0f, 0.36f, 1.10f, 0.45f, 0.32f, 0.36f, 0.42f);
+                    GlNative.glPopMatrix();
+
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(r * 0.45f, 1.05f, 0f);
+                    GlNative.glRotatef(-legSwing, 1f, 0f, 0f);
+                    DrawBox(0f, -0.50f, 0f, 0.36f, 1.10f, 0.45f, 0.32f, 0.36f, 0.42f);
+                    GlNative.glPopMatrix();
+
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, walkBob * 0.14f, -atkPunch * 0.22f);
+                    GlNative.glRotatef(walkSin * 5f, 0f, 0f, 1f);
+                    DrawBox(0f, 1.45f, 0f, r * 1.30f, 0.90f, r * 1.05f, cr, cg, cb);
+                    DrawBox(-r * 0.72f, 1.95f, -atkPunch * 0.25f, 0.42f, 0.52f, 0.65f, 0.95f, 0.35f, 0.25f); // 미사일 포드
+                    DrawBox(r * 0.72f, 1.95f, -atkPunch * 0.25f, 0.42f, 0.52f, 0.65f, 0.95f, 0.35f, 0.25f);
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Wraith:
+                {
+                    float bank = Clamp(-turnDiff * 1.6f, -30f, 30f) + (float)Math.Sin(_animTime * 2.2f + u.Id) * 4f;
+                    GlNative.glPushMatrix();
+                    GlNative.glRotatef(isMoving ? 10f : -atkPunch * 6f, 1f, 0f, 0f);
+                    GlNative.glRotatef(bank, 0f, 0f, 1f);
+                    DrawBox(0f, 0.25f, -atkPunch * 0.2f, r * 0.75f, 0.45f, r * 2.3f, cr, cg, cb);
+                    DrawBox(0f, 0.20f, -r * 0.25f, r * 2.4f, 0.16f, r * 0.95f, cr * 0.80f, cg * 0.80f, cb * 0.80f);
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Battlecruiser:
+                {
+                    GlNative.glPushMatrix();
+                    GlNative.glRotatef((float)Math.Sin(_animTime * 1.4f + u.Id) * 3.5f, 0f, 0f, 1f);
+                    DrawBox(0f, 0.50f, -r * 0.20f, r * 1.35f, 0.95f, r * 2.8f, cr * 0.82f, cg * 0.82f, cb * 0.82f);
+                    DrawBox(0f, 0.60f, r * 1.15f, r * 2.20f, 0.85f, r * 0.85f, cr, cg, cb); // 해머헤드 함수!
+                    float yPulse = 0.45f + 0.10f * (float)Math.Sin(_animTime * 5f + u.Id) + atkPunch * 0.22f;
+                    DrawBox(0f, 0.55f, r * 1.65f, yPulse, yPulse, yPulse, 1.0f, 0.82f, 0.22f); // 야마토 포구
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                // ── 프로토스 유닛 ──
+                case UnitKind.Zealot:
+                {
+                    // 질럿: 질주 기울임 + 양손 사이오닉 블레이드 교차 베기!
+                    float slash = (float)Math.Sin(atkPunch * Math.PI);
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, walkBob * 0.20f, slash * 0.42f);
+                    GlNative.glRotatef(isMoving ? 11f : slash * 14f, 1f, 0f, 0f);
+                    GlNative.glRotatef(walkSin * 9f, 0f, 0f, 1f);
+                    DrawBox(0f, 0.80f, 0f, r * 1.15f, 1.45f, r * 0.90f, 0.88f, 0.74f, 0.26f);
+                    DrawBox(0f, 1.72f, 0f, r * 0.72f, 0.52f, r * 0.72f, cr, cg, cb);
+
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(-r * 0.68f, 0.92f, r * 0.25f);
+                    GlNative.glRotatef(-slash * 48f, 0f, 1f, 0f);
+                    GlNative.glRotatef(-slash * 28f, 1f, 0f, 0f);
+                    DrawBox(0f, 0f, r * 0.45f, 0.14f, 0.18f, r * (1.10f + slash * 0.35f), 0.30f, 0.94f, 1.0f); // 좌 블레이드
+                    GlNative.glPopMatrix();
+
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(r * 0.68f, 0.92f, r * 0.25f);
+                    GlNative.glRotatef(slash * 48f, 0f, 1f, 0f);
+                    GlNative.glRotatef(-slash * 28f, 1f, 0f, 0f);
+                    DrawBox(0f, 0f, r * 0.45f, 0.14f, 0.18f, r * (1.10f + slash * 0.35f), 0.30f, 0.94f, 1.0f); // 우 블레이드
+                    GlNative.glPopMatrix();
+
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Dragoon:
+                {
+                    // 드라군: 4족 대각선 교차 보행 + 발사 시 코어 반동!
+                    float legA = walkSin * 0.22f;
+                    float legB = -legA;
+                    float bodyY = 0.85f + walkBob * 0.12f - atkPunch * 0.14f;
+                    DrawBox(0f, bodyY, 0f, r * 1.45f, 0.85f, r * 1.45f, 0.86f, 0.72f, 0.24f);
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, bodyY + 0.35f, 0f);
+                    GlNative.glRotatef(_animTime * 45f, 0f, 1f, 0f);
+                    DrawOctahedron(r * (0.65f + atkPunch * 0.18f), cr, cg, cb);
+                    GlNative.glPopMatrix();
+                    DrawBox(-r * 0.82f, 0.42f + Math.Max(0f, legA), r * 0.82f + legA, 0.28f, 0.85f, 0.28f, 0.35f, 0.88f, 1.0f);
+                    DrawBox(r * 0.82f, 0.42f + Math.Max(0f, legB), r * 0.82f + legB, 0.28f, 0.85f, 0.28f, 0.35f, 0.88f, 1.0f);
+                    DrawBox(-r * 0.82f, 0.42f + Math.Max(0f, legB), -r * 0.82f + legB, 0.28f, 0.85f, 0.28f, 0.35f, 0.88f, 1.0f);
+                    DrawBox(r * 0.82f, 0.42f + Math.Max(0f, legA), -r * 0.82f + legA, 0.28f, 0.85f, 0.28f, 0.35f, 0.88f, 1.0f);
+                    break;
+                }
+
+                case UnitKind.HighTemplar:
+                {
+                    float floatY = 0.18f + (float)Math.Sin(_animTime * 3.4f + u.Id) * 0.12f;
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, floatY, 0f);
+                    GlNative.glRotatef(isMoving ? 10f : 0f, 1f, 0f, 0f);
+                    DrawPyramid(0f, 0.25f, 0f, r * 1.25f, 1.95f, cr, cg, cb);
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, 2.35f, 0f);
+                    GlNative.glRotatef(_animTime * (u.Energy >= 750 ? 180f : 70f), 0f, 1f, 0f);
+                    DrawOctahedron(0.38f + (u.Energy >= 750 ? 0.08f * (float)Math.Sin(_animTime * 8f) : 0f), 0.35f, 0.96f, 1.0f);
+                    GlNative.glPopMatrix();
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Archon:
+                {
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, 1.35f + (float)Math.Sin(_animTime * 4f + u.Id) * 0.18f, atkPunch * 0.35f);
+                    GlNative.glRotatef(_animTime * 95f, 0f, 1f, 0f);
+                    DrawOctahedron(r * (1.15f + atkPunch * 0.25f), 0.45f, 0.90f, 1.0f);
+                    GlNative.glRotatef(-_animTime * 190f, 1f, 1f, 0f);
+                    DrawOctahedron(r * 0.72f, 0.85f, 0.98f, 1.0f);
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Reaver:
+                {
+                    // 리버: 애벌레 3마디 순차 파동 연동 + 스캐럽 발사 반동!
+                    float w0 = isMoving ? (float)Math.Sin(_animTime * 8.5f + u.Id) * 0.16f : breath * 0.04f;
+                    float w1 = isMoving ? (float)Math.Sin(_animTime * 8.5f + u.Id - 1.1f) * 0.16f : -breath * 0.03f;
+                    float w2 = isMoving ? (float)Math.Sin(_animTime * 8.5f + u.Id - 2.2f) * 0.16f : breath * 0.03f;
+                    DrawBox(0f, 0.65f + Math.Max(0f, w0), 0.4f - atkPunch * 0.28f, r * 1.40f, 1.15f, r * 1.20f, 0.88f, 0.72f, 0.24f);
+                    DrawBox(0f, 0.58f + Math.Max(0f, w1), -0.65f, r * 1.15f, 0.95f, r * 1.15f, cr, cg, cb);
+                    DrawBox(0f, 0.50f + Math.Max(0f, w2), -1.55f, r * 0.85f, 0.75f, r * 0.85f, 0.88f, 0.72f, 0.24f);
+                    break;
+                }
+
+                case UnitKind.Corsair:
+                {
+                    float bank = Clamp(-turnDiff * 1.8f, -32f, 32f);
+                    GlNative.glPushMatrix();
+                    GlNative.glRotatef(isMoving ? 12f : -atkPunch * 8f, 1f, 0f, 0f);
+                    GlNative.glRotatef(bank, 0f, 0f, 1f);
+                    DrawBox(0f, 0.25f, 0f, r * 2.10f, 0.35f, r * 0.80f, 0.88f, 0.74f, 0.26f);
+                    DrawBox(0f, 0.35f, r * 0.35f, r * 0.85f, 0.45f, r * 1.20f, cr, cg, cb);
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Carrier:
+                {
+                    GlNative.glPushMatrix();
+                    GlNative.glRotatef((float)Math.Sin(_animTime * 1.6f + u.Id) * 4f, 0f, 0f, 1f);
+                    DrawBox(0f, 0.55f, 0f, r * 1.55f, 1.05f, r * 3.10f, 0.90f, 0.76f, 0.26f);
+                    DrawBox(0f, 1.15f, 0.2f, r * 0.95f, 0.45f, r * 2.10f, cr, cg, cb);
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Interceptor:
+                {
+                    GlNative.glPushMatrix();
+                    GlNative.glRotatef(Clamp(-turnDiff * 2.0f, -45f, 45f), 0f, 0f, 1f);
+                    GlNative.glRotatef(18f, 1f, 0f, 0f);
+                    DrawPyramid(0f, 0f, 0f, 0.65f, 0.55f, 1.0f, 0.90f, 0.35f);
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                // ── 저그 유닛 ──
+                case UnitKind.Zergling:
+                {
+                    // 저글링: 빠른 질주 도약 + 물기 돌진!
+                    float hop = isMoving ? Math.Abs((float)Math.Sin(_animTime * 16.5f + u.Id)) * 0.34f : 0f;
+                    float lunge = (float)Math.Sin(atkPunch * Math.PI) * 0.38f;
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, hop, lunge);
+                    GlNative.glRotatef(isMoving ? (float)Math.Sin(_animTime * 16.5f + u.Id) * 12f : lunge * 35f, 1f, 0f, 0f);
+                    DrawBox(0f, 0.40f, 0f, r * 1.15f, 0.62f, r * 1.75f, cr, cg, cb);
+                    DrawPyramid(0f, 0.65f, r * 0.45f + lunge * 0.4f, r * 0.85f, 0.55f, 0.75f, 0.35f, 0.48f);
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Hydralisk:
+                {
+                    // 히드라리스크: 뱀처럼 좌우 슬리더링 + 가시 발사 시 상체 채찍 반동!
+                    float slither = isMoving ? (float)Math.Sin(_animTime * 11f + u.Id) * 14f : breath * 3f;
+                    float whip = (float)Math.Sin(atkPunch * Math.PI) * 24f;
+                    GlNative.glPushMatrix();
+                    GlNative.glRotatef(slither, 0f, 1f, 0f);
+                    DrawBox(0f, 0.42f, -0.15f, r * 1.15f, 0.70f, r * 1.55f, cr * 0.82f, cg * 0.82f, cb * 0.82f);
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, 0.75f, 0.15f);
+                    GlNative.glRotatef(whip, 1f, 0f, 0f);
+                    DrawBox(0f, 0.40f, 0.05f, r * 0.85f, 1.15f, r * 0.75f, cr, cg, cb);
+                    DrawPyramid(0f, 0.97f, 0.10f, r * 0.95f, 0.60f, 0.45f, 0.92f, 0.35f);
+                    GlNative.glPopMatrix();
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Lurker:
+                {
+                    // 러커: 매복(버로우) 지면 침강/부상 애니메이션 + 공격 시 둔덕 진동!
+                    float digShake = u.MorphTicksLeft > 0 ? (float)Math.Sin(_animTime * 36f) * 0.10f : 0f;
+                    if (morphFrac > 0.55f)
+                    {
+                        float pulse = 1f + atkPunch * 0.20f;
+                        GlNative.glPushMatrix();
+                        GlNative.glTranslatef(digShake, 0f, 0f);
+                        GlNative.glScalef(pulse, 0.7f + 0.3f * morphFrac + atkPunch * 0.25f, pulse);
+                        DrawPyramid(0f, 0f, 0f, r * 1.85f, 0.65f, 0.42f, 0.30f, 0.22f); // 매복 둔덕
+                        DrawPyramid(0f, 0.25f, 0f, r * 0.95f, 0.65f, cr, cg, cb);
+                        GlNative.glPopMatrix();
+                    }
+                    else
+                    {
+                        float sinkY = -morphFrac * 0.85f;
+                        GlNative.glPushMatrix();
+                        GlNative.glTranslatef(digShake, walkBob * 0.15f + sinkY, 0f);
+                        GlNative.glRotatef(walkSin * 9f, 0f, 0f, 1f);
+                        DrawBox(0f, 0.55f, 0f, r * 1.65f, 0.85f, r * 1.65f, cr, cg, cb);
+                        DrawPyramid(0f, 0.95f, 0f, r * 1.35f, 0.85f, 0.52f, 0.28f, 0.42f);
+                        GlNative.glPopMatrix();
+                    }
+                    break;
+                }
+
+                case UnitKind.Ultralisk:
+                {
+                    // 울트라리스크: 육중한 발걸음 + 양쪽 카이저 블레이드 교차 가위 베기!
+                    float chop = (float)Math.Sin(atkPunch * Math.PI);
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, walkBob * 0.22f, chop * 0.35f);
+                    GlNative.glRotatef(walkSin * 6f, 0f, 0f, 1f);
+                    DrawBox(0f, 1.05f, 0f, r * 1.65f, 1.65f, r * 2.15f, cr, cg, cb);
+
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(-r * 0.85f, 0.85f, r * 0.65f);
+                    GlNative.glRotatef(-chop * 36f, 0f, 1f, 0f);
+                    DrawBox(0f, 0f, r * 0.55f, 0.32f, 0.45f, r * 1.35f, 0.95f, 0.92f, 0.78f); // 좌 카이저 블레이드
+                    GlNative.glPopMatrix();
+
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(r * 0.85f, 0.85f, r * 0.65f);
+                    GlNative.glRotatef(chop * 36f, 0f, 1f, 0f);
+                    DrawBox(0f, 0f, r * 0.55f, 0.32f, 0.45f, r * 1.35f, 0.95f, 0.92f, 0.78f); // 우 카이저 블레이드
+                    GlNative.glPopMatrix();
+
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Defiler:
+                {
+                    float sac = 0.45f + breath * 0.08f + (u.Energy >= 1000 ? 0.06f : 0f);
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, walkBob * 0.14f, 0f);
+                    GlNative.glRotatef(walkSin * 8f, 0f, 0f, 1f);
+                    DrawBox(0f, 0.55f, 0f, r * 1.45f, 0.95f, r * 1.65f, cr, cg, cb);
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, 1.05f, -0.15f);
+                    GlNative.glRotatef(_animTime * 55f, 0f, 1f, 0f);
+                    DrawOctahedron(sac, 0.45f, 0.98f, 0.22f);
+                    GlNative.glPopMatrix();
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Mutalisk:
+                {
+                    // 뮤탈리스크: 어깨 관절 회전형 날갯짓!
+                    float flapDeg = (float)Math.Sin(_animTime * (isMoving ? 14f : 9.5f) + u.Id) * 32f;
+                    DrawBox(0f, 0.30f, atkPunch * 0.22f, r * 0.85f, 0.55f, r * 1.85f, cr, cg, cb);
+
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(-r * 0.42f, 0.35f, 0f);
+                    GlNative.glRotatef(flapDeg, 0f, 0f, 1f);
+                    DrawBox(-r * 0.68f, 0f, 0f, r * 1.35f, 0.14f, r * 0.95f, cr * 0.85f, cg * 0.75f, cb * 0.90f);
+                    GlNative.glPopMatrix();
+
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(r * 0.42f, 0.35f, 0f);
+                    GlNative.glRotatef(-flapDeg, 0f, 0f, 1f);
+                    DrawBox(r * 0.68f, 0f, 0f, r * 1.35f, 0.14f, r * 0.95f, cr * 0.85f, cg * 0.75f, cb * 0.90f);
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Guardian:
+                {
+                    float gPulse = 1f + breath * 0.06f + atkPunch * 0.12f;
+                    GlNative.glPushMatrix();
+                    GlNative.glScalef(gPulse, 1f / (0.6f + 0.4f * gPulse), gPulse);
+                    DrawBox(0f, 0.45f, 0f, r * 2.15f, 0.75f, r * 1.75f, cr, cg, cb);
+                    DrawPyramid(0f, 0.80f, 0f, r * 1.60f, 0.85f, 0.82f, 0.28f, 0.32f);
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Scourge:
+                {
+                    float buzz = (float)Math.Sin(_animTime * 24f + u.Id) * 22f;
+                    GlNative.glPushMatrix();
+                    GlNative.glRotatef(buzz, 0f, 0f, 1f);
+                    DrawPyramid(0f, 0f, 0f, r * 1.45f, 0.75f, 1.0f, 0.38f, 0.62f);
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.SpiderMine:
+                {
+                    float blink = 0.55f + 0.45f * (float)Math.Sin(_animTime * 10f + u.Id);
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, walkBob * 0.22f, 0f);
+                    DrawPyramid(0f, 0f, 0f, 0.75f, 0.55f, 0.35f, 0.38f, 0.44f);
+                    DrawBox(0f, 0.55f, 0f, 0.24f, 0.24f, 0.24f, 1.0f, 0.20f + blink * 0.45f, 0.08f);
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                default:
+                    DrawBox(0f, 0.75f + walkBob * 0.15f, 0f, r * 1.2f, 1.4f, r * 1.2f, cr, cg, cb);
                     break;
             }
 
             GlNative.glPopMatrix();
+        }
+
+        private void DrawProjectiles3D(PlaytestRtsSystem rts, float alpha)
+        {
+            var projs = rts.Projectiles;
+            if (projs.Count == 0) return;
+            var terrain = rts.Terrain;
+
+            for (int i = 0; i < projs.Count; i++)
+            {
+                var p = projs[i];
+                float x = Lerp(p.PrevXmm, p.Xmm, alpha) / 1000f;
+                float z = Lerp(p.PrevYmm, p.Ymm, alpha) / 1000f;
+                float y = (terrain != null ? terrain.GetVisualHeightM(x, z) : 0f) + (p.AirOnly ? 4.4f : (p.Kind == ProjectileKind.Yamato || p.Kind == ProjectileKind.GuardianAcid || p.Kind == ProjectileKind.BounceGlaive ? 3.2f : 1.35f));
+
+                float r = 0.35f, g = 0.88f, b = 1.0f, sz = 0.42f;
+                switch (p.Kind)
+                {
+                    case ProjectileKind.Yamato:       r = 1.0f; g = 0.82f; b = 0.20f; sz = 0.95f; break;
+                    case ProjectileKind.Scarab:       r = 1.0f; g = 0.95f; b = 0.45f; sz = 0.60f; break;
+                    case ProjectileKind.Missile:      r = 1.0f; g = 0.42f; b = 0.20f; sz = 0.38f; break;
+                    case ProjectileKind.GuardianAcid: r = 0.45f; g = 0.98f; b = 0.25f; sz = 0.55f; break;
+                    case ProjectileKind.BounceGlaive: r = 0.88f; g = 0.38f; b = 1.0f; sz = 0.48f; break;
+                }
+                GlNative.glPushMatrix();
+                GlNative.glTranslatef(x, y, z);
+                DrawOctahedron(sz, r, g, b);
+                GlNative.glPopMatrix();
+            }
+        }
+
+        private void DrawSpellZones3D(PlaytestRtsSystem rts)
+        {
+            var zones = rts.SpellZones;
+            if (zones.Count == 0) return;
+            var terrain = rts.Terrain;
+            float pulse = 0.15f * (float)Math.Sin(_animTime * 16f);
+
+            for (int i = 0; i < zones.Count; i++)
+            {
+                var sz = zones[i];
+                float x = sz.Xmm / 1000f, z = sz.Ymm / 1000f;
+                float gy = (terrain != null ? terrain.GetVisualHeightM(x, z) : 0f) + 0.15f;
+                float rad = sz.RadiusMm / 1000f;
+                if (sz.Kind == SpellZoneKind.PsionicStorm)
+                {
+                    DrawFilledDisc(x, gy, z, rad, 0.20f, 0.82f, 1.0f, 0.24f + pulse * 0.4f);
+                    DrawRing(x, gy + 0.1f, z, rad, 2.5f, 0.45f, 0.96f, 1.0f, 0.92f);
+                    DrawRing(x, gy + 2.4f, z, rad * (0.65f + pulse), 2.0f, 0.72f, 0.98f, 1.0f, 0.85f);
+                }
+                else
+                {
+                    DrawFilledDisc(x, gy, z, rad, 0.35f, 0.92f, 0.18f, 0.26f);
+                    DrawRing(x, gy + 0.1f, z, rad, 2.4f, 0.55f, 1.0f, 0.25f, 0.90f);
+                }
+            }
         }
 
         private void DrawOrderLines3D(PlaytestRtsSystem rts, float alpha, HashSet<int> selectedIds)
@@ -1196,6 +1767,24 @@ namespace LockstepKit.Playtest.Rendering
             GlNative.glEnd();
         }
 
+        private void DrawPlannedBuildBlueprints3D(PlaytestRtsSystem rts, int playerId)
+        {
+            var plans = rts.GetPlayerAuto(playerId).PlannedBuilds;
+            if (plans == null || plans.Count == 0) return;
+            var terrain = rts.Terrain;
+            for (int i = 0; i < plans.Count; i++)
+            {
+                var p = plans[i];
+                float x = p.Xmm / 1000f;
+                float z = p.Ymm / 1000f;
+                float gy = terrain != null ? terrain.GetVisualHeightM(x, z) : 0f;
+                float r = PlaytestRtsSystem.GetUnitRadiusMm(p.Kind) / 1000f;
+                float h = p.Kind == UnitKind.Base ? 4.2f : (p.Kind == UnitKind.Factory ? 3.4f : (p.Kind == UnitKind.Turret ? 2.6f : 3.0f));
+                DrawFilledDisc(x, gy + 0.08f, z, r * 1.15f, 0.22f, 0.78f, 1.0f, 0.22f);
+                DrawWireBox(x, gy + h * 0.5f, z, r * 2.0f, h, r * 2.0f, 0.35f, 0.88f, 1.0f, 0.90f);
+            }
+        }
+
         private void DrawBuildGhost3D(GlBuildGhost ghost, TerrainMap terrain)
         {
             float x = ghost.Xmm / 1000f;
@@ -1221,18 +1810,18 @@ namespace LockstepKit.Playtest.Rendering
             for (int i = 0; i < rts.RecentEffects.Count; i++)
             {
                 var fx = rts.RecentEffects[i];
-                float sx = fx.FromXmm / 1000f;
-                float sz = fx.FromYmm / 1000f;
-                float tx = fx.ToXmm / 1000f;
-                float tz = fx.ToYmm / 1000f;
-                float sy = terrain.GetVisualHeightM(sx, sz) + 1.45f;
-                float ty = terrain.GetVisualHeightM(tx, tz) + 1.15f;
+                if (fx.FromXmm == fx.ToXmm && fx.FromYmm == fx.ToYmm) continue;
+                float sx = fx.FromXmm / 1000f, sz = fx.FromYmm / 1000f;
+                float tx = fx.ToXmm / 1000f, tz = fx.ToYmm / 1000f;
+                float sy = terrain.GetVisualHeightM(sx, sz) + (fx.FromAir ? 4.5f : 1.40f);
+                float ty = terrain.GetVisualHeightM(tx, tz) + (fx.ToAir ? 4.5f : 1.15f);
 
-                if (fx.HighGroundBonus)
-                {
-                    // 고지대 보너스 사격 (+30% 화력): 밝은 황금빛 탄도!
-                    GlNative.glColor4f(1.0f, 0.90f, 0.35f, 0.96f);
-                }
+                if (fx.EffectStyle == 1) GlNative.glColor4f(1.0f, 0.52f, 0.14f, 0.96f);       // 화염/아콘 스플래시
+                else if (fx.EffectStyle == 2) GlNative.glColor4f(0.28f, 1.0f, 0.68f, 0.96f);  // 메딕 힐링 빔
+                else if (fx.EffectStyle == 3) GlNative.glColor4f(1.0f, 0.84f, 0.24f, 0.96f);  // 시즈 포격
+                else if (fx.EffectStyle == 4) GlNative.glColor4f(0.86f, 0.28f, 0.98f, 0.96f); // 러커 가시
+                else if (fx.EffectStyle == 5) GlNative.glColor4f(0.32f, 0.96f, 1.0f, 0.96f);  // 사이오닉 스톰
+                else if (fx.HighGroundBonus) GlNative.glColor4f(1.0f, 0.90f, 0.35f, 0.96f);
                 else
                 {
                     GetPlayerRgb(fx.OwnerId, out float br, out float bg, out float bb);
@@ -1242,6 +1831,19 @@ namespace LockstepKit.Playtest.Rendering
                 GlNative.glVertex3f(tx, ty, tz);
             }
             GlNative.glEnd();
+
+            // 스플래시·폭발 링 표시
+            for (int i = 0; i < rts.RecentEffects.Count; i++)
+            {
+                var fx = rts.RecentEffects[i];
+                if (fx.RadiusMm <= 0) continue;
+                float tx = fx.ToXmm / 1000f, tz = fx.ToYmm / 1000f;
+                float ty = terrain.GetVisualHeightM(tx, tz) + (fx.ToAir ? 4.4f : 0.22f);
+                float rad = fx.RadiusMm / 1000f;
+                if (fx.EffectStyle == 3) DrawRing(tx, ty, tz, rad, 2.6f, 1.0f, 0.68f, 0.18f, 0.88f);
+                else if (fx.EffectStyle == 5) DrawRing(tx, ty, tz, rad, 2.4f, 0.35f, 0.95f, 1.0f, 0.85f);
+                else DrawRing(tx, ty, tz, rad, 2.0f, 0.95f, 0.55f, 0.25f, 0.78f);
+            }
         }
 
         private void DrawClickPulses3D(List<GlClickPulse> pulses, TerrainMap terrain)
@@ -1269,13 +1871,13 @@ namespace LockstepKit.Playtest.Rendering
                 bool isBldg = PlaytestRtsSystem.IsBuilding(u.Kind);
                 bool isGathering = u.Kind == UnitKind.Worker && u.Order == UnitOrder.Gather && u.GatherWorkTicks > 0 && u.GatherTotalTicks > 0;
                 bool isTraining = isBldg && !u.IsUnderConstruction && u.TrainQueue.Count > 0 && u.TrainTotalTicks > 0;
-                bool showHp = u.Hp < u.MaxHp || isBldg || selected;
+                bool showHp = u.Hp < u.MaxHp || u.Shield < u.MaxShield || isBldg || selected;
                 if (!showHp && !isGathering) continue;
 
                 float x = Lerp(u.PrevXmm, u.Xmm, alpha) / 1000f;
                 float z = Lerp(u.PrevYmm, u.Ymm, alpha) / 1000f;
                 float groundY = terrain != null ? terrain.GetVisualHeightM(x, z) : 0f;
-                float topY = groundY + (u.Kind == UnitKind.Base ? 5.8f : (isBldg ? 3.8f : 2.6f));
+                float topY = groundY + (u.IsFlying ? 6.6f : (u.Kind == UnitKind.Base ? 5.8f : (isBldg ? 3.8f : 2.6f)));
 
                 if (!WorldToScreen(x, topY, z, out var sp)) continue;
 
@@ -1286,6 +1888,16 @@ namespace LockstepKit.Playtest.Rendering
 
                 if (showHp)
                 {
+                    // 프로토스 쉴드 바 (HP 바로 위!)
+                    if (u.MaxShield > 0)
+                    {
+                        float sRatio = Clamp((float)u.Shield / u.MaxShield, 0f, 1f);
+                        GlNative.glColor4f(0.06f, 0.09f, 0.15f, 0.85f);
+                        DrawRect2D(bx - 1, by - 5, bw + 2, 4);
+                        GlNative.glColor4f(0.24f, 0.84f, 1.0f, 0.96f);
+                        DrawRect2D(bx, by - 4, bw * sRatio, 2.5f);
+                    }
+
                     float ratio = Clamp((float)u.Hp / u.MaxHp, 0f, 1f);
 
                     // 배경
@@ -1297,6 +1909,16 @@ namespace LockstepKit.Playtest.Rendering
                     else if (ratio > 0.25f) GlNative.glColor4f(0.98f, 0.80f, 0.08f, 0.95f);
                     else GlNative.glColor4f(0.97f, 0.44f, 0.44f, 0.95f);
                     DrawRect2D(bx, by, bw * ratio, bh);
+
+                    // 에너지 바 (마법/메딕/배틀크루저)
+                    if (u.MaxEnergy > 0 && !isBldg)
+                    {
+                        float eRatio = Clamp((float)u.Energy / u.MaxEnergy, 0f, 1f);
+                        GlNative.glColor4f(0.06f, 0.09f, 0.15f, 0.85f);
+                        DrawRect2D(bx - 1, by + bh + 1, bw + 2, 3.5f);
+                        GlNative.glColor4f(0.76f, 0.42f, 1.0f, 0.96f);
+                        DrawRect2D(bx, by + bh + 1.5f, bw * eRatio, 2.2f);
+                    }
                 }
 
                 // 건설 중 건물: 하늘색 건설 진행도 바

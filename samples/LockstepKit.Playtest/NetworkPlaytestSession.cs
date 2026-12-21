@@ -322,11 +322,13 @@ namespace LockstepKit.Playtest
 
                 _startSent = true;
                 var ids = new int[_lobbyPlayers.Count];
+                var factions = new int[_lobbyPlayers.Count];
                 var teams = new int[_lobbyPlayers.Count];
                 var colors = new int[_lobbyPlayers.Count];
                 for (int i = 0; i < _lobbyPlayers.Count; i++)
                 {
                     ids[i] = _lobbyPlayers[i].PlayerId;
+                    factions[i] = (int)StarCraftSpecs.GetDefaultRaceForPlayer(ids[i]);
                     teams[i] = PlaytestRtsSystem.GetTeamId(ids[i]);
                     colors[i] = i;
                 }
@@ -340,10 +342,10 @@ namespace LockstepKit.Playtest
                         StartTick = 0,
                         TickRate = (int)SimulationConst.TickRate,
                         InputDelay = 3,
-                        MapName = _expectedPlayers >= 4 ? "Dedicated2v2River" : "DedicatedArena",
+                        MapName = "Hunters8P",
                         SpeedMultiplier = 1,
                         RosterPlayerIds = ids,
-                        RosterFactions = new int[ids.Length],
+                        RosterFactions = factions,
                         RosterIsAI = new int[ids.Length],
                         RosterAiDifficulty = new int[ids.Length],
                         RosterTeamIds = teams,
@@ -362,7 +364,8 @@ namespace LockstepKit.Playtest
         private void StartMatch(GameStartMessage msg)
         {
             MatchSeed = msg.RandomSeed;
-            _rts.ActivePlayerCount = msg.RosterPlayerIds?.Length ?? _expectedPlayers;
+            PlaytestSession.ApplyStartConfigToSystem(_rts, msg);
+            _rts.SimAiPlayerMask = 0;
             _world.Reset(msg.RandomSeed);
 
             var drivers = new List<int>(msg.RosterPlayerIds);
@@ -490,7 +493,9 @@ namespace LockstepKit.Playtest
 
             _replayPlayer = player;
             _replayWorld = new SimulationWorld();
-            _replaySystem = new PlaytestRtsSystem(_replayWorld.Random) { ActivePlayerCount = loaded.Start.RosterPlayerIds?.Length ?? _expectedPlayers };
+            _replaySystem = new PlaytestRtsSystem(_replayWorld.Random);
+            PlaytestSession.ApplyStartConfigToSystem(_replaySystem, loaded.Start);
+            _replaySystem.SimAiPlayerMask = 0;
             _replayWorld.RegisterSystem(_replaySystem);
             _replayWorld.Reset(loaded.Start.RandomSeed);
 
@@ -643,6 +648,28 @@ namespace LockstepKit.Playtest
         {
             if (Mode != SessionMode.Live || !GameStarted) return;
             _collector.AddCustomCommand(11, BitConverter.GetBytes(buildingId));
+        }
+
+        public void IssueSetRadialMix(bool autoOps, int[] mixPcts, bool autoJoin = true)
+        {
+            if (Mode != SessionMode.Live || !GameStarted || mixPcts == null) return;
+            int count = Math.Min(StarCraftSpecs.MaxMixSlots, mixPcts.Length);
+            var payload = new byte[3 + count];
+            payload[0] = (byte)(autoOps ? 1 : 0);
+            payload[1] = (byte)(autoJoin ? 1 : 0);
+            payload[2] = (byte)count;
+            for (int i = 0; i < count; i++)
+                payload[3 + i] = (byte)Math.Max(0, Math.Min(100, mixPcts[i]));
+            _collector.AddCustomCommand(12, payload);
+        }
+
+        public void IssueSetTriangleMix(bool autoOps, int infPct, int rngPct, int hvyPct, bool autoJoin = true)
+            => IssueSetRadialMix(autoOps, new[] { infPct, rngPct, hvyPct, 70, 80, 65, 60, 50 }, autoJoin);
+
+        public void IssueCancelPlannedBuild(byte index)
+        {
+            if (Mode != SessionMode.Live || !GameStarted) return;
+            _collector.AddCustomCommand(13, new[] { index });
         }
 
         #endregion
