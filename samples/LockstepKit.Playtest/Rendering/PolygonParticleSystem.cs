@@ -51,10 +51,29 @@ namespace LockstepKit.Playtest.Rendering
             public int Ymm;
         }
 
-        private const int MaxParticles = 560;
+        private struct ScorchMark
+        {
+            public bool Active;
+            public float X, Y, Z;
+            public int Xmm, Ymm;
+            public float Radius;
+            public float Age;
+            public float Life;
+            public float Intensity;
+            public float Seed;
+        }
+
+        private const int MaxParticles = 640;
+        private const int MaxScorches = 48;
         private readonly Particle[] _pool = new Particle[MaxParticles];
+        private readonly ScorchMark[] _scorches = new ScorchMark[MaxScorches];
         private int _cursor;
+        private int _scorchCursor;
         private uint _rng = 0x51A7C3E9u;
+
+        // 누적 타격감 피드백 (OpenGlViewport가 프레임당 소비)
+        private float _pendingShake;
+        private float _pendingFlash;
 
         private int _lastTick = -1;
         private float _spellEmitAccum;
@@ -62,15 +81,28 @@ namespace LockstepKit.Playtest.Rendering
         private readonly HashSet<int> _aliveScratch = new HashSet<int>();
         private readonly List<int> _deadScratch = new List<int>(16);
 
+        public bool ConsumeJuice(out float shake, out float flash)
+        {
+            shake = _pendingShake;
+            flash = _pendingFlash;
+            _pendingShake = 0f;
+            _pendingFlash = 0f;
+            return shake > 0f || flash > 0f;
+        }
+
         public void Clear()
         {
             for (int i = 0; i < MaxParticles; i++) _pool[i].Active = false;
+            for (int i = 0; i < MaxScorches; i++) _scorches[i].Active = false;
             _cursor = 0;
+            _scorchCursor = 0;
+            _pendingShake = 0f;
+            _pendingFlash = 0f;
             _lastTick = -1;
             _prevUnits.Clear();
         }
 
-        public void UpdateAndRender(PlaytestRtsSystem rts, float dt, int currentTick, float camX, float camZ, float camDist)
+        public void UpdateAndRender(PlaytestRtsSystem rts, float dt, int currentTick, float camX, float camZ, float camDist, bool fogActive = false, int viewerId = 1)
         {
             if (rts == null) return;
             if (currentTick < _lastTick) Clear();
@@ -82,9 +114,9 @@ namespace LockstepKit.Playtest.Rendering
             // 1) 신규 틱의 타격·작업 이펙트 및 사망 폭발 스폰
             if (currentTick > _lastTick)
             {
-                SpawnFromAttackEffects(rts, terrain, camX, camZ, maxVisDist2);
-                SpawnFromWorkEffects(rts, terrain, camX, camZ, maxVisDist2);
-                SpawnFromUnitDeaths(rts, terrain, camX, camZ, maxVisDist2);
+                SpawnFromAttackEffects(rts, terrain, camX, camZ, maxVisDist2, fogActive, viewerId);
+                SpawnFromWorkEffects(rts, terrain, camX, camZ, maxVisDist2, fogActive, viewerId);
+                SpawnFromUnitDeaths(rts, terrain, camX, camZ, maxVisDist2, fogActive, viewerId);
                 _lastTick = currentTick;
             }
 
@@ -93,21 +125,24 @@ namespace LockstepKit.Playtest.Rendering
             if (_spellEmitAccum >= 0.08f && rts.SpellZones.Count > 0)
             {
                 _spellEmitAccum = 0f;
-                SpawnFromSpellZones(rts, terrain, camX, camZ, maxVisDist2);
+                SpawnFromSpellZones(rts, terrain, camX, camZ, maxVisDist2, fogActive, viewerId);
             }
 
-            // 3) 물리 적분 + 순수 3D 폴리곤 일괄 렌더링
+            // 3) 물리 적분 + 지면 그을림 자국(Scorch) + 순수 3D 폴리곤 일괄 렌더링
+            StepScorches(dt);
+            RenderScorches(rts, fogActive, viewerId);
             StepParticles(dt, terrain);
             RenderParticles();
         }
 
-        private void SpawnFromAttackEffects(PlaytestRtsSystem rts, TerrainMap terrain, float camX, float camZ, float maxDist2)
+        private void SpawnFromAttackEffects(PlaytestRtsSystem rts, TerrainMap terrain, float camX, float camZ, float maxDist2, bool fogActive, int viewerId)
         {
             var effects = rts.RecentEffects;
             for (int i = 0; i < effects.Count; i++)
             {
                 var fx = effects[i];
                 if (fx.SpawnTick <= _lastTick) continue;
+                if (fogActive && fx.OwnerId != viewerId && !rts.FogOfWar.IsVisibleAtMm(viewerId, fx.ToXmm, fx.ToYmm)) continue;
 
                 float tx = fx.ToXmm / 1000f;
                 float tz = fx.ToYmm / 1000f;
@@ -132,10 +167,25 @@ namespace LockstepKit.Playtest.Rendering
                             SpawnFlameLine(fx.FromXmm / 1000f, fx.FromYmm / 1000f, tx, tz, terrain);
                         break;
 
-                    case 3: // 시즈탱크·리버·마인·스커지·야마토 폭발
+                    case 3: // 핵폭발 · 시즈탱크 · 리버 · 마인 · 감염테란 · 스커지 · 야마토 폭발!
                     {
                         float rad = fx.RadiusMm > 0 ? Math.Max(1.6f, fx.RadiusMm / 1000f) : 2.4f;
-                        SpawnExplosion(tx, ty, tz, rad, big: rad >= 3.2f);
+                        float camDistFactor = 1f / (1f + (float)Math.Sqrt(cdx * cdx + cdz * cdz) / 52f);
+                        if (rad >= 9.0f)
+                        {
+                            // 핵 미사일 대폭발: 다단 버섯구름 + 이중 지상 충격파 + 초대형 분화구 그을림 + 강진 쉐이크 + 섬광!
+                            SpawnNuclearExplosion(tx, groundY, tz, rad);
+                            AddScorch(tx, groundY, tz, fx.ToXmm, fx.ToYmm, Math.Min(9.5f, rad * 0.85f), 42f, 1.0f);
+                            TriggerJuice(2.15f * camDistFactor, 0.78f * Math.Min(1f, camDistFactor * 1.4f));
+                        }
+                        else
+                        {
+                            SpawnExplosion(tx, ty, tz, rad, big: rad >= 3.2f);
+                            if (!fx.ToAir)
+                                AddScorch(tx, groundY, tz, fx.ToXmm, fx.ToYmm, Math.Max(1.6f, rad * 0.72f), 22f, rad >= 4.0f ? 0.85f : 0.58f);
+                            if (rad >= 4.2f) TriggerJuice(0.75f * camDistFactor, 0.16f * camDistFactor);
+                            else if (rad >= 2.6f) TriggerJuice(0.32f * camDistFactor, 0.04f * camDistFactor);
+                        }
                         break;
                     }
 
@@ -524,13 +574,14 @@ namespace LockstepKit.Playtest.Rendering
             }
         }
 
-        private void SpawnFromWorkEffects(PlaytestRtsSystem rts, TerrainMap terrain, float camX, float camZ, float maxDist2)
+        private void SpawnFromWorkEffects(PlaytestRtsSystem rts, TerrainMap terrain, float camX, float camZ, float maxDist2, bool fogActive, int viewerId)
         {
             var works = rts.RecentWorkEffects;
             for (int i = 0; i < works.Count; i++)
             {
                 var w = works[i];
                 if (w.SpawnTick <= _lastTick) continue;
+                if (fogActive && !rts.FogOfWar.IsVisibleAtMm(viewerId, w.ToXmm, w.ToYmm)) continue;
                 float tx = w.ToXmm / 1000f, tz = w.ToYmm / 1000f;
                 float cdx = tx - camX, cdz = tz - camZ;
                 if (cdx * cdx + cdz * cdz > maxDist2) continue;
@@ -556,42 +607,44 @@ namespace LockstepKit.Playtest.Rendering
             }
         }
 
-        private void SpawnFromSpellZones(PlaytestRtsSystem rts, TerrainMap terrain, float camX, float camZ, float maxDist2)
+        private void SpawnFromSpellZones(PlaytestRtsSystem rts, TerrainMap terrain, float camX, float camZ, float maxDist2, bool fogActive, int viewerId)
         {
             for (int i = 0; i < rts.SpellZones.Count; i++)
             {
                 var sz = rts.SpellZones[i];
+                if (fogActive && sz.OwnerId != viewerId && !rts.FogOfWar.IsVisibleAtMm(viewerId, sz.Xmm, sz.Ymm)) continue;
                 float cx = sz.Xmm / 1000f, cz = sz.Ymm / 1000f;
                 float cdx = cx - camX, cdz = cz - camZ;
                 if (cdx * cdx + cdz * cdz > maxDist2) continue;
 
                 float rad = sz.RadiusMm / 1000f;
                 bool isStorm = sz.Kind == SpellZoneKind.PsionicStorm;
+                bool isNuke = sz.Kind == SpellZoneKind.NuclearStrike;
                 for (int k = 0; k < 2; k++)
                 {
                     float ang = NextFloat() * (float)(Math.PI * 2.0);
-                    float r = NextFloat() * rad * 0.9f;
+                    float r = NextFloat() * rad * (isNuke ? 0.35f : 0.9f);
                     float px = cx + (float)Math.Cos(ang) * r;
                     float pz = cz + (float)Math.Sin(ang) * r;
                     float gy = terrain != null ? terrain.GetVisualHeightM(px, pz) : 0f;
                     Emit(new Particle
                     {
-                        Shape = isStorm ? PolyShape.Spark : PolyShape.Cube,
-                        X = px, Y = gy + (isStorm ? 2.8f + NextFloat() * 1.4f : 0.4f), Z = pz,
+                        Shape = (isStorm || isNuke) ? PolyShape.Spark : PolyShape.Cube,
+                        X = px, Y = gy + (isStorm || isNuke ? 2.8f + NextFloat() * 1.4f : 0.4f), Z = pz,
                         Vx = (NextFloat() - 0.5f) * 1.8f,
-                        Vy = isStorm ? -6.5f : 1.8f,
+                        Vy = isNuke ? 4.5f : (isStorm ? -6.5f : 1.8f),
                         Vz = (NextFloat() - 0.5f) * 1.8f,
-                        Size = isStorm ? 0.68f : 0.28f, EndSize = 0.10f,
+                        Size = (isStorm || isNuke) ? 0.68f : 0.28f, EndSize = 0.10f,
                         Life = 0.28f + NextFloat() * 0.12f,
                         RotDeg = NextFloat() * 360f, RotSpeed = 360f,
-                        R = isStorm ? 0.65f : 0.45f, G = 1.0f, B = isStorm ? 1.0f : 0.20f, A = 0.94f,
-                        EndR = isStorm ? 0.20f : 0.15f, EndG = isStorm ? 0.55f : 0.48f, EndB = isStorm ? 1.0f : 0.08f,
+                        R = isNuke ? 1.0f : (isStorm ? 0.65f : 0.45f), G = isNuke ? 0.24f : 1.0f, B = isNuke ? 0.16f : (isStorm ? 1.0f : 0.20f), A = 0.94f,
+                        EndR = isNuke ? 1.0f : (isStorm ? 0.20f : 0.15f), EndG = isNuke ? 0.78f : (isStorm ? 0.55f : 0.48f), EndB = isNuke ? 0.20f : (isStorm ? 1.0f : 0.08f),
                     });
                 }
             }
         }
 
-        private void SpawnFromUnitDeaths(PlaytestRtsSystem rts, TerrainMap terrain, float camX, float camZ, float maxDist2)
+        private void SpawnFromUnitDeaths(PlaytestRtsSystem rts, TerrainMap terrain, float camX, float camZ, float maxDist2, bool fogActive, int viewerId)
         {
             _aliveScratch.Clear();
             for (int i = 0; i < rts.Units.Count; i++)
@@ -619,6 +672,7 @@ namespace LockstepKit.Playtest.Rendering
                 _deadScratch.Add(kv.Key);
                 var info = kv.Value;
                 if (StarCraftSpecs.IsSubEntity(info.Kind)) continue;
+                if (fogActive && !rts.FogOfWar.IsVisibleAtMm(viewerId, info.Xmm, info.Ymm)) continue;
 
                 float x = info.Xmm / 1000f, z = info.Ymm / 1000f;
                 float cdx = x - camX, cdz = z - camZ;
@@ -629,7 +683,10 @@ namespace LockstepKit.Playtest.Rendering
 
                 if (PlaytestRtsSystem.IsBuilding(info.Kind))
                 {
-                    SpawnExplosion(x, y + 0.5f, z, 4.2f, big: true);
+                    float camDistFactor = 1f / (1f + (float)Math.Sqrt(cdx * cdx + cdz * cdz) / 50f);
+                    SpawnExplosion(x, y + 0.5f, z, 4.5f, big: true);
+                    AddScorch(x, gy, z, info.Xmm, info.Ymm, info.Kind == UnitKind.Base ? 5.2f : 3.6f, 30f, 0.88f);
+                    TriggerJuice((info.Kind == UnitKind.Base ? 0.95f : 0.55f) * camDistFactor, (info.Kind == UnitKind.Base ? 0.22f : 0.08f) * camDistFactor);
                 }
                 else if (info.Race == RaceKind.Zerg)
                 {
@@ -880,6 +937,150 @@ namespace LockstepKit.Playtest.Rendering
                     GlNative.glVertex3f(cx + (float)Math.Cos(ang) * radius, cy, cz + (float)Math.Sin(ang) * radius);
                 }
                 GlNative.glEnd();
+            }
+        }
+
+        private void TriggerJuice(float shake, float flash)
+        {
+            if (shake > _pendingShake) _pendingShake = shake;
+            if (flash > _pendingFlash) _pendingFlash = flash;
+        }
+
+        private void AddScorch(float x, float groundY, float z, int xMm, int yMm, float radius, float life, float intensity)
+        {
+            _scorches[_scorchCursor] = new ScorchMark
+            {
+                Active = true, X = x, Y = groundY + 0.035f, Z = z,
+                Xmm = xMm, Ymm = yMm, Radius = radius, Age = 0f, Life = life,
+                Intensity = intensity, Seed = NextFloat() * 6.283f,
+            };
+            _scorchCursor = (_scorchCursor + 1) % MaxScorches;
+        }
+
+        private void StepScorches(float dt)
+        {
+            for (int i = 0; i < MaxScorches; i++)
+            {
+                if (!_scorches[i].Active) continue;
+                _scorches[i].Age += dt;
+                if (_scorches[i].Age >= _scorches[i].Life) _scorches[i].Active = false;
+            }
+        }
+
+        private void RenderScorches(PlaytestRtsSystem rts, bool fogActive, int viewerId)
+        {
+            GlNative.glDepthMask(false);
+            GlNative.glEnable(GlNative.GL_POLYGON_OFFSET_FILL);
+            GlNative.glPolygonOffset(-1.6f, -3.2f);
+            for (int i = 0; i < MaxScorches; i++)
+            {
+                ref var s = ref _scorches[i];
+                if (!s.Active) continue;
+                if (fogActive && !rts.FogOfWar.IsExploredAtMm(viewerId, s.Xmm, s.Ymm)) continue;
+
+                float fade = 1f - (s.Age / s.Life);
+                float a = Math.Min(1f, fade * 2.2f) * 0.58f * s.Intensity;
+                float ember = Math.Max(0f, 1f - s.Age * 0.55f) * 0.72f * s.Intensity;
+
+                // 외곽 불규칙 탄화 분화구 폴리곤 (10각)
+                GlNative.glBegin(GlNative.GL_TRIANGLE_FAN);
+                GlNative.glColor4f(0.04f + ember * 0.65f, 0.03f + ember * 0.22f, 0.03f, a);
+                GlNative.glVertex3f(s.X, s.Y, s.Z);
+                GlNative.glColor4f(0.05f, 0.04f, 0.04f, 0f);
+                for (int k = 0; k <= 10; k++)
+                {
+                    float ang = s.Seed + k * (float)(Math.PI * 2.0 / 10.0);
+                    float jag = 0.80f + 0.24f * (float)Math.Sin(k * 2.7f + s.Seed);
+                    float rr = s.Radius * jag;
+                    GlNative.glVertex3f(s.X + (float)Math.Cos(ang) * rr, s.Y, s.Z + (float)Math.Sin(ang) * rr);
+                }
+                GlNative.glEnd();
+            }
+            GlNative.glDisable(GlNative.GL_POLYGON_OFFSET_FILL);
+            GlNative.glDepthMask(true);
+        }
+
+        /// <summary>핵 미사일(Nuclear Strike) 전용 다단 3D 폴리곤 버섯구름 + 이중 지상 충격파 + 파편 폭풍!</summary>
+        private void SpawnNuclearExplosion(float x, float groundY, float z, float rad)
+        {
+            // 1) 이중 고속 지상 충격파 링 (백금 내핵 파동 + 화염 외곽 파동)
+            Emit(new Particle
+            {
+                Shape = PolyShape.ShockRing,
+                X = x, Y = groundY + 0.35f, Z = z,
+                Size = 1.4f, EndSize = rad * 1.35f,
+                Life = 0.75f, RotDeg = 0f, RotSpeed = 28f,
+                R = 1.0f, G = 0.98f, B = 0.88f, A = 0.98f,
+                EndR = 1.0f, EndG = 0.45f, EndB = 0.12f,
+            });
+            Emit(new Particle
+            {
+                Shape = PolyShape.ShockRing,
+                X = x, Y = groundY + 0.65f, Z = z,
+                Size = 2.0f, EndSize = rad * 1.10f,
+                Life = 1.15f, RotDeg = 18f, RotSpeed = -18f,
+                R = 1.0f, G = 0.58f, B = 0.16f, A = 0.92f,
+                EndR = 0.42f, EndG = 0.16f, EndB = 0.10f,
+            });
+
+            // 2) 상승하는 화염 버섯 기둥(Stem) — 16개 회전 화구
+            for (int k = 0; k < 16; k++)
+            {
+                float ang = k * 0.78f;
+                float rOff = 0.4f + NextFloat() * 1.3f;
+                float lift = 4.2f + (k / 16f) * 9.5f;
+                Emit(new Particle
+                {
+                    Shape = (k & 1) == 0 ? PolyShape.Diamond : PolyShape.Cube,
+                    X = x + (float)Math.Cos(ang) * rOff, Y = groundY + 0.6f + NextFloat() * 1.6f, Z = z + (float)Math.Sin(ang) * rOff,
+                    Vx = (float)Math.Cos(ang) * 0.8f, Vy = lift, Vz = (float)Math.Sin(ang) * 0.8f,
+                    Gravity = 0.6f, Drag = 0.65f,
+                    Size = 1.35f + NextFloat() * 0.85f, EndSize = 2.65f,
+                    Life = 1.45f + NextFloat() * 0.65f,
+                    RotDeg = NextFloat() * 360f, RotSpeed = (NextFloat() - 0.5f) * 180f,
+                    R = 1.0f, G = 0.84f, B = 0.32f, A = 0.95f,
+                    EndR = 0.28f, EndG = 0.14f, EndB = 0.12f,
+                });
+            }
+
+            // 3) 거대 버섯 갓(Mushroom Cap) — 상공 10~15m에서 방사형으로 팽창하는 화염/연기 돔!
+            for (int k = 0; k < 28; k++)
+            {
+                float ang = k * (float)(Math.PI * 2.0 / 28.0) + NextFloat() * 0.25f;
+                float outSpd = 3.2f + NextFloat() * 4.8f;
+                float upSpd = 9.5f + NextFloat() * 5.0f;
+                bool hotCore = k < 12;
+                Emit(new Particle
+                {
+                    Shape = hotCore ? PolyShape.Diamond : PolyShape.Cube,
+                    X = x + (float)Math.Cos(ang) * 1.2f, Y = groundY + 2.2f + NextFloat() * 2.0f, Z = z + (float)Math.Sin(ang) * 1.2f,
+                    Vx = (float)Math.Cos(ang) * outSpd, Vy = upSpd, Vz = (float)Math.Sin(ang) * outSpd,
+                    Gravity = 4.2f, Drag = 0.85f,
+                    Size = 1.65f + NextFloat() * 1.25f, EndSize = 3.60f,
+                    Life = 1.85f + NextFloat() * 0.85f,
+                    RotDeg = NextFloat() * 360f, RotSpeed = (NextFloat() - 0.5f) * 140f,
+                    R = 1.0f, G = hotCore ? 0.95f : 0.56f, B = hotCore ? 0.60f : 0.16f, A = 0.96f,
+                    EndR = 0.22f, EndG = 0.14f, EndB = 0.14f,
+                });
+            }
+
+            // 4) 지면에 튀는 불타는 파편 폭풍
+            for (int k = 0; k < 20; k++)
+            {
+                float ang = NextFloat() * (float)(Math.PI * 2.0);
+                float spd = 6.5f + NextFloat() * 9.5f;
+                Emit(new Particle
+                {
+                    Shape = PolyShape.Spark,
+                    X = x, Y = groundY + 1.2f, Z = z,
+                    Vx = (float)Math.Cos(ang) * spd, Vy = 6.0f + NextFloat() * 8.0f, Vz = (float)Math.Sin(ang) * spd,
+                    Gravity = 16.5f, Drag = 0.55f,
+                    Size = 0.72f + NextFloat() * 0.45f, EndSize = 0.12f,
+                    Life = 0.85f + NextFloat() * 0.55f,
+                    RotDeg = NextFloat() * 360f, RotSpeed = 380f,
+                    R = 1.0f, G = 0.88f, B = 0.38f, A = 0.98f,
+                    EndR = 0.95f, EndG = 0.24f, EndB = 0.08f, Bounce = true,
+                });
             }
         }
 

@@ -37,6 +37,20 @@ namespace LockstepKit.Playtest.Rendering
         private TerrainMap _lastTerrain;
         private uint _terrainMeshList;
         private uint _terrainGridList;
+        private uint _waterMeshList;
+
+        private struct DioramaProp
+        {
+            public float X, Y, Z, Scale, Shade;
+            public int Xmm, Ymm;
+            public bool IsTree;
+        }
+        private readonly List<DioramaProp> _dioramaProps = new List<DioramaProp>(320);
+
+        // 전투 타격감(Juice): 핵폭발·포격 카메라 쉐이크 & 순간 섬광 (렌더 전용, 시뮬레이션 무영향!)
+        private float _shakeAmp;
+        private float _shakePhase;
+        private float _flashAlpha;
 
         // 3D 쿼터뷰 카메라 상태 (256x256 월드: 1.0 = 1000mm = 1m)
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -52,9 +66,12 @@ namespace LockstepKit.Playtest.Rendering
 
         private GlMat4 _proj;
         private GlMat4 _view;
+        private GlMat4 _invView;
         private GlMat4 _viewProj;
         private GlMat4 _invViewProj;
+        private float _camEyeX, _camEyeY, _camEyeZ;
         private bool _matricesValid;
+        private bool _invViewValid;
         private float _animTime;
 
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -63,10 +80,17 @@ namespace LockstepKit.Playtest.Rendering
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
         public bool ShowFlowFieldDebug { get; set; }
 
+        [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+        public bool MiniatureShaderEnabled { get; set; } = true;
+
+        public bool IsMiniatureShaderSupported => _miniShader.IsSupported;
+        public string MiniatureShaderStatus => _miniShader.StatusSummary;
+
         private string _pendingCapturePath;
         private string _pendingCaptureBanner;
         private readonly GlHudRenderer _hudRenderer = new GlHudRenderer();
         private readonly PolygonParticleSystem _particles = new PolygonParticleSystem();
+        private readonly MiniatureShaderPipeline _miniShader = new MiniatureShaderPipeline();
 
         public void ClearParticles() => _particles.Clear();
 
@@ -155,6 +179,7 @@ namespace LockstepKit.Playtest.Rendering
             GlNative.glLightfv(GlNative.GL_LIGHT0, GlNative.GL_AMBIENT, new[] { 0.34f, 0.38f, 0.46f, 1f });
             GlNative.glLightfv(GlNative.GL_LIGHT0, GlNative.GL_DIFFUSE, new[] { 0.90f, 0.92f, 0.96f, 1f });
 
+            _miniShader.Initialize();
             _glReady = true;
             UpdateCameraMatrices();
         }
@@ -168,6 +193,8 @@ namespace LockstepKit.Playtest.Rendering
                 {
                     if (_terrainMeshList != 0) { GlNative.glDeleteLists(_terrainMeshList, 1); _terrainMeshList = 0; }
                     if (_terrainGridList != 0) { GlNative.glDeleteLists(_terrainGridList, 1); _terrainGridList = 0; }
+                    if (_waterMeshList != 0) { GlNative.glDeleteLists(_waterMeshList, 1); _waterMeshList = 0; }
+                    _miniShader.ReleaseGlResources();
                     _hudRenderer.ReleaseGlResources();
                 }
                 _cachedTerrainRev = -1;
@@ -232,9 +259,11 @@ namespace LockstepKit.Playtest.Rendering
             float eyeX = CamX + horiz * (float)Math.Sin(yawRad);
             float eyeY = CamDist * (float)Math.Sin(pitchRad);
             float eyeZ = CamZ + horiz * (float)Math.Cos(yawRad);
+            _camEyeX = eyeX; _camEyeY = eyeY; _camEyeZ = eyeZ;
 
             _proj = GlMat4.Perspective(44f, (float)w / h, 1.0f, 920f);
             _view = GlMat4.LookAt(eyeX, eyeY, eyeZ, CamX, 0f, CamZ, 0f, 1f, 0f);
+            _invViewValid = _view.TryInvert(out _invView);
             _viewProj = GlMat4.Multiply(_proj, _view);
             _matricesValid = _viewProj.TryInvert(out _invViewProj);
         }
@@ -318,8 +347,8 @@ namespace LockstepKit.Playtest.Rendering
             return true;
         }
 
-        /// <summary>3D 화면 투영 기준 마우스 커서 아래 최인접 유닛/건물 ID를 반환합니다 (공중 유닛 포함 정확 픽킹).</summary>
-        public int PickHoveredUnitId(PlaytestRtsSystem rts, float alpha, Point screenPt)
+        /// <summary>3D 화면 투영 기준 마우스 커서 아래 최인접 유닛/건물 ID를 반환합니다 (공중 유닛 포함 · 워포그 미공개 적 제외).</summary>
+        public int PickHoveredUnitId(PlaytestRtsSystem rts, float alpha, Point screenPt, bool fogActive = false, int viewerId = 1)
         {
             if (rts == null || !_matricesValid) return -1;
             var terrain = rts.Terrain;
@@ -330,6 +359,7 @@ namespace LockstepKit.Playtest.Rendering
             {
                 var u = rts.Units[i];
                 if (u.Hp <= 0) continue;
+                if (fogActive && (!rts.FogOfWar.IsUnitVisibleTo(viewerId, u) || !rts.IsUnitDetectedBy(u, viewerId))) continue;
                 float x = Lerp(u.PrevXmm, u.Xmm, alpha) / 1000f;
                 float z = Lerp(u.PrevYmm, u.Ymm, alpha) / 1000f;
                 float gy = terrain != null ? terrain.GetVisualHeightM(x, z) : 0f;
@@ -395,47 +425,129 @@ namespace LockstepKit.Playtest.Rendering
             if (!GlNative.wglMakeCurrent(_hdc, _hglrc)) return;
 
             _animTime += dt;
+            if (_shakeAmp > 0.002f)
+            {
+                _shakePhase += dt * 46f;
+                _shakeAmp *= (float)Math.Exp(-dt * 5.2f);
+                if (_shakeAmp < 0.004f) _shakeAmp = 0f;
+            }
+            if (_flashAlpha > 0.002f)
+            {
+                _flashAlpha -= dt * 1.55f;
+                if (_flashAlpha < 0f) _flashAlpha = 0f;
+            }
             UpdateCameraMatrices();
 
             int w = ClientSize.Width;
             int h = ClientSize.Height;
+            _lastTerrain = rts?.Terrain;
+            bool fogActive = hudState != null && hudState.FogOfWarEnabled;
+            int viewerId = hudState != null ? hudState.ControlledPlayerId : 1;
+            int hoveredId = hudState != null ? hudState.HoveredUnitId : -1;
 
-            GlNative.glViewport(0, 0, w, h);
+            bool useMiniShader = MiniatureShaderEnabled && _miniShader.IsSupported && _invViewValid;
+
+            // ── 0) 미니어쳐 2048x2048 실시간 태양광 섀도우 맵 패스 ──
+            if (useMiniShader && _miniShader.BeginShadowPass(CamX, CamZ, CamDist))
+            {
+                if (_lastTerrain != null)
+                {
+                    if (_cachedTerrainRev != _lastTerrain.Revision || _terrainMeshList == 0)
+                        RebuildTerrainCache(_lastTerrain);
+                    GlNative.glCallList(_terrainMeshList);
+                }
+                DrawDioramaProps(rts, fogActive, viewerId, onlyVisible: false, onlyExplored: false);
+                if (rts != null)
+                {
+                    DrawResourceNodes3D(rts, fogActive, viewerId, shaderActive: false, shadowPass: true);
+                    for (int i = 0; i < rts.Units.Count; i++)
+                    {
+                        var u = rts.Units[i];
+                        if (u.Hp <= 0) continue;
+                        if (fogActive && u.OwnerId != viewerId && (!rts.FogOfWar.IsVisibleAtMm(viewerId, u.Xmm, u.Ymm) || !rts.IsUnitDetectedBy(u, viewerId))) continue;
+                        DrawUnit3D(rts, u, rts.Terrain, alpha, false, false, shaderActive: false, shadowPass: true);
+                    }
+                }
+                _miniShader.EndShadowPass();
+            }
+
+            // ── 0.5) 틸트시프트 후처리용 오프스크린 씬 FBO 바인딩 ──
+            bool capturingPost = useMiniShader && _miniShader.BeginSceneCapture(w, h);
+            if (!capturingPost)
+                GlNative.glViewport(0, 0, w, h);
+
             GlNative.glClearColor(0.055f, 0.075f, 0.115f, 1f);
             GlNative.glClear(GlNative.GL_COLOR_BUFFER_BIT | GlNative.GL_DEPTH_BUFFER_BIT);
 
-            // ── 3D 투영/뷰 행렬 설정 ──
+            // ── 3D 투영/뷰 행렬 설정 (+ 타격감 카메라 쉐이크 오프셋) ──
             GlNative.glMatrixMode(GlNative.GL_PROJECTION);
             GlNative.glLoadMatrixf(_proj.M);
             GlNative.glMatrixMode(GlNative.GL_MODELVIEW);
             GlNative.glLoadMatrixf(_view.M);
+            if (_shakeAmp > 0.004f)
+            {
+                float sx = (float)Math.Sin(_shakePhase) * _shakeAmp;
+                float sy = (float)Math.Cos(_shakePhase * 1.37f) * _shakeAmp * 0.65f;
+                float sz = (float)Math.Sin(_shakePhase * 0.83f + 1.1f) * _shakeAmp;
+                GlNative.glTranslatef(sx, sy, sz);
+            }
 
             // 태양광 방향 (월드 좌표계 고정)
             GlNative.glEnable(GlNative.GL_LIGHTING);
             GlNative.glEnable(GlNative.GL_LIGHT0);
             GlNative.glLightfv(GlNative.GL_LIGHT0, GlNative.GL_POSITION, new[] { 18f, 38f, 22f, 0f });
 
+            if (useMiniShader)
+                _miniShader.BeginWorldShader(_invView, _camEyeX, _camEyeY, _camEyeZ, _animTime, rimBoost: 0.16f);
+
             // 1) 전장 입체 지형 (해저 · 수면 · 평지 · 고지대 절벽 · 계단 경사로 · 3D 산악 바위)
-            _lastTerrain = rts?.Terrain;
-            DrawTerrain(_lastTerrain);
+            DrawTerrain(_lastTerrain, useMiniShader);
 
             if (rts != null)
             {
-                // 1.5) 광물 자원 노드 (일반 시안 / 고지대 황금 수정 클러스터)
-                DrawResourceNodes3D(rts);
+                if (useMiniShader)
+                {
+                    _miniShader.ResumeWorldShader();
+                    _miniShader.SetRimBoost(0.95f); // 수정/유닛/건물: 선명한 미니어쳐 피규어 림라이트!
+                }
 
-                // 2) 유닛 & 건물 (고도·공중레이어·회전·건설 진행도 반영 3D 조명 메시 + 접지 그림자 + 얕은 물 물결)
-                int hoveredId = hudState != null ? hudState.HoveredUnitId : -1;
+                // 1.5) 광물 자원 노드 (워포그 미탐험 자원은 비공개!)
+                DrawResourceNodes3D(rts, fogActive, viewerId, useMiniShader, shadowPass: false);
+
+                // 2-A) 탐험 완료(Shroud) 상태의 소품 & 정찰된 적 건물만 먼저 렌더 → 안개 장막 아래 어둡게 표시!
+                if (fogActive)
+                {
+                    DrawDioramaProps(rts, fogActive: true, viewerId, onlyVisible: false, onlyExplored: true);
+                    for (int i = 0; i < rts.Units.Count; i++)
+                    {
+                        var u = rts.Units[i];
+                        if (u.OwnerId == viewerId || !PlaytestRtsSystem.IsBuilding(u.Kind)) continue;
+                        if (rts.FogOfWar.GetStateAtMm(viewerId, u.Xmm, u.Ymm) == FogState.Explored)
+                            DrawUnit3D(rts, u, rts.Terrain, alpha, false, u.Id == hoveredId, useMiniShader, shadowPass: false);
+                    }
+
+                    // 2-B) 3D 부드러운 전장의 안개 장막 (이중선형 버텍스 알파 · 텍스처 0바이트!)
+                    if (useMiniShader) _miniShader.PauseWorldShader();
+                    GlNative.glDisable(GlNative.GL_LIGHTING);
+                    DrawFogOfWar3D(rts, viewerId);
+                    GlNative.glEnable(GlNative.GL_LIGHTING);
+                    if (useMiniShader) _miniShader.ResumeWorldShader();
+                }
+
+                // 2-C) 현재 시야(Visible) 내 미니어쳐 소품 + 아군 전체 + 시야 내 적 유닛·건물 (미탐험 소품 완전 숨김!)
+                DrawDioramaProps(rts, fogActive, viewerId, onlyVisible: fogActive, onlyExplored: false);
                 for (int i = 0; i < rts.Units.Count; i++)
                 {
                     var u = rts.Units[i];
-                    DrawUnit3D(rts, u, rts.Terrain, alpha, selectedIds != null && selectedIds.Contains(u.Id), u.Id == hoveredId);
+                    if (fogActive && u.OwnerId != viewerId && (!rts.FogOfWar.IsVisibleAtMm(viewerId, u.Xmm, u.Ymm) || !rts.IsUnitDetectedBy(u, viewerId))) continue;
+                    DrawUnit3D(rts, u, rts.Terrain, alpha, selectedIds != null && selectedIds.Contains(u.Id), u.Id == hoveredId, useMiniShader, shadowPass: false);
                 }
 
-                // 3) 비조명 3D 전술 오버레이 (투사체 · 마법장판 · 플로우필드 · 건설 고스트 · 경로선 · 빔 · 클릭 펄스)
+                // 3) 비조명 3D 전술 오버레이 (시야 내 투사체 · 마법장판 · 플로우필드 · 건설 고스트 · 경로선 · 빔 · 폴리곤 파티클 · 클릭 펄스)
+                if (useMiniShader) _miniShader.EndWorldShader();
                 GlNative.glDisable(GlNative.GL_LIGHTING);
-                DrawProjectiles3D(rts, alpha);
-                DrawSpellZones3D(rts);
+                DrawProjectiles3D(rts, alpha, fogActive, viewerId);
+                DrawSpellZones3D(rts, fogActive, viewerId);
                 if (ShowFlowFieldDebug)
                     DrawFlowFieldDebug3D(rts, selectedIds);
                 if (buildGhost.HasValue)
@@ -443,20 +555,37 @@ namespace LockstepKit.Playtest.Rendering
                 if (hudState != null)
                     DrawPlannedBuildBlueprints3D(rts, hudState.ControlledPlayerId);
                 DrawOrderLines3D(rts, alpha, selectedIds);
-                DrawWorkEffects3D(rts);
-                DrawAttackBeams3D(rts);
-                _particles.UpdateAndRender(rts, dt, hudState != null ? hudState.CurrentTick : 0, CamX, CamZ, CamDist);
+                DrawWorkEffects3D(rts, fogActive, viewerId);
+                DrawAttackBeams3D(rts, fogActive, viewerId);
+                _particles.UpdateAndRender(rts, dt, hudState != null ? hudState.CurrentTick : 0, CamX, CamZ, CamDist, fogActive, viewerId);
+                if (_particles.ConsumeJuice(out float addShake, out float addFlash))
+                {
+                    if (addShake > _shakeAmp) _shakeAmp = Math.Min(2.4f, addShake);
+                    if (addFlash > _flashAlpha) _flashAlpha = Math.Min(0.82f, addFlash);
+                }
                 DrawClickPulses3D(pulses, rts.Terrain);
             }
             else
             {
+                if (useMiniShader) _miniShader.EndWorldShader();
                 GlNative.glDisable(GlNative.GL_LIGHTING);
             }
 
-            // 4) 2D 오소그래픽 HUD 오버레이 (선명한 HP 바 + 드래그 선택 박스 + OpenGL v3.1 플로팅 HUD)
+            // ── 3.5) 틸트시프트 미니어쳐 후처리 출력 (2D HUD 직전에 백버퍼로 출력해 글자 100% 선명 유지!) ──
+            if (capturingPost)
+                _miniShader.EndSceneCaptureAndPresentTiltShift(w, h, CamDist, _animTime);
+
+            // 4) 2D 오소그래픽 HUD 오버레이 (핵폭발 순간 섬광 + 선명한 HP 바 + 드래그 선택 박스 + OpenGL v4.0 플로팅 HUD)
             BeginOrtho2D(w, h);
+            if (_flashAlpha > 0.005f)
+            {
+                GlNative.glColor4f(1.0f, 0.94f, 0.78f, _flashAlpha * 0.62f);
+                DrawRect2D(0, 0, w, h);
+            }
             if (rts != null)
-                DrawHealthBars2D(rts, alpha, selectedIds);
+            {
+                DrawHealthBars2D(rts, alpha, selectedIds, fogActive, viewerId);
+            }
             if (isDragging)
                 DrawDragBox2D(dragRect);
             if (hudState != null)
@@ -522,6 +651,7 @@ namespace LockstepKit.Playtest.Rendering
 
             if (_terrainMeshList != 0) { GlNative.glDeleteLists(_terrainMeshList, 1); _terrainMeshList = 0; }
             if (_terrainGridList != 0) { GlNative.glDeleteLists(_terrainGridList, 1); _terrainGridList = 0; }
+            if (_waterMeshList != 0) { GlNative.glDeleteLists(_waterMeshList, 1); _waterMeshList = 0; }
 
             // 1) 각 1x1 타일을 4개 대칭 삼각형으로 분할하되, 타일 고유 재질 색 + 삼각형 플랫 법선으로
             //    부드럽게 연결된 3D 경사면과 선명한 타일 경계를 동시에 구현 (Display List 1회 호출)
@@ -609,6 +739,9 @@ namespace LockstepKit.Playtest.Rendering
             GlNative.glEnd();
             GlNative.glEndList();
 
+            // 2.5) 디오라마 스케일 소품 캐시 구축 (워포그 미탐험 구역 숨김 + 탐험/시야 구역 2048 그림자 자동 투사!)
+            BuildDioramaPropCache(terrain);
+
             // 3) 지형 밀착 16m 전술 섹터 격자 + 타일 타입/고도 경계선 Display List
             _terrainGridList = GlNative.glGenLists(1);
             GlNative.glNewList(_terrainGridList, GlNative.GL_COMPILE);
@@ -672,39 +805,172 @@ namespace LockstepKit.Playtest.Rendering
             }
             GlNative.glEnd();
             GlNative.glEndList();
+
+            // 4) 연속 수심 보간 고해상도 수면 메시 (직각 1m 계단 완전 제거 · 해저 정점 깊이에 맞춰 부드럽게 클리핑!)
+            _waterMeshList = GlNative.glGenLists(1);
+            GlNative.glNewList(_waterMeshList, GlNative.GL_COMPILE);
+            GlNative.glNormal3f(0f, 1f, 0f);
+            GlNative.glBegin(GlNative.GL_QUADS);
+            float wy = TerrainMap.WaterSurfaceY;
+            for (int z = 0; z < TerrainMap.Height; z++)
+            {
+                for (int x = 0; x < TerrainMap.Width; x++)
+                {
+                    float h00 = terrain.GetVertexHeightM(x, z);
+                    float h10 = terrain.GetVertexHeightM(x + 1, z);
+                    float h11 = terrain.GetVertexHeightM(x + 1, z + 1);
+                    float h01 = terrain.GetVertexHeightM(x, z + 1);
+                    if (h00 >= wy + 0.08f && h10 >= wy + 0.08f && h11 >= wy + 0.08f && h01 >= wy + 0.08f)
+                        continue;
+
+                    EmitWaterVertex(x, wy, z, wy - h00);
+                    EmitWaterVertex(x + 1, wy, z, wy - h10);
+                    EmitWaterVertex(x + 1, wy, z + 1, wy - h11);
+                    EmitWaterVertex(x, wy, z + 1, wy - h01);
+                }
+            }
+            GlNative.glEnd();
+            GlNative.glEndList();
+        }
+
+        private static void EmitWaterVertex(float x, float wy, float z, float depth)
+        {
+            // 수심(0m=해안선 → 1.3m=깊은바다)에 따른 부드러운 정점 컬러/알파 보간!
+            float t = Clamp(depth / 1.25f, 0f, 1f);
+            float r = LerpF(0.22f, 0.03f, t);
+            float g = LerpF(0.78f, 0.19f, t);
+            float b = LerpF(0.86f, 0.44f, t);
+            float a = LerpF(0.24f, 0.88f, (float)Math.Sqrt(t));
+            GlNative.glColor4f(r, g, b, a);
+            GlNative.glVertex3f(x, wy, z);
+        }
+
+        private void BuildDioramaPropCache(TerrainMap terrain)
+        {
+            _dioramaProps.Clear();
+            for (int z = 2; z < TerrainMap.Height - 2; z++)
+            {
+                for (int x = 2; x < TerrainMap.Width - 2; x++)
+                {
+                    var tile = terrain.GetTile(x, z);
+                    if (tile != TileTerrain.Ground && tile != TileTerrain.Obstacle) continue;
+
+                    uint h = unchecked((uint)(x * 374761393 + z * 668265263));
+                    h = (h ^ (h >> 13)) * 1274126177u;
+                    h ^= h >> 16;
+
+                    bool placeTree = false;
+                    bool placeRock = false;
+
+                    if (tile == TileTerrain.Obstacle)
+                    {
+                        if ((h & 31u) == 0u) placeTree = true;
+                        else if ((h & 31u) == 1u) placeRock = true;
+                    }
+                    else
+                    {
+                        int myH = terrain.GetHeight(x, z);
+                        bool nearEdge = false;
+                        bool nearRamp = false;
+                        for (int dz = -1; dz <= 1; dz++)
+                        {
+                            for (int dx = -1; dx <= 1; dx++)
+                            {
+                                if (dx == 0 && dz == 0) continue;
+                                var nt = terrain.GetTile(x + dx, z + dz);
+                                if (nt == TileTerrain.Ramp) { nearRamp = true; break; }
+                                if (nt == TileTerrain.ShallowWater || nt == TileTerrain.DeepWater || terrain.GetHeight(x + dx, z + dz) < myH)
+                                    nearEdge = true;
+                            }
+                            if (nearRamp) break;
+                        }
+                        if (!nearRamp && nearEdge)
+                        {
+                            if ((h % 19u) == 0u) placeTree = true;
+                            else if ((h % 19u) == 1u) placeRock = true;
+                        }
+                    }
+
+                    if (!placeTree && !placeRock) continue;
+
+                    float ox = ((h >> 8) & 15u) / 15f * 0.44f - 0.22f;
+                    float oz = ((h >> 12) & 15u) / 15f * 0.44f - 0.22f;
+                    float wx = x + 0.5f + ox;
+                    float wz = z + 0.5f + oz;
+                    float wy = terrain.GetVisualHeightM(wx, wz);
+                    if (wy < 0.05f) continue;
+
+                    _dioramaProps.Add(new DioramaProp
+                    {
+                        X = wx, Y = wy, Z = wz,
+                        Xmm = (int)(wx * 1000f), Ymm = (int)(wz * 1000f),
+                        Scale = 0.72f + ((h >> 16) & 15u) / 15f * 0.52f,
+                        Shade = ((h >> 20) & 7u) * 0.025f,
+                        IsTree = placeTree,
+                    });
+                }
+            }
+        }
+
+        private void DrawDioramaProps(PlaytestRtsSystem rts, bool fogActive, int viewerId, bool onlyVisible, bool onlyExplored)
+        {
+            for (int i = 0; i < _dioramaProps.Count; i++)
+            {
+                var p = _dioramaProps[i];
+                if (fogActive && rts != null)
+                {
+                    var fs = rts.FogOfWar.GetStateAtMm(viewerId, p.Xmm, p.Ymm);
+                    if (fs == FogState.Unexplored) continue;
+                    if (onlyVisible && fs != FogState.Visible) continue;
+                    if (onlyExplored && fs != FogState.Explored) continue;
+                }
+                float sc = p.Scale;
+                if (p.IsTree)
+                {
+                    DrawBox(p.X, p.Y + 0.28f * sc, p.Z, 0.20f * sc, 0.56f * sc, 0.20f * sc, 0.36f, 0.24f, 0.15f);
+                    DrawPyramid(p.X, p.Y + 0.45f * sc, p.Z, 1.05f * sc, 1.15f * sc, 0.12f + p.Shade, 0.44f + p.Shade, 0.20f);
+                    DrawPyramid(p.X, p.Y + 1.12f * sc, p.Z, 0.76f * sc, 0.98f * sc, 0.18f + p.Shade, 0.56f + p.Shade, 0.24f);
+                }
+                else
+                {
+                    DrawPyramid(p.X, p.Y - 0.04f, p.Z, 0.78f * sc, 0.52f * sc, 0.46f, 0.45f, 0.44f);
+                    DrawPyramid(p.X + 0.28f * sc, p.Y - 0.04f, p.Z - 0.18f * sc, 0.48f * sc, 0.36f * sc, 0.36f, 0.48f, 0.34f);
+                }
+            }
         }
 
         private static void GetTileBaseColor(TileTerrain tile, int heightLv, int x, int z, out float r, out float g, out float b, out float checker)
         {
-            checker = ((x + z) & 1) == 0 ? 0.018f : -0.018f;
+            // 디버그 바둑판 느낌을 제거하고 GLSL 프로시저럴 잔디/암석 질감이 돋보이도록 초미세 톤 차이만 유지!
+            checker = ((x + z) & 1) == 0 ? 0.0045f : -0.0045f;
             switch (tile)
             {
                 case TileTerrain.Ramp:
-                    // 따뜻한 사암 경사로 (통행로 경계가 한눈에 들어오도록 선명한 대비)
-                    r = 0.56f + checker; g = 0.47f + checker; b = 0.30f + checker * 0.7f;
+                    // 따뜻한 사암 경사로 (미니어쳐 모래길)
+                    r = 0.68f + checker; g = 0.56f + checker; b = 0.36f + checker * 0.7f;
                     break;
                 case TileTerrain.Obstacle:
-                    // 산악 화강암 바위
-                    r = 0.40f + checker * 0.8f; g = 0.43f + checker * 0.8f; b = 0.49f + checker * 0.8f;
+                    // 조각된 산악 화강암 바위
+                    r = 0.44f + checker; g = 0.45f + checker; b = 0.48f + checker;
                     break;
                 case TileTerrain.ShallowWater:
                     // 얕은 물 청록 모래바닥
-                    r = 0.13f + checker * 0.6f; g = 0.46f + checker * 0.6f; b = 0.56f + checker * 0.6f;
+                    r = 0.12f + checker; g = 0.52f + checker; b = 0.62f + checker;
                     break;
                 case TileTerrain.DeepWater:
-                    // 깊은 물 짙은 해저
-                    r = 0.04f + checker * 0.3f; g = 0.12f + checker * 0.3f; b = 0.28f + checker * 0.4f;
+                    // 깊은 물 에메랄드-네이비 해저
+                    r = 0.05f + checker; g = 0.18f + checker; b = 0.38f + checker;
                     break;
                 default:
                     if (heightLv >= 2)
                     {
-                        // Level 2 고지대 선명한 에메랄드 초원
-                        r = 0.22f + checker; g = 0.36f + checker; b = 0.25f + checker * 0.8f;
+                        // Level 2 고지대 햇살 머금은 미니어쳐 이끼 초원
+                        r = 0.26f + checker; g = 0.47f + checker; b = 0.26f + checker;
                     }
                     else
                     {
-                        // Level 1 평지 짙은 전술 슬레이트
-                        r = 0.13f + checker; g = 0.20f + checker; b = 0.22f + checker * 0.8f;
+                        // Level 1 평지 따뜻한 세이지-슬레이트 초지
+                        r = 0.17f + checker; g = 0.28f + checker; b = 0.25f + checker;
                     }
                     break;
             }
@@ -741,13 +1007,33 @@ namespace LockstepKit.Playtest.Rendering
             }
 
             GlNative.glNormal3f(nx, ny, nz);
-            GlNative.glColor3f(tr, tg, tb);
-            GlNative.glVertex3f(x0, y0, z0);
-            GlNative.glVertex3f(x1, y1, z1);
-            GlNative.glVertex3f(x2, y2, z2);
+            if (tile == TileTerrain.ShallowWater || tile == TileTerrain.DeepWater)
+            {
+                // 해저면도 정점 수심에 맞춰 연속 그라데이션 → 투명 수면 아래 타일 각짐 0%!
+                EmitSeabedVertex(x0, y0, z0);
+                EmitSeabedVertex(x1, y1, z1);
+                EmitSeabedVertex(x2, y2, z2);
+            }
+            else
+            {
+                GlNative.glColor3f(tr, tg, tb);
+                GlNative.glVertex3f(x0, y0, z0);
+                GlNative.glVertex3f(x1, y1, z1);
+                GlNative.glVertex3f(x2, y2, z2);
+            }
         }
 
-        private void DrawTerrain(TerrainMap terrain)
+        private static void EmitSeabedVertex(float x, float y, float z)
+        {
+            float d = Clamp((TerrainMap.WaterSurfaceY - y) / 1.28f, 0f, 1f);
+            float r = LerpF(0.56f, 0.04f, d);
+            float g = LerpF(0.62f, 0.16f, d);
+            float b = LerpF(0.52f, 0.34f, d);
+            GlNative.glColor3f(r, g, b);
+            GlNative.glVertex3f(x, y, z);
+        }
+
+        private void DrawTerrain(TerrainMap terrain, bool shaderActive = false)
         {
             float mw = PlaytestRtsSystem.MapWidthMm / 1000f;
             float mh = PlaytestRtsSystem.MapHeightMm / 1000f;
@@ -757,18 +1043,22 @@ namespace LockstepKit.Playtest.Rendering
                 if (_cachedTerrainRev != terrain.Revision || _terrainMeshList == 0)
                     RebuildTerrainCache(terrain);
 
-                // 1) 부드러운 삼각형 분할 3D 지형 메시 (단일 Display List 호출 · 조명 ON)
+                // 1) 부드러운 삼각형 분할 3D 지형 메시 (단일 Display List 호출 · 조명/미니어쳐 셰이더 ON)
                 GlNative.glCallList(_terrainMeshList);
 
-                // 2) 반투명 출렁이는 연속 수면 (깊이 버퍼로 자연스러운 곡선 해안선 자동 클리핑!)
+                // 2) 연속 수심 보간 고해상도 수면 (깊이 버퍼 곡선 클리핑 + GLSL 고해상도 물결/커스틱스/곡선 파도 거품!)
                 GlNative.glDisable(GlNative.GL_LIGHTING);
-                DrawWaterSurface(terrain);
+                GlNative.glDepthMask(false);
+                GlNative.glCallList(_waterMeshList);
+                GlNative.glDepthMask(true);
 
-                // 3) 곡면 밀착 8m 전술 섹터 격자
-                GlNative.glCallList(_terrainGridList);
+                // 3) 클래식 렌더(F7 OFF)에서만 타일 경계 격자선 표시 (미니어쳐 모드에서는 유기적 모형 질감 유지!)
+                if (shaderActive) _miniShader.PauseWorldShader();
+                else GlNative.glCallList(_terrainGridList);
             }
             else
             {
+                if (shaderActive) _miniShader.PauseWorldShader();
                 GlNative.glDisable(GlNative.GL_LIGHTING);
                 GlNative.glBegin(GlNative.GL_QUADS);
                 GlNative.glColor3f(0.11f, 0.15f, 0.20f);
@@ -791,6 +1081,51 @@ namespace LockstepKit.Playtest.Rendering
 
             GlNative.glEnable(GlNative.GL_LIGHTING);
         }
+
+        /// <summary>해안선(물과 육지 경계)에 은은하게 넘실거리는 미니어쳐 하얀 파도 거품.</summary>
+        private void DrawCoastalFoam(TerrainMap terrain)
+        {
+            float wy = TerrainMap.WaterSurfaceY + 0.04f;
+            float wave = (float)Math.Sin(_animTime * 2.6f) * 0.08f;
+            GlNative.glDepthMask(false);
+            GlNative.glLineWidth(2.6f);
+            GlNative.glBegin(GlNative.GL_LINES);
+            for (int z = 1; z < TerrainMap.Height - 1; z++)
+            {
+                for (int x = 1; x < TerrainMap.Width - 1; x++)
+                {
+                    var t = terrain.GetTile(x, z);
+                    if (t != TileTerrain.ShallowWater && t != TileTerrain.DeepWater) continue;
+                    float a = 0.42f + 0.20f * (float)Math.Sin(_animTime * 3.1f + (x + z) * 0.45f);
+                    GlNative.glColor4f(0.84f, 0.96f, 1.0f, a);
+                    if (IsLandTile(terrain.GetTile(x + 1, z)))
+                    {
+                        float fx = x + 0.90f - wave;
+                        GlNative.glVertex3f(fx, wy, z + 0.04f); GlNative.glVertex3f(fx, wy, z + 0.96f);
+                    }
+                    if (IsLandTile(terrain.GetTile(x - 1, z)))
+                    {
+                        float fx = x + 0.10f + wave;
+                        GlNative.glVertex3f(fx, wy, z + 0.04f); GlNative.glVertex3f(fx, wy, z + 0.96f);
+                    }
+                    if (IsLandTile(terrain.GetTile(x, z + 1)))
+                    {
+                        float fz = z + 0.90f - wave;
+                        GlNative.glVertex3f(x + 0.04f, wy, fz); GlNative.glVertex3f(x + 0.96f, wy, fz);
+                    }
+                    if (IsLandTile(terrain.GetTile(x, z - 1)))
+                    {
+                        float fz = z + 0.10f + wave;
+                        GlNative.glVertex3f(x + 0.04f, wy, fz); GlNative.glVertex3f(x + 0.96f, wy, fz);
+                    }
+                }
+            }
+            GlNative.glEnd();
+            GlNative.glDepthMask(true);
+        }
+
+        private static bool IsLandTile(TileTerrain t)
+            => t == TileTerrain.Ground || t == TileTerrain.Ramp || t == TileTerrain.Obstacle;
 
         /// <summary>얕은 물/깊은 물 타일에만 정확히 맞춰 그리는 반투명 수면(수평 런 병합으로 고속·선명한 해안 경계 유지).</summary>
         private void DrawWaterSurface(TerrainMap terrain)
@@ -848,7 +1183,80 @@ namespace LockstepKit.Playtest.Rendering
             }
         }
 
-        private void DrawResourceNodes3D(PlaytestRtsSystem rts)
+        /// <summary>
+        /// 제로-텍스처 3D 전장의 안개 장막:
+        /// 지형 메시와 완전히 동일한 1m 타일(4삼각형 중심 분할) 지오메트리 + glPolygonOffset 깊이 보정으로
+        /// 급경사 절벽·산악 봉우리·수면 어디에서도 지형이 삐져나오지 않고 부드럽게 덮입니다.
+        /// </summary>
+        private void DrawFogOfWar3D(PlaytestRtsSystem rts, int viewerId)
+        {
+            var terrain = rts.Terrain;
+            var fog = rts.FogOfWar;
+            if (terrain == null || fog == null) return;
+
+            int spanTiles = Math.Max(68, (int)(CamDist * 1.25f));
+            int camTx = (int)CamX;
+            int camTz = (int)CamZ;
+            int minX = Math.Max(0, camTx - spanTiles);
+            int maxX = Math.Min(TerrainMap.Width - 1, camTx + spanTiles);
+            int minZ = Math.Max(0, camTz - spanTiles);
+            int maxZ = Math.Min(TerrainMap.Height - 1, camTz + spanTiles);
+            const float waterTopY = TerrainMap.WaterSurfaceY + 0.055f;
+
+            GlNative.glDepthMask(false);
+            GlNative.glEnable(GlNative.GL_POLYGON_OFFSET_FILL);
+            GlNative.glPolygonOffset(-2.5f, -5.0f);
+            GlNative.glBegin(GlNative.GL_TRIANGLES);
+            for (int z = minZ; z <= maxZ; z++)
+            {
+                for (int x = minX; x <= maxX; x++)
+                {
+                    float a00 = fog.SampleSmoothAlphaAtTileVertex(viewerId, x, z);
+                    float a10 = fog.SampleSmoothAlphaAtTileVertex(viewerId, x + 1, z);
+                    float a01 = fog.SampleSmoothAlphaAtTileVertex(viewerId, x, z + 1);
+                    float a11 = fog.SampleSmoothAlphaAtTileVertex(viewerId, x + 1, z + 1);
+                    if (a00 <= 0.005f && a10 <= 0.005f && a01 <= 0.005f && a11 <= 0.005f)
+                        continue;
+
+                    float h00 = terrain.GetVertexHeightM(x, z);
+                    float h10 = terrain.GetVertexHeightM(x + 1, z);
+                    float h01 = terrain.GetVertexHeightM(x, z + 1);
+                    float h11 = terrain.GetVertexHeightM(x + 1, z + 1);
+                    float hC = (h00 + h10 + h01 + h11) * 0.25f;
+
+                    float y00 = Math.Max(h00 + 0.055f, waterTopY);
+                    float y10 = Math.Max(h10 + 0.055f, waterTopY);
+                    float y01 = Math.Max(h01 + 0.055f, waterTopY);
+                    float y11 = Math.Max(h11 + 0.055f, waterTopY);
+                    float yC = Math.Max(hC + 0.055f, waterTopY);
+                    float aC = (a00 + a10 + a01 + a11) * 0.25f;
+                    float cx = x + 0.5f;
+                    float cz = z + 0.5f;
+
+                    // 북 (00, C, 10)
+                    GlNative.glColor4f(0.015f, 0.025f, 0.055f, a00); GlNative.glVertex3f(x, y00, z);
+                    GlNative.glColor4f(0.015f, 0.025f, 0.055f, aC);  GlNative.glVertex3f(cx, yC, cz);
+                    GlNative.glColor4f(0.015f, 0.025f, 0.055f, a10); GlNative.glVertex3f(x + 1, y10, z);
+                    // 동 (10, C, 11)
+                    GlNative.glColor4f(0.015f, 0.025f, 0.055f, a10); GlNative.glVertex3f(x + 1, y10, z);
+                    GlNative.glColor4f(0.015f, 0.025f, 0.055f, aC);  GlNative.glVertex3f(cx, yC, cz);
+                    GlNative.glColor4f(0.015f, 0.025f, 0.055f, a11); GlNative.glVertex3f(x + 1, y11, z + 1);
+                    // 남 (11, C, 01)
+                    GlNative.glColor4f(0.015f, 0.025f, 0.055f, a11); GlNative.glVertex3f(x + 1, y11, z + 1);
+                    GlNative.glColor4f(0.015f, 0.025f, 0.055f, aC);  GlNative.glVertex3f(cx, yC, cz);
+                    GlNative.glColor4f(0.015f, 0.025f, 0.055f, a01); GlNative.glVertex3f(x, y01, z + 1);
+                    // 서 (01, C, 00)
+                    GlNative.glColor4f(0.015f, 0.025f, 0.055f, a01); GlNative.glVertex3f(x, y01, z + 1);
+                    GlNative.glColor4f(0.015f, 0.025f, 0.055f, aC);  GlNative.glVertex3f(cx, yC, cz);
+                    GlNative.glColor4f(0.015f, 0.025f, 0.055f, a00); GlNative.glVertex3f(x, y00, z);
+                }
+            }
+            GlNative.glEnd();
+            GlNative.glDisable(GlNative.GL_POLYGON_OFFSET_FILL);
+            GlNative.glDepthMask(true);
+        }
+
+        private void DrawResourceNodes3D(PlaytestRtsSystem rts, bool fogActive, int viewerId, bool shaderActive = false, bool shadowPass = false)
         {
             var nodes = rts.ResourceNodes;
             var terrain = rts.Terrain;
@@ -858,6 +1266,7 @@ namespace LockstepKit.Playtest.Rendering
             {
                 var n = nodes[i];
                 if (n.Remaining <= 0) continue;
+                if (fogActive && !rts.FogOfWar.IsExploredAtMm(viewerId, n.Xmm, n.Ymm)) continue;
 
                 float x = n.Xmm / 1000f;
                 float z = n.Ymm / 1000f;
@@ -873,9 +1282,14 @@ namespace LockstepKit.Playtest.Rendering
                     float g = n.IsRich ? Math.Min(1f, 0.34f + pulse) : Math.Min(1f, 0.94f + pulse);
                     float b = n.IsRich ? 0.98f : Math.Min(1f, 0.42f + pulse * 0.5f);
 
-                    GlNative.glDisable(GlNative.GL_LIGHTING);
-                    DrawRing(x, gy + 0.06f, z, 1.65f * s, occupied ? 2.4f : 1.5f, r, g, b, occupied ? 0.92f : 0.48f);
-                    GlNative.glEnable(GlNative.GL_LIGHTING);
+                    if (!shadowPass)
+                    {
+                        if (shaderActive) _miniShader.PauseWorldShader();
+                        GlNative.glDisable(GlNative.GL_LIGHTING);
+                        DrawRing(x, gy + 0.06f, z, 1.65f * s, occupied ? 2.4f : 1.5f, r, g, b, occupied ? 0.92f : 0.48f);
+                        GlNative.glEnable(GlNative.GL_LIGHTING);
+                        if (shaderActive) _miniShader.ResumeWorldShader();
+                    }
 
                     GlNative.glPushMatrix();
                     GlNative.glTranslatef(x, gy, z);
@@ -893,9 +1307,14 @@ namespace LockstepKit.Playtest.Rendering
                     float g = n.IsRich ? Math.Min(1f, 0.74f + pulse) : Math.Min(1f, 0.80f + pulse);
                     float b = n.IsRich ? 0.16f : 1.0f;
 
-                    GlNative.glDisable(GlNative.GL_LIGHTING);
-                    DrawRing(x, gy + 0.05f, z, 1.50f * s, occupied ? 2.4f : 1.5f, r, g, b, occupied ? 0.92f : 0.45f);
-                    GlNative.glEnable(GlNative.GL_LIGHTING);
+                    if (!shadowPass)
+                    {
+                        if (shaderActive) _miniShader.PauseWorldShader();
+                        GlNative.glDisable(GlNative.GL_LIGHTING);
+                        DrawRing(x, gy + 0.05f, z, 1.50f * s, occupied ? 2.4f : 1.5f, r, g, b, occupied ? 0.92f : 0.45f);
+                        GlNative.glEnable(GlNative.GL_LIGHTING);
+                        if (shaderActive) _miniShader.ResumeWorldShader();
+                    }
 
                     GlNative.glPushMatrix();
                     GlNative.glTranslatef(x, gy, z);
@@ -907,7 +1326,7 @@ namespace LockstepKit.Playtest.Rendering
             }
         }
 
-        private void DrawUnit3D(PlaytestRtsSystem rts, PlaytestRtsSystem.UnitState u, TerrainMap terrain, float alpha, bool selected, bool hovered = false)
+        private void DrawUnit3D(PlaytestRtsSystem rts, PlaytestRtsSystem.UnitState u, TerrainMap terrain, float alpha, bool selected, bool hovered = false, bool shaderActive = false, bool shadowPass = false)
         {
             float x = Lerp(u.PrevXmm, u.Xmm, alpha) / 1000f;
             float z = Lerp(u.PrevYmm, u.Ymm, alpha) / 1000f;
@@ -916,10 +1335,14 @@ namespace LockstepKit.Playtest.Rendering
             float unitY = groundY + flyOffset;
             float r = u.RadiusMm / 1000f;
             var race = rts.GetPlayerRace(u.OwnerId);
+            bool isCloaked = rts.IsUnitCloaked(u);
 
-            // 접지 그림자 · 물결 · 고지대 · 스팀/쉴드/플레이그 오라 · 선택 링
-            GlNative.glDisable(GlNative.GL_LIGHTING);
-            DrawFilledDisc(x, groundY + 0.03f, z, r * (u.IsFlying ? 0.95f : 1.1f), 0f, 0f, 0f, u.IsFlying ? 0.30f : 0.44f);
+            if (!shadowPass)
+            {
+                // 접지 그림자 · 물결 · 고지대 · 스팀/쉴드/플레이그 오라 · 선택 링 (비조명)
+                if (shaderActive) _miniShader.PauseWorldShader();
+                GlNative.glDisable(GlNative.GL_LIGHTING);
+                DrawFilledDisc(x, groundY + 0.03f, z, r * (u.IsFlying ? 0.95f : 1.1f), 0f, 0f, 0f, shaderActive ? (u.IsFlying ? 0.18f : 0.28f) : (u.IsFlying ? 0.30f : 0.44f));
             if (!u.IsFlying && u.InShallowWater && !PlaytestRtsSystem.IsBuilding(u.Kind))
             {
                 float ripple = r * (1.2f + 0.35f * (float)((_animTime * 2.2f + u.Id * 0.3f) % 1.0));
@@ -934,6 +1357,40 @@ namespace LockstepKit.Playtest.Rendering
                 DrawRing(x, unitY + 0.07f, z, r * 1.32f, 2.0f, 1.0f, 0.25f, 0.20f, 0.88f);
             if (u.PlagueTicksLeft > 0)
                 DrawRing(x, unitY + 0.09f, z, r * 1.28f, 2.0f, 0.42f, 0.98f, 0.20f, 0.88f);
+            if (u.IrradiateTicksLeft > 0)
+                DrawRing(x, unitY + 0.14f, z, r * (1.35f + 0.12f * (float)Math.Sin(_animTime * 12f)), 2.4f, 0.48f, 1.0f, 0.18f, 0.92f);
+            if (u.MatrixHp > 0 && u.MatrixTicksLeft > 0)
+                DrawWireBox(x, unitY + 1.05f, z, r * 2.25f, 2.15f, r * 2.25f, 0.22f, 1.0f, 0.62f, 0.92f);
+            if (u.StasisTicksLeft > 0)
+            {
+                DrawWireBox(x, unitY + 1.10f, z, r * 2.35f, 2.30f, r * 2.35f, 0.45f, 0.92f, 1.0f, 0.95f);
+                DrawRing(x, unitY + 0.15f, z, r * 1.48f, 2.5f, 0.55f, 0.96f, 1.0f, 0.95f);
+            }
+            if (u.LockdownTicksLeft > 0)
+                DrawRing(x, unitY + 0.65f, z, r * 1.38f, 2.4f, 1.0f, 0.42f, 0.88f, 0.94f);
+            if (u.EnsnareTicksLeft > 0)
+                DrawRing(x, unitY + 0.12f, z, r * 1.30f, 2.0f, 0.35f, 0.85f, 0.28f, 0.86f);
+            if (u.AcidSpores > 0)
+                DrawRing(x, unitY + 0.20f, z, r * 1.34f, 2.2f, 0.78f, 0.32f, 0.98f, 0.90f);
+            if (isCloaked)
+            {
+                float cPulse = 0.55f + 0.30f * (float)Math.Sin(_animTime * 8f + u.Id);
+                DrawRing(x, unitY + 0.16f, z, r * 1.26f, 2.0f, 0.32f, 0.92f, 1.0f, cPulse);
+                if (u.DetectedByMask != 0)
+                    DrawRing(x, unitY + 0.25f, z, r * 1.46f, 2.2f, 1.0f, 0.34f, 0.22f, 0.92f); // 적 디텍터에 간파 경고 링!
+            }
+            else if (u.RevealTicksLeft > 0)
+            {
+                DrawRing(x, unitY + 0.18f, z, r * 1.32f, 2.0f, 1.0f, 0.78f, 0.20f, 0.88f); // EMP/인스네어 등 강제 노출
+            }
+            if ((selected || hovered) && !u.IsUnderConstruction)
+            {
+                int detRangeMm = StarCraftSpecs.GetDetectorRangeMm(u.Kind);
+                if (detRangeMm > 0)
+                    DrawRing(x, groundY + 0.08f, z, detRangeMm / 1000f, 1.4f, 0.30f, 0.92f, 1.0f, 0.42f);
+                if (u.Kind == UnitKind.Arbiter)
+                    DrawRing(x, groundY + 0.09f, z, StarCraftSpecs.ArbiterCloakRadiusMm / 1000f, 1.5f, 0.56f, 0.76f, 1.0f, 0.48f);
+            }
             if (u.MaxShield > 0 && u.Shield > 0 && !PlaytestRtsSystem.IsBuilding(u.Kind))
                 DrawRing(x, unitY + 0.05f, z, r * 1.22f, 1.3f, 0.25f, 0.86f, 1.0f, 0.50f);
             if (selected)
@@ -946,11 +1403,24 @@ namespace LockstepKit.Playtest.Rendering
                 float fullH = u.Kind == UnitKind.Base ? 4.4f : (u.Kind == UnitKind.Factory ? 3.5f : 3.1f);
                 DrawWireBox(x, groundY + fullH * 0.5f, z, r * 2.0f, fullH, r * 2.0f, 0.30f, 0.88f, 1.0f, 0.85f);
             }
-            if (u.Kind == UnitKind.Worker && u.IsWaitingForResource)
-                DrawRing(x, groundY + 0.055f, z, r * 1.25f, 1.5f, 0.90f, 0.96f, 1.0f, 0.60f);
-            GlNative.glEnable(GlNative.GL_LIGHTING);
+                if (u.Kind == UnitKind.Worker && u.IsWaitingForResource)
+                    DrawRing(x, groundY + 0.055f, z, r * 1.25f, 1.5f, 0.90f, 0.96f, 1.0f, 0.60f);
+                GlNative.glEnable(GlNative.GL_LIGHTING);
+                if (shaderActive) _miniShader.ResumeWorldShader();
+            }
 
             GetPlayerRgb(u.OwnerId, out float cr, out float cg, out float cb);
+            if (isCloaked)
+            {
+                _primitiveAlpha = 0.38f + 0.09f * (float)Math.Sin(_animTime * 8f + u.Id);
+                cr = cr * 0.45f + 0.22f;
+                cg = cg * 0.55f + 0.40f;
+                cb = cb * 0.55f + 0.45f;
+            }
+            else
+            {
+                _primitiveAlpha = 1f;
+            }
 
             GlNative.glPushMatrix();
             GlNative.glTranslatef(x, unitY, z);
@@ -1517,15 +1987,205 @@ namespace LockstepKit.Playtest.Rendering
                     break;
                 }
 
+                // ── 신규 9종 스타크래프트 유닛 + 브루들링 3D 모델 & 애니메이션 ──
+                case UnitKind.Ghost:
+                {
+                    float kick = atkPunch * 0.32f;
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, walkBob * 0.16f, -kick * 0.25f);
+                    GlNative.glRotatef(walkSin * 6f, 0f, 0f, 1f);
+                    DrawBox(0f, 0.72f, 0f, r * 0.95f, 1.35f, r * 0.80f, 0.26f, 0.30f, 0.38f);
+                    DrawBox(0f, 1.62f, 0f, r * 0.65f, 0.50f, r * 0.65f, cr, cg, cb);
+                    DrawBox(0f, 1.64f, r * 0.36f, r * 0.46f, 0.14f, 0.10f, 1.0f, 0.20f, 0.20f); // 적색 고글
+                    DrawBox(r * 0.42f, 0.98f, r * 0.85f - kick, 0.12f, 0.14f, r * 1.95f, 0.86f, 0.90f, 0.96f); // 저격소총
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Valkyrie:
+                {
+                    float bank = Clamp(-turnDiff * 1.4f, -26f, 26f);
+                    GlNative.glPushMatrix();
+                    GlNative.glRotatef(isMoving ? 8f : -atkPunch * 7f, 1f, 0f, 0f);
+                    GlNative.glRotatef(bank, 0f, 0f, 1f);
+                    DrawBox(0f, 0.38f, 0f, r * 1.05f, 0.62f, r * 2.25f, cr, cg, cb);
+                    DrawBox(-r * 1.15f, 0.32f, -r * 0.10f, r * 1.35f, 0.22f, r * 1.15f, cr * 0.78f, cg * 0.78f, cb * 0.78f);
+                    DrawBox(r * 1.15f, 0.32f, -r * 0.10f, r * 1.35f, 0.22f, r * 1.15f, cr * 0.78f, cg * 0.78f, cb * 0.78f);
+                    DrawBox(-r * 0.95f, 0.62f, r * 0.35f - atkPunch * 0.25f, 0.42f, 0.42f, 0.78f, 1.0f, 0.48f, 0.18f); // 할로 로켓포드
+                    DrawBox(r * 0.95f, 0.62f, r * 0.35f - atkPunch * 0.25f, 0.42f, 0.42f, 0.78f, 1.0f, 0.48f, 0.18f);
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.ScienceVessel:
+                {
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, breath * 0.14f, 0f);
+                    DrawBox(0f, 0.42f, 0f, r * 2.15f, 0.50f, r * 2.15f, cr * 0.80f, cg * 0.80f, cb * 0.80f); // 원반 선체
+                    DrawBox(0f, 0.85f, 0f, r * 1.15f, 0.45f, r * 1.15f, cr, cg, cb);
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, 1.32f, 0f);
+                    GlNative.glRotatef(_animTime * 110f, 0f, 1f, 0f);
+                    DrawBox(0f, 0f, 0f, r * 1.30f, 0.16f, 0.26f, 0.38f, 0.98f, 0.72f); // 회전 레이더
+                    DrawOctahedron(0.36f, 0.38f, 1.0f, 0.72f);
+                    GlNative.glPopMatrix();
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Scout:
+                {
+                    float bank = Clamp(-turnDiff * 1.7f, -32f, 32f);
+                    GlNative.glPushMatrix();
+                    GlNative.glRotatef(isMoving ? 10f : -atkPunch * 7f, 1f, 0f, 0f);
+                    GlNative.glRotatef(bank, 0f, 0f, 1f);
+                    DrawBox(0f, 0.30f, 0f, r * 0.82f, 0.44f, r * 2.35f, 0.92f, 0.76f, 0.26f);
+                    DrawBox(-r * 0.88f, 0.24f, -r * 0.32f, r * 1.10f, 0.22f, r * 1.10f, cr, cg, cb);
+                    DrawBox(r * 0.88f, 0.24f, -r * 0.32f, r * 1.10f, 0.22f, r * 1.10f, cr, cg, cb);
+                    DrawBox(0f, 0.56f, r * 0.35f, 0.36f, 0.24f, 0.55f, 0.32f, 0.92f, 1.0f);
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.DarkArchon:
+                {
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, 1.35f + (float)Math.Sin(_animTime * 4.5f + u.Id) * 0.18f, 0f);
+                    GlNative.glRotatef(_animTime * 110f, 0f, 1f, 0f);
+                    DrawOctahedron(r * 1.12f, 0.96f, 0.18f, 0.32f);
+                    GlNative.glRotatef(-_animTime * 210f, 1f, 0.7f, 0.3f);
+                    DrawOctahedron(r * 0.72f, 0.72f, 0.18f, 0.98f);
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Arbiter:
+                {
+                    GlNative.glPushMatrix();
+                    GlNative.glRotatef((float)Math.Sin(_animTime * 1.8f + u.Id) * 5f, 0f, 0f, 1f);
+                    DrawBox(0f, 0.42f, r * 0.30f, r * 2.35f, 0.36f, r * 0.95f, 0.92f, 0.78f, 0.26f); // 초승달 날개
+                    DrawBox(0f, 0.52f, -r * 0.35f, r * 0.95f, 0.55f, r * 1.65f, cr, cg, cb);
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, 0.95f, 0.15f);
+                    GlNative.glRotatef(_animTime * 85f, 0f, 1f, 0f);
+                    DrawOctahedron(0.48f, 0.36f, 0.96f, 1.0f);
+                    GlNative.glPopMatrix();
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Devourer:
+                {
+                    float dPulse = 1f + breath * 0.06f + atkPunch * 0.14f;
+                    GlNative.glPushMatrix();
+                    GlNative.glScalef(dPulse, 1f / (0.65f + 0.35f * dPulse), dPulse);
+                    DrawBox(0f, 0.45f, 0f, r * 1.85f, 0.85f, r * 2.05f, 0.48f, 0.24f, 0.76f);
+                    DrawPyramid(0f, 0.85f, 0.2f, r * 1.35f, 0.80f, cr, cg, cb);
+                    DrawBox(0f, 0.48f, r * 1.10f, 0.46f, 0.42f, 0.50f, 0.55f, 0.98f, 0.25f); // 산성 포자 구강
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Queen:
+                {
+                    float qFlap = (float)Math.Sin(_animTime * 16f + u.Id) * 28f;
+                    DrawBox(0f, 0.35f, 0f, r * 0.78f, 0.52f, r * 2.15f, cr, cg, cb);
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(-r * 0.38f, 0.42f, 0.1f);
+                    GlNative.glRotatef(qFlap, 0f, 0f, 1f);
+                    DrawBox(-r * 0.72f, 0f, 0f, r * 1.45f, 0.10f, r * 0.85f, 0.86f, 0.42f, 0.96f);
+                    GlNative.glPopMatrix();
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(r * 0.38f, 0.42f, 0.1f);
+                    GlNative.glRotatef(-qFlap, 0f, 0f, 1f);
+                    DrawBox(r * 0.72f, 0f, 0f, r * 1.45f, 0.10f, r * 0.85f, 0.86f, 0.42f, 0.96f);
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.InfestedTerran:
+                {
+                    float glow = 0.55f + 0.45f * (float)Math.Sin(_animTime * 12f + u.Id);
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, walkBob * 0.22f, 0f);
+                    GlNative.glRotatef(isMoving ? 14f : 0f, 1f, 0f, 0f);
+                    DrawBox(0f, 0.72f, 0f, r * 1.20f, 1.30f, r * 1.00f, 0.48f, 0.24f, 0.28f);
+                    DrawBox(0f, 1.55f, 0.12f, r * 0.72f, 0.50f, r * 0.72f, cr, cg, cb);
+                    DrawOctahedron(0.42f + glow * 0.12f, 1.0f, 0.25f + glow * 0.45f, 0.12f); // 폭발 생체 낭
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Broodling:
+                {
+                    float bHop = isMoving ? Math.Abs((float)Math.Sin(_animTime * 20f + u.Id)) * 0.30f : 0f;
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, bHop, 0f);
+                    DrawBox(0f, 0.30f, 0f, r * 1.15f, 0.42f, r * 1.65f, 0.56f, 0.88f, 0.26f);
+                    DrawPyramid(0f, 0.45f, r * 0.35f, r * 0.75f, 0.38f, cr, cg, cb);
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.DarkTemplar:
+                {
+                    float slash = (float)Math.Sin(atkPunch * Math.PI);
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(0f, walkBob * 0.18f, slash * 0.28f);
+                    GlNative.glRotatef(slash * 32f, 0f, 1f, 0f);
+                    DrawBox(0f, 0.78f, 0f, r * 1.05f, 1.35f, r * 0.95f, 0.16f, 0.20f, 0.28f); // 암흑 망토
+                    DrawPyramid(0f, 1.35f, 0f, r * 0.85f, 0.55f, cr, cg, cb);                 // 두건
+                    GlNative.glPushMatrix();
+                    GlNative.glTranslatef(r * 0.55f, 0.90f, 0.25f);
+                    GlNative.glRotatef(-30f + slash * 95f, 0f, 1f, 0f);
+                    DrawBox(0f, 0f, r * 0.85f, 0.14f, 0.16f, r * 2.10f, 0.25f, 1.0f, 0.76f);  // 워프 블레이드
+                    GlNative.glPopMatrix();
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Observer:
+                {
+                    GlNative.glPushMatrix();
+                    GlNative.glRotatef(_animTime * 55f, 0f, 1f, 0f);
+                    DrawBox(0f, 0.30f, 0f, r * 1.75f, 0.36f, r * 1.75f, 0.82f, 0.72f, 0.28f);
+                    DrawPyramid(0f, 0.48f, 0f, r * 1.15f, 0.45f, cr, cg, cb);
+                    GlNative.glTranslatef(0f, 0.25f, r * 0.70f);
+                    DrawOctahedron(0.28f, 0.28f, 0.96f, 1.0f); // 디텍터 스캐너 렌즈
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
+                case UnitKind.Overlord:
+                {
+                    float oPulse = 1f + breath * 0.055f;
+                    GlNative.glPushMatrix();
+                    GlNative.glScalef(oPulse, 1f / (0.65f + 0.35f * oPulse), oPulse);
+                    DrawBox(0f, 0.75f, 0f, r * 1.95f, 1.25f, r * 2.15f, 0.56f, 0.34f, 0.24f); // 거대 유기체 기낭
+                    DrawPyramid(0f, 1.35f, 0f, r * 1.45f, 0.65f, cr, cg, cb);
+                    // 아래 촉수 + 디텍터 발광 눈
+                    float sw = (float)Math.Sin(_animTime * 4.5f + u.Id) * 14f;
+                    GlNative.glPushMatrix();
+                    GlNative.glRotatef(sw, 1f, 0f, 0f);
+                    DrawBox(-r * 0.48f, -0.35f, 0.15f, 0.22f, 0.95f, 0.22f, 0.46f, 0.26f, 0.32f);
+                    DrawBox(r * 0.48f, -0.35f, 0.15f, 0.22f, 0.95f, 0.22f, 0.46f, 0.26f, 0.32f);
+                    DrawBox(0f, -0.45f, -0.25f, 0.22f, 1.05f, 0.22f, 0.46f, 0.26f, 0.32f);
+                    GlNative.glPopMatrix();
+                    DrawBox(0f, 0.55f, r * 1.05f, 0.55f, 0.32f, 0.35f, 0.98f, 0.88f, 0.26f); // 디텍터 감각안
+                    GlNative.glPopMatrix();
+                    break;
+                }
+
                 default:
                     DrawBox(0f, 0.75f + walkBob * 0.15f, 0f, r * 1.2f, 1.4f, r * 1.2f, cr, cg, cb);
                     break;
             }
 
+            _primitiveAlpha = 1f;
             GlNative.glPopMatrix();
         }
 
-        private void DrawProjectiles3D(PlaytestRtsSystem rts, float alpha)
+        private void DrawProjectiles3D(PlaytestRtsSystem rts, float alpha, bool fogActive, int viewerId)
         {
             var projs = rts.Projectiles;
             if (projs.Count == 0) return;
@@ -1534,6 +2194,7 @@ namespace LockstepKit.Playtest.Rendering
             for (int i = 0; i < projs.Count; i++)
             {
                 var p = projs[i];
+                if (fogActive && p.OwnerId != viewerId && !rts.FogOfWar.IsVisibleAtMm(viewerId, p.Xmm, p.Ymm)) continue;
                 float x = Lerp(p.PrevXmm, p.Xmm, alpha) / 1000f;
                 float z = Lerp(p.PrevYmm, p.Ymm, alpha) / 1000f;
                 float y = (terrain != null ? terrain.GetVisualHeightM(x, z) : 0f) + (p.AirOnly ? 4.4f : (p.Kind == ProjectileKind.Yamato || p.Kind == ProjectileKind.GuardianAcid || p.Kind == ProjectileKind.BounceGlaive ? 3.2f : 1.35f));
@@ -1546,6 +2207,8 @@ namespace LockstepKit.Playtest.Rendering
                     case ProjectileKind.Missile:      r = 1.0f; g = 0.42f; b = 0.20f; sz = 0.38f; break;
                     case ProjectileKind.GuardianAcid: r = 0.45f; g = 0.98f; b = 0.25f; sz = 0.55f; break;
                     case ProjectileKind.BounceGlaive: r = 0.88f; g = 0.38f; b = 1.0f; sz = 0.48f; break;
+                    case ProjectileKind.HaloRocket:   r = 1.0f; g = 0.62f; b = 0.16f; sz = 0.46f; break;
+                    case ProjectileKind.AcidSpore:    r = 0.68f; g = 0.28f; b = 0.98f; sz = 0.56f; break;
                 }
                 GlNative.glPushMatrix();
                 GlNative.glTranslatef(x, y, z);
@@ -1554,7 +2217,7 @@ namespace LockstepKit.Playtest.Rendering
             }
         }
 
-        private void DrawSpellZones3D(PlaytestRtsSystem rts)
+        private void DrawSpellZones3D(PlaytestRtsSystem rts, bool fogActive, int viewerId)
         {
             var zones = rts.SpellZones;
             if (zones.Count == 0) return;
@@ -1564,6 +2227,7 @@ namespace LockstepKit.Playtest.Rendering
             for (int i = 0; i < zones.Count; i++)
             {
                 var sz = zones[i];
+                if (fogActive && sz.OwnerId != viewerId && !rts.FogOfWar.IsVisibleAtMm(viewerId, sz.Xmm, sz.Ymm)) continue;
                 float x = sz.Xmm / 1000f, z = sz.Ymm / 1000f;
                 float gy = (terrain != null ? terrain.GetVisualHeightM(x, z) : 0f) + 0.15f;
                 float rad = sz.RadiusMm / 1000f;
@@ -1572,6 +2236,22 @@ namespace LockstepKit.Playtest.Rendering
                     DrawFilledDisc(x, gy, z, rad, 0.20f, 0.82f, 1.0f, 0.24f + pulse * 0.4f);
                     DrawRing(x, gy + 0.1f, z, rad, 2.5f, 0.45f, 0.96f, 1.0f, 0.92f);
                     DrawRing(x, gy + 2.4f, z, rad * (0.65f + pulse), 2.0f, 0.72f, 0.98f, 1.0f, 0.85f);
+                }
+                else if (sz.Kind == SpellZoneKind.NuclearStrike)
+                {
+                    // 핵미사일 조준 레이저 점 + 수축 카운트다운 경고 링!
+                    float prog = Clamp((float)sz.TicksLeft / StarCraftSpecs.NukeCountdownTicks, 0f, 1f);
+                    DrawFilledDisc(x, gy, z, rad, 1.0f, 0.16f, 0.12f, 0.14f + Math.Abs(pulse) * 0.5f);
+                    DrawRing(x, gy + 0.12f, z, rad, 2.8f, 1.0f, 0.22f, 0.16f, 0.94f);
+                    DrawRing(x, gy + 0.18f, z, Math.Max(0.6f, rad * prog), 3.0f, 1.0f, 0.82f, 0.20f, 0.96f);
+                    DrawFilledDisc(x, gy + 0.22f, z, 0.75f + pulse, 1.0f, 0.12f, 0.10f, 0.98f);
+                    GlNative.glLineWidth(2.6f);
+                    GlNative.glBegin(GlNative.GL_LINES);
+                    GlNative.glColor4f(1.0f, 0.20f, 0.14f, 0.95f);
+                    GlNative.glVertex3f(x, gy + 0.2f, z);
+                    GlNative.glColor4f(1.0f, 0.75f, 0.25f, 0.25f);
+                    GlNative.glVertex3f(x, gy + 28f * prog + 2f, z);
+                    GlNative.glEnd();
                 }
                 else
                 {
@@ -1738,7 +2418,7 @@ namespace LockstepKit.Playtest.Rendering
             DrawRing(gx, gy, gz, 2.2f, 2.6f, 1.0f, 0.85f, 0.20f, 0.95f);
         }
 
-        private void DrawWorkEffects3D(PlaytestRtsSystem rts)
+        private void DrawWorkEffects3D(PlaytestRtsSystem rts, bool fogActive, int viewerId)
         {
             if (rts.RecentWorkEffects.Count == 0) return;
             var terrain = rts.Terrain;
@@ -1747,6 +2427,7 @@ namespace LockstepKit.Playtest.Rendering
             for (int i = 0; i < rts.RecentWorkEffects.Count; i++)
             {
                 var fx = rts.RecentWorkEffects[i];
+                if (fogActive && !rts.FogOfWar.IsVisibleAtMm(viewerId, fx.ToXmm, fx.ToYmm)) continue;
                 float sx = fx.FromXmm / 1000f, sz = fx.FromYmm / 1000f;
                 float tx = fx.ToXmm / 1000f, tz = fx.ToYmm / 1000f;
                 float sy = terrain.GetVisualHeightM(sx, sz) + 0.85f;
@@ -1801,7 +2482,7 @@ namespace LockstepKit.Playtest.Rendering
             DrawWireBox(x, gy + h * 0.5f, z, r * 2.0f, h, r * 2.0f, cr, cg, cb, 0.95f);
         }
 
-        private void DrawAttackBeams3D(PlaytestRtsSystem rts)
+        private void DrawAttackBeams3D(PlaytestRtsSystem rts, bool fogActive, int viewerId)
         {
             if (rts.RecentEffects.Count == 0) return;
             var terrain = rts.Terrain;
@@ -1811,6 +2492,9 @@ namespace LockstepKit.Playtest.Rendering
             {
                 var fx = rts.RecentEffects[i];
                 if (fx.FromXmm == fx.ToXmm && fx.FromYmm == fx.ToYmm) continue;
+                if (fogActive && fx.OwnerId != viewerId &&
+                    !rts.FogOfWar.IsVisibleAtMm(viewerId, fx.ToXmm, fx.ToYmm) &&
+                    !rts.FogOfWar.IsVisibleAtMm(viewerId, fx.FromXmm, fx.FromYmm)) continue;
                 float sx = fx.FromXmm / 1000f, sz = fx.FromYmm / 1000f;
                 float tx = fx.ToXmm / 1000f, tz = fx.ToYmm / 1000f;
                 float sy = terrain.GetVisualHeightM(sx, sz) + (fx.FromAir ? 4.5f : 1.40f);
@@ -1837,6 +2521,7 @@ namespace LockstepKit.Playtest.Rendering
             {
                 var fx = rts.RecentEffects[i];
                 if (fx.RadiusMm <= 0) continue;
+                if (fogActive && fx.OwnerId != viewerId && !rts.FogOfWar.IsVisibleAtMm(viewerId, fx.ToXmm, fx.ToYmm)) continue;
                 float tx = fx.ToXmm / 1000f, tz = fx.ToYmm / 1000f;
                 float ty = terrain.GetVisualHeightM(tx, tz) + (fx.ToAir ? 4.4f : 0.22f);
                 float rad = fx.RadiusMm / 1000f;
@@ -1861,12 +2546,13 @@ namespace LockstepKit.Playtest.Rendering
             }
         }
 
-        private void DrawHealthBars2D(PlaytestRtsSystem rts, float alpha, HashSet<int> selectedIds)
+        private void DrawHealthBars2D(PlaytestRtsSystem rts, float alpha, HashSet<int> selectedIds, bool fogActive, int viewerId)
         {
             var terrain = rts.Terrain;
             for (int i = 0; i < rts.Units.Count; i++)
             {
                 var u = rts.Units[i];
+                if (fogActive && u.OwnerId != viewerId && (!rts.FogOfWar.IsVisibleAtMm(viewerId, u.Xmm, u.Ymm) || !rts.IsUnitDetectedBy(u, viewerId))) continue;
                 bool selected = selectedIds != null && selectedIds.Contains(u.Id);
                 bool isBldg = PlaytestRtsSystem.IsBuilding(u.Kind);
                 bool isGathering = u.Kind == UnitKind.Worker && u.Order == UnitOrder.Gather && u.GatherWorkTicks > 0 && u.GatherTotalTicks > 0;
@@ -2040,6 +2726,8 @@ namespace LockstepKit.Playtest.Rendering
             GlNative.glEnd();
         }
 
+        private static float _primitiveAlpha = 1f;
+
         private static void DrawBox(float cx, float cy, float cz, float sx, float sy, float sz, float r, float g, float b)
         {
             float hx = sx * 0.5f, hy = sy * 0.5f, hz = sz * 0.5f;
@@ -2047,7 +2735,7 @@ namespace LockstepKit.Playtest.Rendering
             float y0 = cy - hy, y1 = cy + hy;
             float z0 = cz - hz, z1 = cz + hz;
 
-            GlNative.glColor3f(r, g, b);
+            GlNative.glColor4f(r, g, b, _primitiveAlpha);
             GlNative.glBegin(GlNative.GL_QUADS);
             // 상면
             GlNative.glNormal3f(0, 1, 0);
@@ -2071,7 +2759,7 @@ namespace LockstepKit.Playtest.Rendering
         {
             float h = baseSize * 0.5f;
             float y1 = y0 + height;
-            GlNative.glColor3f(r, g, b);
+            GlNative.glColor4f(r, g, b, _primitiveAlpha);
             GlNative.glBegin(GlNative.GL_TRIANGLES);
             GlNative.glNormal3f(0, 0.5f, 0.86f);
             GlNative.glVertex3f(cx, y1, cz); GlNative.glVertex3f(cx - h, y0, cz + h); GlNative.glVertex3f(cx + h, y0, cz + h);
@@ -2086,7 +2774,7 @@ namespace LockstepKit.Playtest.Rendering
 
         private static void DrawOctahedron(float s, float r, float g, float b)
         {
-            GlNative.glColor3f(r, g, b);
+            GlNative.glColor4f(r, g, b, _primitiveAlpha);
             GlNative.glBegin(GlNative.GL_TRIANGLES);
             // 상단 4면
             GlNative.glNormal3f(0.5f, 0.7f, 0.5f); GlNative.glVertex3f(0, s, 0); GlNative.glVertex3f(0, 0, s); GlNative.glVertex3f(s, 0, 0);

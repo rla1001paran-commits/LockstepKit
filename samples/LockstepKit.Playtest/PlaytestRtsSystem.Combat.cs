@@ -36,9 +36,21 @@ namespace LockstepKit.Playtest
                     else if (u.Shield < u.MaxShield && (tick & 1) == 0) u.Shield++;
                 }
 
-                // 에너지 자동 회복 (마법 유닛·메딕·배틀크루저)
-                if (u.MaxEnergy > 0 && u.Energy < u.MaxEnergy && u.Hp > 0)
+                // 액티브 클로킹 에너지 소모 (레이스·고스트) & 에너지 자동 회복
+                if (u.RevealTicksLeft > 0) u.RevealTicksLeft--;
+                if (u.IsCloaked && u.Hp > 0)
+                {
+                    u.Energy -= StarCraftSpecs.CloakDrainPerTick;
+                    if (u.Energy <= 0)
+                    {
+                        u.Energy = 0;
+                        u.IsCloaked = false;
+                    }
+                }
+                else if (u.MaxEnergy > 0 && u.Energy < u.MaxEnergy && u.Hp > 0)
+                {
                     u.Energy = Math.Min(u.MaxEnergy, u.Energy + 1);
+                }
 
                 // 저그 생체 자연 체력 재생 (+1 HP / 20틱)
                 if (u.Hp > 0 && u.Hp < u.MaxHp && !u.IsUnderConstruction && GetPlayerRace(u.OwnerId) == RaceKind.Zerg)
@@ -55,8 +67,46 @@ namespace LockstepKit.Playtest
                 if (u.PlagueTicksLeft > 0 && u.Hp > 0)
                 {
                     u.PlagueTicksLeft--;
-                    if (u.PlagueTicksLeft % 10 == 0 && u.Hp > 1)
+                    if (u.PlagueTicksLeft % 10 == 0 && u.Hp > 1 && u.StasisTicksLeft <= 0)
                         u.Hp = Math.Max(1, u.Hp - 10);
+                }
+
+                // 신규 상태이상 타이머 (매트릭스 · 이레디에이트 · 락다운/마엘스트롬 · 스테이시스 · 인스네어 · 애시드스포어 · 소환수 수명)
+                if (u.MatrixTicksLeft > 0)
+                {
+                    u.MatrixTicksLeft--;
+                    if (u.MatrixTicksLeft == 0) u.MatrixHp = 0;
+                }
+                if (u.LockdownTicksLeft > 0) u.LockdownTicksLeft--;
+                if (u.StasisTicksLeft > 0) u.StasisTicksLeft--;
+                if (u.EnsnareTicksLeft > 0) u.EnsnareTicksLeft--;
+                if (u.AcidSporeTicksLeft > 0)
+                {
+                    u.AcidSporeTicksLeft--;
+                    if (u.AcidSporeTicksLeft == 0) u.AcidSpores = 0;
+                }
+                if (u.IrradiateTicksLeft > 0 && u.Hp > 0)
+                {
+                    u.IrradiateTicksLeft--;
+                    if (u.IrradiateTicksLeft % 10 == 0)
+                    {
+                        long ir2 = (long)StarCraftSpecs.IrradiateRadiusMm * StarCraftSpecs.IrradiateRadiusMm;
+                        for (int j = 0; j < _units.Count; j++)
+                        {
+                            var b = _units[j];
+                            if (b.Hp <= 0 || IsBuilding(b.Kind) || b.StasisTicksLeft > 0) continue;
+                            bool isBio = b.Kind == UnitKind.Worker || (StarCraftSpecs.HasCombatSpec(b.Kind) && StarCraftSpecs.GetSpec(b.Kind).IsBio);
+                            if (!isBio) continue;
+                            long bdx = b.Xmm - u.Xmm, bdy = b.Ymm - u.Ymm;
+                            if (bdx * bdx + bdy * bdy <= ir2)
+                                ApplyStarCraftDamage(b, 12, DamageType.Spell);
+                        }
+                    }
+                }
+                if (u.LifeTicksLeft > 0 && u.Hp > 0)
+                {
+                    u.LifeTicksLeft--;
+                    if (u.LifeTicksLeft == 0) u.Hp = 0;
                 }
 
                 if (!u.IsFlying)
@@ -113,10 +163,39 @@ namespace LockstepKit.Playtest
                     PlantSpiderMine(u);
                     anySpecialUsed = true;
                 }
-                // 5) 하이템플러 / 디파일러 / 배틀크루저: 즉시 시전 시도!
+                // 4.5) 레이스: 클로킹 토글!
+                else if (u.Kind == UnitKind.Wraith)
+                {
+                    if (u.IsCloaked)
+                    {
+                        u.IsCloaked = false;
+                        anySpecialUsed = true;
+                    }
+                    else if (u.Energy >= StarCraftSpecs.CloakActivateEnergy)
+                    {
+                        u.Energy -= StarCraftSpecs.CloakActivateEnergy;
+                        u.IsCloaked = true;
+                        anySpecialUsed = true;
+                    }
+                }
+                // 5) 마법 유닛 즉시 시전 시도 (고스트는 미시전 시 클로킹 토글!)
                 else if (TryAutoCastSpell(u, tick))
                 {
                     anySpecialUsed = true;
+                }
+                else if (u.Kind == UnitKind.Ghost)
+                {
+                    if (u.IsCloaked)
+                    {
+                        u.IsCloaked = false;
+                        anySpecialUsed = true;
+                    }
+                    else if (u.Energy >= StarCraftSpecs.CloakActivateEnergy)
+                    {
+                        u.Energy -= StarCraftSpecs.CloakActivateEnergy;
+                        u.IsCloaked = true;
+                        anySpecialUsed = true;
+                    }
                 }
             }
 
@@ -153,14 +232,16 @@ namespace LockstepKit.Playtest
             vulture.MinesLeft--;
             vulture.MinePlaceCooldown = 45;
             var mine = SpawnUnit(vulture.OwnerId, UnitKind.SpiderMine, vulture.Xmm, vulture.Ymm, false, false);
+            mine.IsBurrowed = true; // 매설 상태는 은폐! (추격 시작 시 지면 부상)
             mine.Order = UnitOrder.HoldPosition;
         }
 
         private void UpdateSpiderMine(UnitState mine, int tick)
         {
-            // 적 지상 유닛이 감지 반경 내에 들어오면 추격 후 자폭 스플래시!
+            // 적 지상 유닛이 감지 반경 내에 들어오면 지면 부상(은폐 해제) 후 추격 자폭 스플래시!
             UnitState target = FindNearestGroundEnemyForMine(mine, StarCraftSpecs.SpiderMineTriggerMm);
             if (target == null) return;
+            mine.IsBurrowed = false;
 
             long dx = target.Xmm - mine.Xmm, dy = target.Ymm - mine.Ymm;
             long detR = mine.RadiusMm + target.RadiusMm + 1_100;
@@ -318,6 +399,13 @@ namespace LockstepKit.Playtest
                 if (!u.IsBurrowed && d2 <= 11_800L * 11_800L)
                     u.MorphTicksLeft = StarCraftSpecs.MorphDurationTicks;
             }
+            // 레이스·고스트: 교전 돌입 시 에너지 충분하면 자동 클로킹!
+            else if (StarCraftSpecs.CanActiveCloak(u.Kind) && !u.IsCloaked && u.RevealTicksLeft <= 0
+                && u.Energy >= StarCraftSpecs.CloakActivateEnergy + 150 && d2 <= 13_500L * 13_500L)
+            {
+                u.Energy -= StarCraftSpecs.CloakActivateEnergy;
+                u.IsCloaked = true;
+            }
         }
 
         private bool TryAutoCastSpell(UnitState u, int tick)
@@ -368,7 +456,11 @@ namespace LockstepKit.Playtest
                         var e = _units[i];
                         if (e.Hp <= 0 || !IsEnemy(u.OwnerId, e.OwnerId)) continue;
                         long dx = e.Xmm - tgt.Xmm, dy = e.Ymm - tgt.Ymm;
-                        if (dx * dx + dy * dy <= r2) e.PlagueTicksLeft = StarCraftSpecs.PlagueDurationTicks;
+                        if (dx * dx + dy * dy <= r2)
+                        {
+                            e.PlagueTicksLeft = StarCraftSpecs.PlagueDurationTicks;
+                            e.RevealTicksLeft = Math.Max(e.RevealTicksLeft, StarCraftSpecs.PlagueDurationTicks);
+                        }
                     }
                     return true;
                 }
@@ -382,7 +474,7 @@ namespace LockstepKit.Playtest
                 for (int i = 0; i < _units.Count; i++)
                 {
                     var e = _units[i];
-                    if (e.Hp <= 0 || !IsEnemy(u.OwnerId, e.OwnerId)) continue;
+                    if (e.Hp <= 0 || !IsEnemy(u.OwnerId, e.OwnerId) || e.StasisTicksLeft > 0 || !IsUnitDetectedBy(e, u.OwnerId)) continue;
                     long dx = e.Xmm - u.Xmm, dy = e.Ymm - u.Ymm;
                     if (dx * dx + dy * dy > maxD2) continue;
                     int effHp = e.Hp + e.Shield;
@@ -395,6 +487,398 @@ namespace LockstepKit.Playtest
                     TurnTowards(u, best.Xmm - u.Xmm, best.Ymm - u.Ymm);
                     SpawnProjectile(u, best, StarCraftSpecs.YamatoDamage, DamageType.Spell, ProjectileKind.Yamato, 0, 1_150, false, false, 0);
                     return true;
+                }
+            }
+            // 4) 고스트: 핵미사일 (에너지 175 · 밀집/건물) & 락다운 (에너지 100 · 적 기계 정지)
+            else if (u.Kind == UnitKind.Ghost)
+            {
+                if (u.Energy >= StarCraftSpecs.NukeEnergyCost)
+                {
+                    UnitState nukeTgt = FindSpellClusterTarget(u, 16_500, 7_500, requireNotPlagued: false);
+                    if (nukeTgt == null)
+                    {
+                        var eb = FindNearestEnemyBase(u.OwnerId, u.Xmm, u.Ymm);
+                        if (eb != null)
+                        {
+                            long dx = eb.Xmm - u.Xmm, dy = eb.Ymm - u.Ymm;
+                            if (dx * dx + dy * dy <= 16_500L * 16_500L) nukeTgt = eb;
+                        }
+                    }
+                    if (nukeTgt != null)
+                    {
+                        u.Energy -= StarCraftSpecs.NukeEnergyCost;
+                        TurnTowards(u, nukeTgt.Xmm - u.Xmm, nukeTgt.Ymm - u.Ymm);
+                        _spellZones.Add(new SpellZoneState
+                        {
+                            Id = _nextSpellZoneId++, OwnerId = u.OwnerId, Kind = SpellZoneKind.NuclearStrike,
+                            Xmm = nukeTgt.Xmm, Ymm = nukeTgt.Ymm, RadiusMm = StarCraftSpecs.NukeRadiusMm,
+                            TicksLeft = StarCraftSpecs.NukeCountdownTicks, PulseCooldown = 0, DamagePerPulse = StarCraftSpecs.NukeDamage,
+                        });
+                        _recentEffects.Add(new AttackEffect
+                        {
+                            FromXmm = u.Xmm, FromYmm = u.Ymm, ToXmm = nukeTgt.Xmm, ToYmm = nukeTgt.Ymm,
+                            OwnerId = u.OwnerId, SpawnTick = tick, EffectStyle = 5, RadiusMm = 3_500,
+                        });
+                        return true;
+                    }
+                }
+                if (u.Energy >= StarCraftSpecs.LockdownEnergyCost)
+                {
+                    UnitState bestMech = null; int bestScore = 0;
+                    const long r2 = 15_000L * 15_000L;
+                    for (int i = 0; i < _units.Count; i++)
+                    {
+                        var e = _units[i];
+                        if (e.Hp <= 0 || !IsEnemy(u.OwnerId, e.OwnerId) || IsBuilding(e.Kind) || e.LockdownTicksLeft > 15 || e.StasisTicksLeft > 0 || !IsUnitDetectedBy(e, u.OwnerId)) continue;
+                        if (!StarCraftSpecs.HasCombatSpec(e.Kind) || StarCraftSpecs.GetSpec(e.Kind).IsBio) continue;
+                        long dx = e.Xmm - u.Xmm, dy = e.Ymm - u.Ymm;
+                        if (dx * dx + dy * dy > r2) continue;
+                        int sc = e.MaxHp + e.MaxShield;
+                        if (sc > bestScore || (sc == bestScore && bestMech != null && e.Id < bestMech.Id)) { bestScore = sc; bestMech = e; }
+                    }
+                    if (bestMech != null)
+                    {
+                        u.Energy -= StarCraftSpecs.LockdownEnergyCost;
+                        TurnTowards(u, bestMech.Xmm - u.Xmm, bestMech.Ymm - u.Ymm);
+                        bestMech.LockdownTicksLeft = StarCraftSpecs.LockdownDurationTicks;
+                        _recentEffects.Add(new AttackEffect
+                        {
+                            FromXmm = u.Xmm, FromYmm = u.Ymm, ToXmm = bestMech.Xmm, ToYmm = bestMech.Ymm,
+                            OwnerId = u.OwnerId, SpawnTick = tick, EffectStyle = 5, ToAir = bestMech.IsFlying,
+                        });
+                        return true;
+                    }
+                }
+            }
+            // 5) 사이언스 베슬: EMP (쉴드/에너지 제거) · 이레디에이트 (생체 방사능) · 디펜시브 매트릭스 (아군 250 보호막)
+            else if (u.Kind == UnitKind.ScienceVessel)
+            {
+                if (u.Energy >= StarCraftSpecs.EmpEnergyCost)
+                {
+                    UnitState empTgt = null; int bestVal = 90;
+                    const long r2 = 15_500L * 15_500L;
+                    for (int i = 0; i < _units.Count; i++)
+                    {
+                        var e = _units[i];
+                        if (e.Hp <= 0 || !IsEnemy(u.OwnerId, e.OwnerId) || e.StasisTicksLeft > 0 || !IsUnitDetectedBy(e, u.OwnerId)) continue;
+                        int val = e.Shield + e.Energy / 10;
+                        if (val < bestVal) continue;
+                        long dx = e.Xmm - u.Xmm, dy = e.Ymm - u.Ymm;
+                        if (dx * dx + dy * dy > r2) continue;
+                        bestVal = val; empTgt = e;
+                    }
+                    if (empTgt != null)
+                    {
+                        u.Energy -= StarCraftSpecs.EmpEnergyCost;
+                        TurnTowards(u, empTgt.Xmm - u.Xmm, empTgt.Ymm - u.Ymm);
+                        long er2 = (long)StarCraftSpecs.EmpRadiusMm * StarCraftSpecs.EmpRadiusMm;
+                        for (int i = 0; i < _units.Count; i++)
+                        {
+                            var e = _units[i];
+                            if (e.Hp <= 0 || !IsEnemy(u.OwnerId, e.OwnerId) || e.StasisTicksLeft > 0) continue;
+                            long dx = e.Xmm - empTgt.Xmm, dy = e.Ymm - empTgt.Ymm;
+                            if (dx * dx + dy * dy <= er2)
+                            {
+                                e.Shield = 0; e.Energy = 0; e.ShieldRegenDelayTicks = 140;
+                                e.IsCloaked = false;
+                                e.RevealTicksLeft = Math.Max(e.RevealTicksLeft, StarCraftSpecs.EmpRevealDurationTicks);
+                            }
+                        }
+                        _recentEffects.Add(new AttackEffect
+                        {
+                            FromXmm = u.Xmm, FromYmm = u.Ymm, ToXmm = empTgt.Xmm, ToYmm = empTgt.Ymm,
+                            OwnerId = u.OwnerId, SpawnTick = tick, EffectStyle = 5, RadiusMm = StarCraftSpecs.EmpRadiusMm,
+                            FromAir = true, ToAir = empTgt.IsFlying, HitSurface = 3, DmgType = DamageType.Spell,
+                        });
+                        return true;
+                    }
+                }
+                if (u.Energy >= StarCraftSpecs.IrradiateEnergyCost)
+                {
+                    UnitState bioTgt = null; int bestHp = 35;
+                    const long r2 = 15_000L * 15_000L;
+                    for (int i = 0; i < _units.Count; i++)
+                    {
+                        var e = _units[i];
+                        if (e.Hp <= 0 || !IsEnemy(u.OwnerId, e.OwnerId) || IsBuilding(e.Kind) || e.IrradiateTicksLeft > 20 || e.StasisTicksLeft > 0 || !IsUnitDetectedBy(e, u.OwnerId)) continue;
+                        if (!StarCraftSpecs.HasCombatSpec(e.Kind) || !StarCraftSpecs.GetSpec(e.Kind).IsBio) continue;
+                        long dx = e.Xmm - u.Xmm, dy = e.Ymm - u.Ymm;
+                        if (dx * dx + dy * dy > r2) continue;
+                        if (e.Hp > bestHp || (e.Hp == bestHp && bioTgt != null && e.Id < bioTgt.Id)) { bestHp = e.Hp; bioTgt = e; }
+                    }
+                    if (bioTgt != null)
+                    {
+                        u.Energy -= StarCraftSpecs.IrradiateEnergyCost;
+                        TurnTowards(u, bioTgt.Xmm - u.Xmm, bioTgt.Ymm - u.Ymm);
+                        bioTgt.IrradiateTicksLeft = StarCraftSpecs.IrradiateDurationTicks;
+                        bioTgt.RevealTicksLeft = Math.Max(bioTgt.RevealTicksLeft, StarCraftSpecs.IrradiateDurationTicks);
+                        _recentEffects.Add(new AttackEffect
+                        {
+                            FromXmm = u.Xmm, FromYmm = u.Ymm, ToXmm = bioTgt.Xmm, ToYmm = bioTgt.Ymm,
+                            OwnerId = u.OwnerId, SpawnTick = tick, EffectStyle = 2, FromAir = true, ToAir = bioTgt.IsFlying,
+                        });
+                        return true;
+                    }
+                }
+                if (u.Energy >= StarCraftSpecs.MatrixEnergyCost)
+                {
+                    UnitState ally = null; int bestScore = 0;
+                    const long r2 = 15_000L * 15_000L;
+                    for (int i = 0; i < _units.Count; i++)
+                    {
+                        var a = _units[i];
+                        if (a.Id == u.Id || a.OwnerId != u.OwnerId || a.Hp <= 0 || !IsCombatUnit(a.Kind) || a.MatrixHp > 0) continue;
+                        if (a.Hp >= a.MaxHp * 90 / 100) continue;
+                        long dx = a.Xmm - u.Xmm, dy = a.Ymm - u.Ymm;
+                        if (dx * dx + dy * dy > r2) continue;
+                        int sc = a.MaxHp + (a.MaxHp - a.Hp) * 2;
+                        if (sc > bestScore || (sc == bestScore && ally != null && a.Id < ally.Id)) { bestScore = sc; ally = a; }
+                    }
+                    if (ally != null)
+                    {
+                        u.Energy -= StarCraftSpecs.MatrixEnergyCost;
+                        ally.MatrixHp = StarCraftSpecs.MatrixShieldHp;
+                        ally.MatrixTicksLeft = StarCraftSpecs.MatrixDurationTicks;
+                        _recentEffects.Add(new AttackEffect
+                        {
+                            FromXmm = u.Xmm, FromYmm = u.Ymm, ToXmm = ally.Xmm, ToYmm = ally.Ymm,
+                            OwnerId = u.OwnerId, SpawnTick = tick, EffectStyle = 2, FromAir = true, ToAir = ally.IsFlying,
+                        });
+                        return true;
+                    }
+                }
+            }
+            // 6) 다크 아콘: 마인드 컨트롤 (적 고급 유닛 탈취) · 피드백 (에너지 폭파) · 마엘스트롬 (생체 광역 마비)
+            else if (u.Kind == UnitKind.DarkArchon)
+            {
+                if (u.Energy >= StarCraftSpecs.MindControlEnergyCost && CountUnits(u.OwnerId) < MaxUnitsPerPlayer)
+                {
+                    UnitState mcTgt = null; int bestVal = 140;
+                    const long r2 = 14_000L * 14_000L;
+                    for (int i = 0; i < _units.Count; i++)
+                    {
+                        var e = _units[i];
+                        if (e.Hp <= 0 || !IsEnemy(u.OwnerId, e.OwnerId) || !IsCombatUnit(e.Kind) || e.StasisTicksLeft > 0 || !IsUnitDetectedBy(e, u.OwnerId)) continue;
+                        int val = e.MaxHp + e.MaxShield;
+                        if (val < bestVal) continue;
+                        long dx = e.Xmm - u.Xmm, dy = e.Ymm - u.Ymm;
+                        if (dx * dx + dy * dy > r2) continue;
+                        if (val > bestVal || (val == bestVal && mcTgt != null && e.Id < mcTgt.Id)) { bestVal = val; mcTgt = e; }
+                    }
+                    if (mcTgt != null)
+                    {
+                        u.Energy -= StarCraftSpecs.MindControlEnergyCost;
+                        u.Shield = 0; // 스타 원작 마인드 컨트롤 쉴드 0 소모!
+                        u.ShieldRegenDelayTicks = 140;
+                        TurnTowards(u, mcTgt.Xmm - u.Xmm, mcTgt.Ymm - u.Ymm);
+                        mcTgt.OwnerId = u.OwnerId;
+                        mcTgt.Order = UnitOrder.Idle;
+                        mcTgt.TargetUnitId = -1;
+                        mcTgt.Path.Clear();
+                        _recentEffects.Add(new AttackEffect
+                        {
+                            FromXmm = u.Xmm, FromYmm = u.Ymm, ToXmm = mcTgt.Xmm, ToYmm = mcTgt.Ymm,
+                            OwnerId = u.OwnerId, SpawnTick = tick, EffectStyle = 5, RadiusMm = 2_400, ToAir = mcTgt.IsFlying,
+                        });
+                        return true;
+                    }
+                }
+                if (u.Energy >= StarCraftSpecs.FeedbackEnergyCost)
+                {
+                    UnitState fbTgt = null; int bestEn = 400;
+                    const long r2 = 15_000L * 15_000L;
+                    for (int i = 0; i < _units.Count; i++)
+                    {
+                        var e = _units[i];
+                        if (e.Hp <= 0 || !IsEnemy(u.OwnerId, e.OwnerId) || e.Energy < bestEn || e.StasisTicksLeft > 0 || !IsUnitDetectedBy(e, u.OwnerId)) continue;
+                        long dx = e.Xmm - u.Xmm, dy = e.Ymm - u.Ymm;
+                        if (dx * dx + dy * dy > r2) continue;
+                        bestEn = e.Energy; fbTgt = e;
+                    }
+                    if (fbTgt != null)
+                    {
+                        u.Energy -= StarCraftSpecs.FeedbackEnergyCost;
+                        TurnTowards(u, fbTgt.Xmm - u.Xmm, fbTgt.Ymm - u.Ymm);
+                        int dmg = Math.Max(10, fbTgt.Energy / 10);
+                        fbTgt.Energy = 0;
+                        ApplyStarCraftDamage(fbTgt, dmg, DamageType.Spell);
+                        _recentEffects.Add(new AttackEffect
+                        {
+                            FromXmm = u.Xmm, FromYmm = u.Ymm, ToXmm = fbTgt.Xmm, ToYmm = fbTgt.Ymm,
+                            OwnerId = u.OwnerId, SpawnTick = tick, EffectStyle = 5, ToAir = fbTgt.IsFlying, DmgType = DamageType.Spell,
+                        });
+                        return true;
+                    }
+                }
+                if (u.Energy >= StarCraftSpecs.MaelstromEnergyCost)
+                {
+                    var tgt = FindSpellClusterTarget(u, 14_500, StarCraftSpecs.MaelstromRadiusMm, requireNotPlagued: false);
+                    if (tgt != null)
+                    {
+                        long mr2 = (long)StarCraftSpecs.MaelstromRadiusMm * StarCraftSpecs.MaelstromRadiusMm;
+                        int hitBio = 0;
+                        for (int i = 0; i < _units.Count; i++)
+                        {
+                            var e = _units[i];
+                            if (e.Hp <= 0 || !IsEnemy(u.OwnerId, e.OwnerId) || IsBuilding(e.Kind) || e.StasisTicksLeft > 0) continue;
+                            if (!StarCraftSpecs.HasCombatSpec(e.Kind) || !StarCraftSpecs.GetSpec(e.Kind).IsBio) continue;
+                            long dx = e.Xmm - tgt.Xmm, dy = e.Ymm - tgt.Ymm;
+                            if (dx * dx + dy * dy <= mr2) { e.LockdownTicksLeft = StarCraftSpecs.MaelstromDurationTicks; hitBio++; }
+                        }
+                        if (hitBio > 0)
+                        {
+                            u.Energy -= StarCraftSpecs.MaelstromEnergyCost;
+                            TurnTowards(u, tgt.Xmm - u.Xmm, tgt.Ymm - u.Ymm);
+                            _recentEffects.Add(new AttackEffect
+                            {
+                                FromXmm = u.Xmm, FromYmm = u.Ymm, ToXmm = tgt.Xmm, ToYmm = tgt.Ymm,
+                                OwnerId = u.OwnerId, SpawnTick = tick, EffectStyle = 5, RadiusMm = StarCraftSpecs.MaelstromRadiusMm,
+                            });
+                            return true;
+                        }
+                    }
+                }
+            }
+            // 7) 아비터: 스테이시스 필드 (8초 무적 동결) & 리콜 (아군 최대 8기 소환)
+            else if (u.Kind == UnitKind.Arbiter)
+            {
+                if (u.Energy >= StarCraftSpecs.StasisEnergyCost)
+                {
+                    var tgt = FindSpellClusterTarget(u, 15_000, StarCraftSpecs.StasisRadiusMm, requireNotPlagued: false);
+                    if (tgt != null)
+                    {
+                        long sr2 = (long)StarCraftSpecs.StasisRadiusMm * StarCraftSpecs.StasisRadiusMm;
+                        int frozen = 0;
+                        for (int i = 0; i < _units.Count; i++)
+                        {
+                            var e = _units[i];
+                            if (e.Hp <= 0 || !IsEnemy(u.OwnerId, e.OwnerId) || IsBuilding(e.Kind) || e.StasisTicksLeft > 0) continue;
+                            long dx = e.Xmm - tgt.Xmm, dy = e.Ymm - tgt.Ymm;
+                            if (dx * dx + dy * dy <= sr2) { e.StasisTicksLeft = StarCraftSpecs.StasisDurationTicks; frozen++; }
+                        }
+                        if (frozen > 0)
+                        {
+                            u.Energy -= StarCraftSpecs.StasisEnergyCost;
+                            TurnTowards(u, tgt.Xmm - u.Xmm, tgt.Ymm - u.Ymm);
+                            _recentEffects.Add(new AttackEffect
+                            {
+                                FromXmm = u.Xmm, FromYmm = u.Ymm, ToXmm = tgt.Xmm, ToYmm = tgt.Ymm,
+                                OwnerId = u.OwnerId, SpawnTick = tick, EffectStyle = 5, RadiusMm = StarCraftSpecs.StasisRadiusMm,
+                                FromAir = true, ToAir = tgt.IsFlying, HitSurface = 3,
+                            });
+                            return true;
+                        }
+                    }
+                }
+                if (u.Energy >= StarCraftSpecs.RecallEnergyCost)
+                {
+                    // 적 기지/교전 근처에 있을 때 멀리 있는 아군 전투 유닛 최대 8기를 아비터 위치로 순간이동 리콜!
+                    var nearEnemy = FindNearestAttackableEnemy(u, 22_000);
+                    if (nearEnemy != null)
+                    {
+                        int recalled = 0;
+                        const long farD2 = 30_000L * 30_000L;
+                        for (int i = 0; i < _units.Count && recalled < 8; i++)
+                        {
+                            var a = _units[i];
+                            if (a.Id == u.Id || a.OwnerId != u.OwnerId || a.Hp <= 0 || !IsCombatUnit(a.Kind) || a.StasisTicksLeft > 0) continue;
+                            long dx = a.Xmm - u.Xmm, dy = a.Ymm - u.Ymm;
+                            if (dx * dx + dy * dy < farD2) continue;
+                            int ox = ((recalled % 3) - 1) * 1_600;
+                            int oy = ((recalled / 3) - 1) * 1_600;
+                            int rx = Clamp(u.Xmm + ox, 3_000, MapWidthMm - 3_000);
+                            int ry = Clamp(u.Ymm + oy, 3_000, MapHeightMm - 3_000);
+                            if (!a.IsFlying && !Terrain.IsPassableAtMm(rx, ry))
+                            {
+                                var safe = Terrain.FindNearestPassableTile(rx / TerrainMap.TileSizeMm, ry / TerrainMap.TileSizeMm);
+                                rx = safe.X * TerrainMap.TileSizeMm + 500;
+                                ry = safe.Y * TerrainMap.TileSizeMm + 500;
+                            }
+                            a.Xmm = rx; a.Ymm = ry; a.PrevXmm = rx; a.PrevYmm = ry;
+                            a.Path.Clear(); a.PathIndex = 0; a.Order = UnitOrder.Idle;
+                            recalled++;
+                        }
+                        if (recalled > 0)
+                        {
+                            u.Energy -= StarCraftSpecs.RecallEnergyCost;
+                            _recentEffects.Add(new AttackEffect
+                            {
+                                FromXmm = u.Xmm, FromYmm = u.Ymm, ToXmm = u.Xmm, ToYmm = u.Ymm,
+                                OwnerId = u.OwnerId, SpawnTick = tick, EffectStyle = 5, RadiusMm = 4_800,
+                                FromAir = true, HitSurface = 3,
+                            });
+                            return true;
+                        }
+                    }
+                }
+            }
+            // 8) 퀸: 브루들링 (지상 적 즉사 + 브루들링 2기 소환) & 인스네어 (광역 이속/공속 둔화)
+            else if (u.Kind == UnitKind.Queen)
+            {
+                if (u.Energy >= StarCraftSpecs.BroodlingEnergyCost)
+                {
+                    UnitState brTgt = null; int bestHp = 60;
+                    const long r2 = 15_000L * 15_000L;
+                    for (int i = 0; i < _units.Count; i++)
+                    {
+                        var e = _units[i];
+                        if (e.Hp <= 0 || !IsEnemy(u.OwnerId, e.OwnerId) || IsBuilding(e.Kind) || e.IsFlying || e.StasisTicksLeft > 0 || !IsUnitDetectedBy(e, u.OwnerId)) continue;
+                        if (e.Kind == UnitKind.Archon || e.Kind == UnitKind.DarkArchon || e.Kind == UnitKind.Reaver) continue;
+                        long dx = e.Xmm - u.Xmm, dy = e.Ymm - u.Ymm;
+                        if (dx * dx + dy * dy > r2) continue;
+                        if (e.MaxHp > bestHp || (e.MaxHp == bestHp && brTgt != null && e.Id < brTgt.Id)) { bestHp = e.MaxHp; brTgt = e; }
+                    }
+                    if (brTgt != null)
+                    {
+                        u.Energy -= StarCraftSpecs.BroodlingEnergyCost;
+                        TurnTowards(u, brTgt.Xmm - u.Xmm, brTgt.Ymm - u.Ymm);
+                        int bx = brTgt.Xmm, by = brTgt.Ymm;
+                        brTgt.Hp = 0; // 즉사!
+                        for (int b = 0; b < 2; b++)
+                        {
+                            var br = SpawnUnit(u.OwnerId, UnitKind.Broodling, bx + (b == 0 ? -700 : 700), by + (b == 0 ? -500 : 500), false, false);
+                            br.LifeTicksLeft = StarCraftSpecs.BroodlingLifeTicks;
+                        }
+                        _recentEffects.Add(new AttackEffect
+                        {
+                            FromXmm = u.Xmm, FromYmm = u.Ymm, ToXmm = bx, ToYmm = by,
+                            OwnerId = u.OwnerId, SpawnTick = tick, EffectStyle = 4, FromAir = true, HitSurface = 1,
+                        });
+                        return true;
+                    }
+                }
+                if (u.Energy >= StarCraftSpecs.EnsnareEnergyCost)
+                {
+                    var tgt = FindSpellClusterTarget(u, 15_000, StarCraftSpecs.EnsnareRadiusMm, requireNotPlagued: false);
+                    if (tgt != null)
+                    {
+                        long er2 = (long)StarCraftSpecs.EnsnareRadiusMm * StarCraftSpecs.EnsnareRadiusMm;
+                        int coated = 0;
+                        for (int i = 0; i < _units.Count; i++)
+                        {
+                            var e = _units[i];
+                            if (e.Hp <= 0 || !IsEnemy(u.OwnerId, e.OwnerId) || IsBuilding(e.Kind) || e.EnsnareTicksLeft > 20 || e.StasisTicksLeft > 0) continue;
+                            long dx = e.Xmm - tgt.Xmm, dy = e.Ymm - tgt.Ymm;
+                            if (dx * dx + dy * dy <= er2)
+                            {
+                                e.EnsnareTicksLeft = StarCraftSpecs.EnsnareDurationTicks;
+                                e.RevealTicksLeft = Math.Max(e.RevealTicksLeft, StarCraftSpecs.EnsnareDurationTicks);
+                                coated++;
+                            }
+                        }
+                        if (coated > 0)
+                        {
+                            u.Energy -= StarCraftSpecs.EnsnareEnergyCost;
+                            TurnTowards(u, tgt.Xmm - u.Xmm, tgt.Ymm - u.Ymm);
+                            _recentEffects.Add(new AttackEffect
+                            {
+                                FromXmm = u.Xmm, FromYmm = u.Ymm, ToXmm = tgt.Xmm, ToYmm = tgt.Ymm,
+                                OwnerId = u.OwnerId, SpawnTick = tick, EffectStyle = 2, RadiusMm = StarCraftSpecs.EnsnareRadiusMm,
+                                FromAir = true, ToAir = tgt.IsFlying,
+                            });
+                            return true;
+                        }
+                    }
                 }
             }
             return false;
@@ -410,7 +894,7 @@ namespace LockstepKit.Playtest
             for (int i = 0; i < _units.Count; i++)
             {
                 var e = _units[i];
-                if (e.Hp <= 0 || !IsEnemy(caster.OwnerId, e.OwnerId) || IsBuilding(e.Kind)) continue;
+                if (e.Hp <= 0 || !IsEnemy(caster.OwnerId, e.OwnerId) || IsBuilding(e.Kind) || !IsUnitVisibleToPlayer(e, caster.OwnerId)) continue;
                 if (requireNotPlagued && e.PlagueTicksLeft > 20) continue;
                 long dx = e.Xmm - caster.Xmm, dy = e.Ymm - caster.Ymm;
                 if (dx * dx + dy * dy > castD2) continue;
@@ -450,7 +934,9 @@ namespace LockstepKit.Playtest
 
         private bool CanAttackTarget(UnitState attacker, UnitState target)
         {
-            if (attacker == null || target == null || target.Hp <= 0 || !IsEnemy(attacker.OwnerId, target.OwnerId))
+            if (attacker == null || target == null || target.Hp <= 0 || target.StasisTicksLeft > 0 || !IsEnemy(attacker.OwnerId, target.OwnerId))
+                return false;
+            if (!IsUnitDetectedBy(target, attacker.OwnerId))
                 return false;
             if (attacker.Kind == UnitKind.Worker) return !target.IsFlying;
             if (attacker.Kind == UnitKind.Turret)
@@ -516,7 +1002,7 @@ namespace LockstepKit.Playtest
             {
                 var other = _units[i];
                 if (other.Hp <= 0 || !CanAttackTarget(self, other)) continue;
-                if (other.Kind == UnitKind.SpiderMine && self.Kind != UnitKind.SiegeTank) continue;
+                if (!FogOfWar.IsVisibleAtMm(self.OwnerId, other.Xmm, other.Ymm)) continue;
                 long dx = other.Xmm - ox, dy = other.Ymm - oy;
                 long d2 = dx * dx + dy * dy;
                 if (d2 < bestDistSq || (d2 == bestDistSq && best != null && other.Id < best.Id))
@@ -533,6 +1019,8 @@ namespace LockstepKit.Playtest
             attacker.ProgressAnchorYmm = attacker.Ymm;
 
             if (attacker.CooldownLeft > 0) return;
+            // 고지대/안개 속 공격 시 피격자 시야에 사격 지점 잠시 노출 (스타 정통 규칙)
+            FogOfWar.RevealSpot(target.OwnerId, attacker.Xmm, attacker.Ymm);
 
             int wLv = (attacker.OwnerId >= 1 && attacker.OwnerId <= MaxPlayers) ? _playerAuto[attacker.OwnerId].WeaponLv : 0;
             int baseDmg, cd;
@@ -585,20 +1073,22 @@ namespace LockstepKit.Playtest
             }
 
             if (attacker.StimTicksLeft > 0) cd = Math.Max(4, cd * 60 / 100);
+            if (attacker.EnsnareTicksLeft > 0) cd = cd * 130 / 100;
+            if (attacker.AcidSpores > 0) cd = cd * (100 + attacker.AcidSpores * 10) / 100;
             attacker.CooldownLeft = cd;
 
             bool highGround = !attacker.IsFlying && !target.IsFlying && attacker.HeightLevel > target.HeightLevel;
             if (highGround) baseDmg = baseDmg * 120 / 100;
             else if (!attacker.IsFlying && !target.IsFlying && attacker.HeightLevel < target.HeightLevel) baseDmg = Math.Max(1, baseDmg * 80 / 100);
 
-            // 1) 투사체 발사 유닛 (드라군·리버 스캐럽·뮤탈 쓰리쿠션·가디언·대공 미사일)
+            // 1) 투사체 발사 유닛 (드라군·리버 스캐럽·뮤탈 쓰리쿠션·가디언·발키리·디바우러·대공 미사일)
             if (usesProj)
             {
-                int projSpd = projKind == ProjectileKind.Scarab ? 780 : (projKind == ProjectileKind.GuardianAcid ? 680 : 1_050);
+                int projSpd = projKind == ProjectileKind.Scarab ? 780 : (projKind == ProjectileKind.GuardianAcid || projKind == ProjectileKind.AcidSpore ? 700 : 1_050);
                 int bounces = splash == SplashKind.Bounce3 ? 2 : 0;
                 SpawnProjectile(attacker, target, baseDmg, dmgType, projKind,
                     splash == SplashKind.Radial ? splashRadius : 0, projSpd,
-                    airOnly: target.IsFlying && projKind == ProjectileKind.Missile,
+                    airOnly: target.IsFlying && (projKind == ProjectileKind.Missile || projKind == ProjectileKind.HaloRocket || projKind == ProjectileKind.AcidSpore),
                     groundOnly: projKind == ProjectileKind.Scarab || projKind == ProjectileKind.GuardianAcid,
                     bounces: bounces);
                 return;
@@ -611,22 +1101,23 @@ namespace LockstepKit.Playtest
                 return;
             }
 
-            // 3) 원형 스플래시 (시즈모드 탱크 / 아콘 / 커세어)
+            // 3) 원형 스플래시 (시즈모드 탱크 / 아콘 / 커세어 / 감염된 테란 자폭)
             if (splash == SplashKind.Radial)
             {
-                bool gOnly = attacker.Kind == UnitKind.SiegeTank;
+                bool gOnly = attacker.Kind == UnitKind.SiegeTank || attacker.Kind == UnitKind.InfestedTerran;
                 bool aOnly = attacker.Kind == UnitKind.Corsair;
                 byte surf = GetHitSurface(target);
                 ApplyRadialSplashDamage(attacker.OwnerId, target.Xmm, target.Ymm, splashRadius, baseDmg, dmgType, gOnly, aOnly, tick,
-                    effectStyle: attacker.Kind == UnitKind.SiegeTank ? (byte)3 : (byte)1);
+                    effectStyle: (attacker.Kind == UnitKind.SiegeTank || isSuicide) ? (byte)3 : (byte)1);
                 _recentEffects.Add(new AttackEffect
                 {
                     FromXmm = attacker.Xmm, FromYmm = attacker.Ymm, ToXmm = target.Xmm, ToYmm = target.Ymm,
                     OwnerId = attacker.OwnerId, SpawnTick = tick, HighGroundBonus = highGround,
-                    EffectStyle = attacker.Kind == UnitKind.SiegeTank ? (byte)3 : (byte)1,
+                    EffectStyle = (attacker.Kind == UnitKind.SiegeTank || isSuicide) ? (byte)3 : (byte)1,
                     RadiusMm = splashRadius, FromAir = attacker.IsFlying, ToAir = target.IsFlying,
                     HitSurface = surf, DmgType = dmgType,
                 });
+                if (isSuicide) attacker.Hp = 0;
                 return;
             }
 
@@ -652,9 +1143,10 @@ namespace LockstepKit.Playtest
             var race = GetPlayerRace(target.OwnerId);
             if (race == RaceKind.Zerg) return 1; // 저그 유기체 (녹/보라 체액 파편)
             if (target.Kind == UnitKind.Vulture || target.Kind == UnitKind.SiegeTank || target.Kind == UnitKind.Goliath ||
-                target.Kind == UnitKind.Wraith || target.Kind == UnitKind.Battlecruiser ||
-                target.Kind == UnitKind.Dragoon || target.Kind == UnitKind.Reaver ||
-                target.Kind == UnitKind.Corsair || target.Kind == UnitKind.Carrier || target.Kind == UnitKind.Interceptor)
+                target.Kind == UnitKind.Wraith || target.Kind == UnitKind.Valkyrie || target.Kind == UnitKind.ScienceVessel || target.Kind == UnitKind.Battlecruiser ||
+                target.Kind == UnitKind.Dragoon || target.Kind == UnitKind.Reaver || target.Kind == UnitKind.Observer ||
+                target.Kind == UnitKind.Corsair || target.Kind == UnitKind.Scout || target.Kind == UnitKind.Arbiter ||
+                target.Kind == UnitKind.Carrier || target.Kind == UnitKind.Interceptor)
                 return 2; // 기계/장갑 (금속 스파크)
             return 0; // 테란·프로토스 생체 (적색/생체 파편)
         }
@@ -666,7 +1158,20 @@ namespace LockstepKit.Playtest
         /// </summary>
         private void ApplyStarCraftDamage(UnitState target, int rawDamage, DamageType dmgType)
         {
-            if (target == null || target.Hp <= 0 || rawDamage <= 0) return;
+            if (target == null || target.Hp <= 0 || rawDamage <= 0 || target.StasisTicksLeft > 0) return;
+
+            // 디바우러 애시드 스포어: 중첩당 추가 피해 +1!
+            if (target.AcidSpores > 0) rawDamage += target.AcidSpores;
+
+            // 사이언스 베슬 디펜시브 매트릭스 선차감
+            if (target.MatrixHp > 0 && target.MatrixTicksLeft > 0)
+            {
+                int abs = Math.Min(target.MatrixHp, rawDamage);
+                target.MatrixHp -= abs;
+                rawDamage -= abs;
+                if (target.MatrixHp <= 0) target.MatrixTicksLeft = 0;
+                if (rawDamage <= 0) return;
+            }
 
             if (dmgType == DamageType.Spell)
             {
@@ -835,6 +1340,22 @@ namespace LockstepKit.Playtest
                     if (p.SplashRadiusMm > 0)
                     {
                         ApplyRadialSplashDamage(p.OwnerId, p.Xmm, p.Ymm, p.SplashRadiusMm, p.Damage, p.DmgType, p.GroundOnly, p.AirOnly, tick, effectStyle: 3);
+                        // 디바우러 애시드 스포어: 범위 내 적 공중 유닛에 산성 포자 중첩 (+1, 최대 9)!
+                        if (p.Kind == ProjectileKind.AcidSpore)
+                        {
+                            long sr2 = (long)p.SplashRadiusMm * p.SplashRadiusMm;
+                            for (int uIdx = 0; uIdx < _units.Count; uIdx++)
+                            {
+                                var e = _units[uIdx];
+                                if (e.Hp <= 0 || !e.IsFlying || !IsEnemy(p.OwnerId, e.OwnerId) || e.StasisTicksLeft > 0) continue;
+                                long edx = e.Xmm - p.Xmm, edy = e.Ymm - p.Ymm;
+                                if (edx * edx + edy * edy <= sr2)
+                                {
+                                    e.AcidSpores = Math.Min(9, e.AcidSpores + 1);
+                                    e.AcidSporeTicksLeft = StarCraftSpecs.AcidSporeDurationTicks;
+                                }
+                            }
+                        }
                     }
                     else if (tgt != null && tgt.Hp > 0 && IsEnemy(p.OwnerId, tgt.OwnerId))
                     {
@@ -903,7 +1424,16 @@ namespace LockstepKit.Playtest
             {
                 var sz = _spellZones[i];
                 sz.TicksLeft--;
-                if (sz.TicksLeft <= 0) { _spellZones.RemoveAt(i); continue; }
+                if (sz.TicksLeft <= 0)
+                {
+                    if (sz.Kind == SpellZoneKind.NuclearStrike)
+                    {
+                        ApplyRadialSplashDamage(sz.OwnerId, sz.Xmm, sz.Ymm, sz.RadiusMm, sz.DamagePerPulse, DamageType.Explosive,
+                            groundOnly: false, airOnly: false, tick, effectStyle: 3);
+                    }
+                    _spellZones.RemoveAt(i);
+                    continue;
+                }
 
                 if (sz.Kind == SpellZoneKind.PsionicStorm)
                 {

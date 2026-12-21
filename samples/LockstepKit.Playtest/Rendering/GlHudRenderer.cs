@@ -63,6 +63,8 @@ namespace LockstepKit.Playtest.Rendering
         SetPlayerCount = 29,    // Param: 2, 4, 8
         ToggleBgm = 30,
         ToggleSfx = 31,
+        ToggleFogOfWar = 32,
+        ToggleMiniatureShader = 33,
     }
 
     public struct HudHitRegion
@@ -90,6 +92,8 @@ namespace LockstepKit.Playtest.Rendering
         public int SpeedMultiplier = 1;
         public bool IsPaused;
         public bool ShowFlowField;
+        public bool FogOfWarEnabled = true;
+        public bool MiniatureShaderEnabled = true;
         public bool BgmEnabled = true;
         public bool SfxEnabled = true;
         public bool IsNetworkMode;
@@ -167,6 +171,10 @@ namespace LockstepKit.Playtest.Rendering
         private readonly int[] _effMixBuf = new int[StarCraftSpecs.MaxMixSlots];
         private uint _minimapTerrainTex;
         private int _cachedMiniTerrainRev = -1;
+        private uint _minimapFogTex;
+        private int _cachedMiniFogRev = -1;
+        private int _cachedMiniFogPlayer = -1;
+        private readonly byte[] _minimapFogRgba = new byte[FogOfWarMap.Width * FogOfWarMap.Height * 4];
         private readonly uint[] _texTmp = new uint[1];
 
         public bool HitTest(Point pt, out HudHitRegion region)
@@ -404,7 +412,7 @@ namespace LockstepKit.Playtest.Rendering
             AddHit(hubR, HudActionKind.BlockOnly, 0);
 
             _minimapRect = new RectangleF(hubR.X + ip, hubR.Y + ip, hubW - ip * 2, mapH);
-            DrawMinimap(_minimapRect, rts, selectedIds, hud.ControlledPlayerId, camX, camZ, camDist);
+            DrawMinimap(_minimapRect, rts, selectedIds, hud.ControlledPlayerId, hud.FogOfWarEnabled, camX, camZ, camDist);
             AddHit(_minimapRect, HudActionKind.Minimap, 0);
 
             int me = hud.ControlledPlayerId;
@@ -431,7 +439,7 @@ namespace LockstepKit.Playtest.Rendering
             }
         }
 
-        private void DrawMinimap(RectangleF rect, PlaytestRtsSystem rts, HashSet<int> selectedIds, int myPlayerId, float camX, float camZ, float camDist)
+        private void DrawMinimap(RectangleF rect, PlaytestRtsSystem rts, HashSet<int> selectedIds, int myPlayerId, bool fogActive, float camX, float camZ, float camDist)
         {
             FillRect(rect.X, rect.Y, rect.Width, rect.Height, 0.03f, 0.06f, 0.10f, 0.96f);
             if (_minimapTerrainTex != 0)
@@ -457,10 +465,32 @@ namespace LockstepKit.Playtest.Rendering
             {
                 var n = rts.ResourceNodes[i];
                 if (n.Remaining <= 0) continue;
+                if (fogActive && !rts.FogOfWar.IsExploredAtMm(myPlayerId, n.Xmm, n.Ymm)) continue;
                 float mx = rect.X + n.Xmm * invW * rect.Width;
                 float my = rect.Y + n.Ymm * invH * rect.Height;
                 if (n.Type == ResourceType.TypeB) FillRect(mx - 1.5f, my - 1.5f, 3f, 3f, 0.22f, 0.92f, 0.56f, 0.95f);
                 else FillRect(mx - 1.5f, my - 1.5f, 3f, 3f, 0.20f, 0.85f, 0.98f, 0.95f);
+            }
+
+            // 미니맵 128x128 전장의 안개 오버레이 (선형 보간 텍스처)
+            if (fogActive)
+            {
+                UpdateMinimapFogTexture(rts.FogOfWar, myPlayerId);
+                if (_minimapFogTex != 0)
+                {
+                    GlNative.glEnable(GlNative.GL_TEXTURE_2D);
+                    GlNative.glTexEnvi(GlNative.GL_TEXTURE_ENV, GlNative.GL_TEXTURE_ENV_MODE, GlNative.GL_MODULATE);
+                    GlNative.glBindTexture(GlNative.GL_TEXTURE_2D, _minimapFogTex);
+                    GlNative.glColor4f(1f, 1f, 1f, 1f);
+                    GlNative.glBegin(GlNative.GL_QUADS);
+                    GlNative.glTexCoord2f(0f, 0f); GlNative.glVertex2f(rect.X, rect.Y);
+                    GlNative.glTexCoord2f(1f, 0f); GlNative.glVertex2f(rect.Right, rect.Y);
+                    GlNative.glTexCoord2f(1f, 1f); GlNative.glVertex2f(rect.Right, rect.Bottom);
+                    GlNative.glTexCoord2f(0f, 1f); GlNative.glVertex2f(rect.X, rect.Bottom);
+                    GlNative.glEnd();
+                    GlNative.glBindTexture(GlNative.GL_TEXTURE_2D, 0);
+                    GlNative.glDisable(GlNative.GL_TEXTURE_2D);
+                }
             }
 
             var auto = rts.GetPlayerAuto(myPlayerId);
@@ -481,6 +511,7 @@ namespace LockstepKit.Playtest.Rendering
             {
                 var u = rts.Units[i];
                 if (u.Hp <= 0) continue;
+                if (fogActive && (!rts.FogOfWar.IsUnitVisibleTo(myPlayerId, u) || !rts.IsUnitDetectedBy(u, myPlayerId))) continue;
                 float mx = rect.X + u.Xmm * invW * rect.Width;
                 float my = rect.Y + u.Ymm * invH * rect.Height;
                 float sz = PlaytestRtsSystem.IsBuilding(u.Kind) ? 5f : 3f;
@@ -496,8 +527,9 @@ namespace LockstepKit.Playtest.Rendering
                 }
                 else
                 {
+                    bool dimmed = fogActive && !rts.FogOfWar.IsVisibleAtMm(myPlayerId, u.Xmm, u.Ymm);
                     OpenGlViewport.GetPlayerRgb(u.OwnerId, out float pr, out float pg, out float pb);
-                    FillRect(mx - sz * 0.5f, my - sz * 0.5f, sz, sz, pr, pg, pb, 0.95f);
+                    FillRect(mx - sz * 0.5f, my - sz * 0.5f, sz, sz, pr * (dimmed ? 0.55f : 1f), pg * (dimmed ? 0.55f : 1f), pb * (dimmed ? 0.55f : 1f), dimmed ? 0.72f : 0.95f);
                 }
             }
 
@@ -540,6 +572,49 @@ namespace LockstepKit.Playtest.Rendering
                 GlNative.glGenTextures(1, _texTmp);
                 _minimapTerrainTex = _texTmp[0];
                 GlNative.glBindTexture(GlNative.GL_TEXTURE_2D, _minimapTerrainTex);
+                GlNative.glPixelStorei(GlNative.GL_UNPACK_ALIGNMENT, 1);
+                GlNative.glTexParameteri(GlNative.GL_TEXTURE_2D, GlNative.GL_TEXTURE_MIN_FILTER, GlNative.GL_LINEAR);
+                GlNative.glTexParameteri(GlNative.GL_TEXTURE_2D, GlNative.GL_TEXTURE_MAG_FILTER, GlNative.GL_LINEAR);
+                GlNative.glTexParameteri(GlNative.GL_TEXTURE_2D, GlNative.GL_TEXTURE_WRAP_S, GlNative.GL_CLAMP);
+                GlNative.glTexParameteri(GlNative.GL_TEXTURE_2D, GlNative.GL_TEXTURE_WRAP_T, GlNative.GL_CLAMP);
+                GlNative.glTexImage2D(GlNative.GL_TEXTURE_2D, 0, (int)GlNative.GL_RGBA, mw, mh, 0, GlNative.GL_BGRA_EXT, GlNative.GL_UNSIGNED_BYTE, handle.AddrOfPinnedObject());
+                GlNative.glBindTexture(GlNative.GL_TEXTURE_2D, 0);
+            }
+            finally { handle.Free(); }
+        }
+
+        private void UpdateMinimapFogTexture(FogOfWarMap fog, int viewerId)
+        {
+            if (fog == null) return;
+            if (_minimapFogTex != 0 && _cachedMiniFogRev == fog.Revision && _cachedMiniFogPlayer == viewerId)
+                return;
+
+            _cachedMiniFogRev = fog.Revision;
+            _cachedMiniFogPlayer = viewerId;
+            const int mw = FogOfWarMap.Width, mh = FogOfWarMap.Height;
+            for (int y = 0; y < mh; y++)
+            {
+                for (int x = 0; x < mw; x++)
+                {
+                    var st = fog.GetCell(viewerId, x, y);
+                    byte a = st == FogState.Visible ? (byte)0 : (st == FogState.Explored ? (byte)138 : (byte)238);
+                    int off = (y * mw + x) * 4;
+                    _minimapFogRgba[off] = 14;     // B
+                    _minimapFogRgba[off + 1] = 8;  // G
+                    _minimapFogRgba[off + 2] = 5;  // R
+                    _minimapFogRgba[off + 3] = a;  // A
+                }
+            }
+
+            GCHandle handle = GCHandle.Alloc(_minimapFogRgba, GCHandleType.Pinned);
+            try
+            {
+                if (_minimapFogTex == 0)
+                {
+                    GlNative.glGenTextures(1, _texTmp);
+                    _minimapFogTex = _texTmp[0];
+                }
+                GlNative.glBindTexture(GlNative.GL_TEXTURE_2D, _minimapFogTex);
                 GlNative.glPixelStorei(GlNative.GL_UNPACK_ALIGNMENT, 1);
                 GlNative.glTexParameteri(GlNative.GL_TEXTURE_2D, GlNative.GL_TEXTURE_MIN_FILTER, GlNative.GL_LINEAR);
                 GlNative.glTexParameteri(GlNative.GL_TEXTURE_2D, GlNative.GL_TEXTURE_MAG_FILTER, GlNative.GL_LINEAR);
@@ -792,12 +867,12 @@ namespace LockstepKit.Playtest.Rendering
             }
 
             int n = _radialSlots.Count;
-            float panelW = (float)Math.Round(250f * s);
+            float panelW = (float)Math.Round((n >= 8 ? 286f : 250f) * s);
             float ip = (float)Math.Round(9f * s);
             float gap = (float)Math.Round(6f * s);
 
-            // 생산 건물 수에 따라 도형 패드 높이가 자연스럽게 확장! (0개→점→선→삼각형→N각형)
-            float triH = (float)Math.Round((n == 0 ? 84f : (n == 1 ? 104f : (n == 2 ? 120f : (n <= 4 ? 186f : 216f)))) * s);
+            // 생산 건물 수에 따라 도형 패드 크기 확장 (0개→점→선→삼각형→최대 12각형, 좌우 외곽 라벨 잘림 방지!)
+            float triH = (float)Math.Round((n == 0 ? 84f : (n == 1 ? 104f : (n == 2 ? 120f : (n <= 4 ? 186f : (n <= 7 ? 216f : 262f))))) * s);
             bool showPresets = n >= 2;
             float presetH = showPresets ? (float)Math.Round(28f * s) : 0f;
             float gatherH = (float)Math.Round(26f * s);
@@ -900,19 +975,49 @@ namespace LockstepKit.Playtest.Rendering
             FillRect(x + cw * (pctA / 100f), gbY, cw * (1f - pctA / 100f), 5f * s, 0.22f, 0.90f, 0.56f, 0.95f);
             y += gatherH + gap;
 
-            // 자동 생산 진행 바 (+ 건물 부족 힌트 / 예약 대기 표시)
+            // 자동 생산 진행 바 (+ 저축선 선점 / 건물 부족 힌트 / 예약 대기 표시)
             int maxTrainPct = GetActiveCombatTrainPct(rts, me, out UnitKind trainingKind);
+            UnitKind saveKind = UnitKind.Marine;
+            int svA = 0, svB = 0;
+            bool isSavingUnit = !auto.HasActiveReservation && rts.TryGetAutoSaveTarget(me, out saveKind, out svA, out svB);
+            int savePct = 0;
+            if (isSavingUnit)
+            {
+                int pA = svA > 0 ? ClampInt(rts.GetResourceA(me) * 100 / svA, 0, 100) : 100;
+                int pB = svB > 0 ? ClampInt(rts.GetResourceB(me) * 100 / svB, 0, 100) : 100;
+                savePct = Math.Min(pA, pB);
+            }
+
             string prodMsg;
-            if (auto.HasActiveReservation) prodMsg = "예약 자원 자동 선점 중";
-            else if (maxTrainPct > 0) prodMsg = $"자동 생산: {GetUnitKoreanName(trainingKind)}";
+            float prR = 0.48f, prG = 0.94f, prB = 0.72f;
+            int barPct = maxTrainPct;
+            float barR = 0.26f, barG = 0.76f, barB = 0.98f;
+            if (auto.HasActiveReservation)
+            {
+                prodMsg = "예약 자원 자동 선점 중";
+                prR = 0.98f; prG = 0.80f; prB = 0.30f;
+            }
+            else if (isSavingUnit && maxTrainPct == 0)
+            {
+                prodMsg = $"저축선: {GetUnitKoreanName(saveKind)} ({svA}A{(svB > 0 ? "/" + svB + "B" : "")})";
+                prR = 0.98f; prG = 0.82f; prB = 0.32f;
+                barPct = savePct;
+                barR = 0.98f; barG = 0.76f; barB = 0.22f;
+            }
+            else if (maxTrainPct > 0)
+            {
+                prodMsg = isSavingUnit
+                    ? $"생산:{GetUnitKoreanName(trainingKind)} · 저축:{StarCraftSpecs.GetSpec(saveKind).ShortName}"
+                    : $"자동 생산: {GetUnitKoreanName(trainingKind)}";
+            }
             else if (n == 0) prodMsg = "생산 건물 건설 필요 (B)";
             else if (!hasDeficit) prodMsg = "꼭짓점을 바깥으로 당기세요";
             else prodMsg = $"자동 대기: {GetUnitKoreanName(deficitKind)}";
 
-            _text.Draw(prodMsg, x, y, fSub, auto.HasActiveReservation ? 0.98f : 0.48f, auto.HasActiveReservation ? 0.80f : 0.94f, auto.HasActiveReservation ? 0.30f : 0.72f, 1f, bold: true);
-            if (maxTrainPct > 0) _text.DrawRight($"{maxTrainPct}%", panel.Right - ip, y, fSub, 0.80f, 0.90f, 1f, 1f, mono: true);
+            _text.Draw(prodMsg, x, y, fSub, prR, prG, prB, 1f, bold: true);
+            if (barPct > 0) _text.DrawRight($"{barPct}%", panel.Right - ip, y, fSub, isSavingUnit && maxTrainPct == 0 ? 1.0f : 0.80f, isSavingUnit && maxTrainPct == 0 ? 0.86f : 0.90f, isSavingUnit && maxTrainPct == 0 ? 0.40f : 1f, 1f, mono: true);
             FillRect(x, y + 17f * s, cw, 5f * s, 0.12f, 0.16f, 0.24f, 0.95f);
-            FillRect(x, y + 17f * s, cw * (maxTrainPct / 100f), 5f * s, 0.26f, 0.76f, 0.98f, 0.96f);
+            FillRect(x, y + 17f * s, cw * (barPct / 100f), 5f * s, barR, barG, barB, 0.96f);
             y += prodH + gap;
 
             // [V] 집결지 & [T/I] 연구 2버튼만!
@@ -1120,8 +1225,10 @@ namespace LockstepKit.Playtest.Rendering
             }
 
             // ── 3개(삼각형) 이상: 방사형 다각형 ──
-            _radialCenter = new PointF(cx, box.Y + box.Height * 0.54f);
-            _radialRadius = Math.Min(box.Width * 0.35f, box.Height * 0.36f);
+            _radialCenter = new PointF(cx, box.Y + box.Height * (n >= 8 ? 0.51f : 0.54f));
+            _radialRadius = n >= 8
+                ? Math.Min(box.Width * 0.28f, box.Height * 0.31f)
+                : Math.Min(box.Width * 0.35f, box.Height * 0.36f);
 
             // 3개일 때 위(-90°)=보병, 좌하(150°)=원거, 우하(30°)=전차
             for (int i = 0; i < n; i++)
@@ -1219,7 +1326,9 @@ namespace LockstepKit.Playtest.Rendering
             for (int i = 0; i < n; i++)
                 DrawRadialVertexHandle(_radialSlots[i], hud, s);
 
-            // 6) 꼭짓점 외곽 라벨 + 유효 비중%
+            // 6) 꼭짓점 외곽 라벨 + 유효 비중% (10~12각형에서도 러커·디바 등 3시/9시 라벨이 절대 잘리지 않도록 자동 클램프!)
+            int fVert = n >= 8 ? Math.Max(8, (int)Math.Round(9.2f * s)) : fLbl;
+            float lblOff = (n >= 8 ? 16f : 14f) * s;
             for (int i = 0; i < n; i++)
             {
                 var sl = _radialSlots[i];
@@ -1232,7 +1341,12 @@ namespace LockstepKit.Playtest.Rendering
                 else if (n == 3 && i == 2)
                     _text.DrawRight(lbl, box.Right - 8f * s, sl.RimPos.Y + 8f * s, fLbl, cr, cg, cb, 1f, bold: true);
                 else
-                    _text.DrawCentered(lbl, sl.RimPos.X + sl.DirX * 14f * s, sl.RimPos.Y + sl.DirY * 14f * s, fLbl, cr, cg, cb, 1f, bold: true);
+                {
+                    float tw = _text.Measure(lbl, fVert, bold: true).Width;
+                    float lx = Clamp(sl.RimPos.X + sl.DirX * lblOff, box.X + tw * 0.5f + 4f * s, box.Right - tw * 0.5f - 4f * s);
+                    float ly = Clamp(sl.RimPos.Y + sl.DirY * lblOff, box.Y + 10f * s, box.Bottom - 10f * s);
+                    _text.DrawCentered(lbl, lx, ly, fVert, cr, cg, cb, 1f, bold: true);
+                }
             }
         }
 
@@ -1297,12 +1411,19 @@ namespace LockstepKit.Playtest.Rendering
             AddHit(bPau, HudActionKind.TogglePause, 0);
             y += btnH + 8f * s;
 
-            var bRep = new RectangleF(x, y, halfW, btnH);
-            var bFF = new RectangleF(x + halfW + 8f * s, y, halfW, btnH);
-            DrawButton(bRep, "F10", "리플레이 검증", hud.HasRecordedReplay ? "현재 경기 재생" : "녹화 없음", hud.IsReplay, false, false, bRep.Contains(hud.MousePos.X, hud.MousePos.Y), s);
-            DrawButton(bFF, "F11", $"FlowField: {(hud.ShowFlowField ? "ON" : "OFF")}", "길찾기 벡터 표시", hud.ShowFlowField, false, false, bFF.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+            float w4 = (cw - 18f * s) / 4f;
+            var bRep = new RectangleF(x, y, w4, btnH);
+            var bFF = new RectangleF(x + w4 + 6f * s, y, w4, btnH);
+            var bFog = new RectangleF(x + (w4 + 6f * s) * 2f, y, w4, btnH);
+            var bShd = new RectangleF(x + (w4 + 6f * s) * 3f, y, w4, btnH);
+            DrawButton(bRep, "F10", "리플레이", hud.HasRecordedReplay ? "현재 경기" : "녹화 없음", hud.IsReplay, false, false, bRep.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+            DrawButton(bFF, "F11", $"길찾기:{(hud.ShowFlowField ? "ON" : "OFF")}", "FlowField", hud.ShowFlowField, false, false, bFF.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+            DrawButton(bFog, "F8", $"워포그:{(hud.FogOfWarEnabled ? "ON" : "OFF")}", hud.FogOfWarEnabled ? "전장의 안개" : "관전 시야", hud.FogOfWarEnabled, false, !hud.FogOfWarEnabled, bFog.Contains(hud.MousePos.X, hud.MousePos.Y), s);
+            DrawButton(bShd, "F7", $"미니어쳐:{(hud.MiniatureShaderEnabled ? "ON" : "OFF")}", hud.MiniatureShaderEnabled ? "틸트시프트·그림자" : "클래식", hud.MiniatureShaderEnabled, false, !hud.MiniatureShaderEnabled, bShd.Contains(hud.MousePos.X, hud.MousePos.Y), s);
             AddHit(bRep, HudActionKind.StartReplay, 0);
             AddHit(bFF, HudActionKind.ToggleFlowField, 0);
+            AddHit(bFog, HudActionKind.ToggleFogOfWar, 0);
+            AddHit(bShd, HudActionKind.ToggleMiniatureShader, 0);
             y += btnH + 8f * s;
 
             var bBgm = new RectangleF(x, y, halfW, btnH);
@@ -1399,6 +1520,15 @@ namespace LockstepKit.Playtest.Rendering
             if (u.IsBurrowed) tags += " [매복]";
             if (u.StimTicksLeft > 0) tags += " [스팀팩]";
             if (u.PlagueTicksLeft > 0) tags += " [플레이그]";
+            if (u.MatrixHp > 0 && u.MatrixTicksLeft > 0) tags += " [매트릭스]";
+            if (u.StasisTicksLeft > 0) tags += " [스테이시스]";
+            if (u.LockdownTicksLeft > 0) tags += " [락다운]";
+            if (u.IrradiateTicksLeft > 0) tags += " [이레디에이트]";
+            if (u.EnsnareTicksLeft > 0) tags += " [인스네어]";
+            if (u.AcidSpores > 0) tags += $" [포자x{u.AcidSpores}]";
+            if (rts.IsUnitCloaked(u)) tags += u.DetectedByMask != 0 ? " [은폐·탐지됨]" : " [은폐]";
+            else if (u.RevealTicksLeft > 0) tags += " [노출]";
+            if (StarCraftSpecs.IsDetectorKind(u.Kind) && !u.IsUnderConstruction) tags += " [디텍터]";
             if (u.IsUnderConstruction) tags += $" [건설 {(u.BuildTotalTicks > 0 ? u.BuildProgress * 100 / u.BuildTotalTicks : 0)}%]";
 
             string ownerTag = $"{StarCraftSpecs.GetRaceKoreanName(race)} · P{u.OwnerId}{(isAlly ? " 아군" : " 적")}";
@@ -1431,7 +1561,9 @@ namespace LockstepKit.Playtest.Rendering
             {
                 ref readonly var sp = ref StarCraftSpecs.GetSpec(u.Kind);
                 int totalArm = sp.Armor + auto.ArmorLv * sp.ArmorPerUpgrade;
-                int effSpd = u.StimTicksLeft > 0 ? u.SpeedPerTickMm * 135 / 100 : u.SpeedPerTickMm;
+                int effSpd = u.SpeedPerTickMm;
+                if (u.StimTicksLeft > 0) effSpd = effSpd * 135 / 100;
+                if (u.EnsnareTicksLeft > 0) effSpd = effSpd * 55 / 100;
                 lineStat = $"크기: {StarCraftSpecs.GetSizeKoreanName(sp.Size)} · 방어: {totalArm}{(auto.ArmorLv > 0 ? $"(+{auto.ArmorLv * sp.ArmorPerUpgrade})" : "")} · 이속: {effSpd * 20 / 1000.0:F1}m/s";
 
                 if (u.Kind == UnitKind.SiegeTank && u.IsSieged)
@@ -1464,7 +1596,8 @@ namespace LockstepKit.Playtest.Rendering
 
             float ip = 10f * s;
             float lineH = 16f * s;
-            float vitalsH = 17f * s + (u.MaxShield > 0 ? 15f * s : 0f) + (u.MaxEnergy > 0 ? 15f * s : 0f);
+            bool hasMatrix = u.MatrixHp > 0 && u.MatrixTicksLeft > 0;
+            float vitalsH = 17f * s + (hasMatrix ? 15f * s : 0f) + (u.MaxShield > 0 ? 15f * s : 0f) + (u.MaxEnergy > 0 ? 15f * s : 0f);
             float cardW = Math.Max(268f * s, Math.Min(355f * s, _text.Measure(lineGimmick, fTiny, bold: false).Width + ip * 2 + 12f * s));
             if (lineWeapon != null)
                 cardW = Math.Max(cardW, _text.Measure(lineWeapon, fSub, bold: false).Width + ip * 2 + 10f * s);
@@ -1494,9 +1627,14 @@ namespace LockstepKit.Playtest.Rendering
             _text.DrawRight(ownerTag, bx + cardW - ip, y + 1f * s, fTiny, isAlly ? 0.56f : 1f, isAlly ? 0.90f : 0.56f, isAlly ? 1f : 0.56f, 0.96f, bold: true);
             y += 22f * s;
 
-            // 2) HP / 쉴드 / 에너지 바
+            // 2) HP / 매트릭스 / 쉴드 / 에너지 바
             DrawTooltipBar(x, y, cw, $"HP {u.Hp}/{u.MaxHp}", (float)u.Hp / Math.Max(1, u.MaxHp), 0.28f, 0.88f, 0.50f, fTiny, s);
             y += 16f * s;
+            if (hasMatrix)
+            {
+                DrawTooltipBar(x, y, cw, $"방어막 {u.MatrixHp}/{StarCraftSpecs.MatrixShieldHp}", (float)u.MatrixHp / StarCraftSpecs.MatrixShieldHp, 0.20f, 1.0f, 0.58f, fTiny, s);
+                y += 15f * s;
+            }
             if (u.MaxShield > 0)
             {
                 DrawTooltipBar(x, y, cw, $"쉴드 {u.Shield}/{u.MaxShield}", (float)u.Shield / Math.Max(1, u.MaxShield), 0.24f, 0.84f, 1.0f, fTiny, s);
@@ -1705,6 +1843,9 @@ namespace LockstepKit.Playtest.Rendering
             _text.ReleaseGlResources();
             if (_minimapTerrainTex != 0) { _texTmp[0] = _minimapTerrainTex; GlNative.glDeleteTextures(1, _texTmp); _minimapTerrainTex = 0; }
             _cachedMiniTerrainRev = -1;
+            if (_minimapFogTex != 0) { _texTmp[0] = _minimapFogTex; GlNative.glDeleteTextures(1, _texTmp); _minimapFogTex = 0; }
+            _cachedMiniFogRev = -1;
+            _cachedMiniFogPlayer = -1;
         }
 
         public void Dispose() { ReleaseGlResources(); _text.Dispose(); }

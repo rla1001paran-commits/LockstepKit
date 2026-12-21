@@ -1,0 +1,702 @@
+using System;
+using System.Text;
+
+namespace LockstepKit.Playtest.Rendering
+{
+    /// <summary>
+    /// 외부 에셋·NuGet 0바이트 — 순수 GLSL 1.20 텍스트(~3.5KB) + FBO로 구현한
+    /// '미니어쳐 디오라마(Tilt-Shift + 2048x2048 PCF 소프트 그림자 + 림라이트/스페큘러 + 마이크로 블룸)' 파이프라인.
+    /// 구형 GPU/소프트웨어 드라이버에서 미지원 시 안전하게 비활성화되어 기존 고정 파이프라인으로 자동 폴백합니다.
+    /// </summary>
+    internal sealed class MiniatureShaderPipeline : IDisposable
+    {
+        public const int ShadowSize = 2048;
+
+        private readonly GlExt _gl = new GlExt();
+        private bool _initialized;
+
+        public bool IsSupported { get; private set; }
+        public bool HasShadowFbo { get; private set; }
+        public bool HasPostFbo { get; private set; }
+        public string StatusSummary { get; private set; } = "초기화 전";
+
+        // 셰이더 프로그램
+        private uint _shadowProg;
+        private uint _worldProg;
+        private uint _postProg;
+
+        // World 셰이더 유니폼 위치
+        private int _uInvView = -1;
+        private int _uLightVP = -1;
+        private int _uCamPos = -1;
+        private int _uSunDir = -1;
+        private int _uTime = -1;
+        private int _uUseShadow = -1;
+        private int _uShadowMap = -1;
+        private int _uRimBoost = -1;
+
+        // Post (Tilt-Shift) 셰이더 유니폼 위치
+        private int _uSceneTex = -1;
+        private int _uTexelSize = -1;
+        private int _uBlurRadius = -1;
+        private int _uPostTime = -1;
+
+        // Shadow Map FBO (2048x2048 Depth)
+        private uint _shadowFbo;
+        private uint _shadowDepthTex;
+        private GlMat4 _lightView;
+        private GlMat4 _lightProj;
+        private GlMat4 _lightVP;
+
+        // Scene Color FBO (Viewport 크기 동적 추적)
+        private uint _sceneFbo;
+        private uint _sceneColorTex;
+        private uint _sceneDepthRbo;
+        private int _sceneW;
+        private int _sceneH;
+
+        private readonly uint[] _tmpId = new uint[1];
+        private static readonly float[] SunDirNorm = NormalizeVec3(18f, 38f, 22f);
+
+        public bool Initialize()
+        {
+            if (_initialized) return IsSupported;
+            _initialized = true;
+
+            try
+            {
+                if (!_gl.Load() || !_gl.HasShaders)
+                {
+                    StatusSummary = "GLSL 미지원 (고정 파이프라인 폴백)";
+                    IsSupported = false;
+                    return false;
+                }
+
+                _worldProg = LinkProgram(WorldVertGlsl, WorldFragGlsl, out string wErr);
+                if (_worldProg == 0)
+                {
+                    StatusSummary = $"World 셰이더 폴백: {wErr}";
+                    IsSupported = false;
+                    return false;
+                }
+
+                _uInvView = _gl.GetUniformLocation(_worldProg, "uInvView");
+                _uLightVP = _gl.GetUniformLocation(_worldProg, "uLightVP");
+                _uCamPos = _gl.GetUniformLocation(_worldProg, "uCamPos");
+                _uSunDir = _gl.GetUniformLocation(_worldProg, "uSunDir");
+                _uTime = _gl.GetUniformLocation(_worldProg, "uTime");
+                _uUseShadow = _gl.GetUniformLocation(_worldProg, "uUseShadow");
+                _uShadowMap = _gl.GetUniformLocation(_worldProg, "uShadowMap");
+                _uRimBoost = _gl.GetUniformLocation(_worldProg, "uRimBoost");
+
+                if (_gl.HasFbo)
+                {
+                    _shadowProg = LinkProgram(ShadowVertGlsl, ShadowFragGlsl, out _);
+                    if (_shadowProg != 0)
+                        HasShadowFbo = CreateShadowFbo();
+
+                    _postProg = LinkProgram(PostVertGlsl, PostFragGlsl, out _);
+                    if (_postProg != 0)
+                    {
+                        _uSceneTex = _gl.GetUniformLocation(_postProg, "uSceneTex");
+                        _uTexelSize = _gl.GetUniformLocation(_postProg, "uTexelSize");
+                        _uBlurRadius = _gl.GetUniformLocation(_postProg, "uBlurRadius");
+                        _uPostTime = _gl.GetUniformLocation(_postProg, "uTime");
+                        HasPostFbo = true;
+                    }
+                }
+
+                IsSupported = true;
+                StatusSummary = $"GLSL OK (Shadow={(HasShadowFbo ? "2048PCF" : "Off")}, TiltShift={(HasPostFbo ? "On" : "Off")})";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                StatusSummary = $"셰이더 폴백: {ex.Message}";
+                IsSupported = false;
+                return false;
+            }
+        }
+
+        private bool CreateShadowFbo()
+        {
+            _gl.GenFramebuffers(1, _tmpId);
+            _shadowFbo = _tmpId[0];
+
+            GlNative.glGenTextures(1, _tmpId);
+            _shadowDepthTex = _tmpId[0];
+
+            GlNative.glBindTexture(GlNative.GL_TEXTURE_2D, _shadowDepthTex);
+            GlNative.glTexImage2D(GlNative.GL_TEXTURE_2D, 0, GlNative.GL_DEPTH_COMPONENT24, ShadowSize, ShadowSize, 0,
+                GlNative.GL_DEPTH_COMPONENT, GlNative.GL_FLOAT, IntPtr.Zero);
+            GlNative.glTexParameteri(GlNative.GL_TEXTURE_2D, GlNative.GL_TEXTURE_MIN_FILTER, GlNative.GL_NEAREST);
+            GlNative.glTexParameteri(GlNative.GL_TEXTURE_2D, GlNative.GL_TEXTURE_MAG_FILTER, GlNative.GL_NEAREST);
+            GlNative.glTexParameteri(GlNative.GL_TEXTURE_2D, GlNative.GL_TEXTURE_WRAP_S, GlNative.GL_CLAMP_TO_BORDER);
+            GlNative.glTexParameteri(GlNative.GL_TEXTURE_2D, GlNative.GL_TEXTURE_WRAP_T, GlNative.GL_CLAMP_TO_BORDER);
+            GlNative.glTexParameterfv(GlNative.GL_TEXTURE_2D, GlNative.GL_TEXTURE_BORDER_COLOR, new[] { 1f, 1f, 1f, 1f });
+            GlNative.glBindTexture(GlNative.GL_TEXTURE_2D, 0);
+
+            _gl.BindFramebuffer(GlNative.GL_FRAMEBUFFER, _shadowFbo);
+            _gl.FramebufferTexture2D(GlNative.GL_FRAMEBUFFER, GlNative.GL_DEPTH_ATTACHMENT, GlNative.GL_TEXTURE_2D, _shadowDepthTex, 0);
+            GlNative.glDrawBuffer(GlNative.GL_NONE);
+            GlNative.glReadBuffer(GlNative.GL_NONE);
+
+            uint status = _gl.CheckFramebufferStatus(GlNative.GL_FRAMEBUFFER);
+            _gl.BindFramebuffer(GlNative.GL_FRAMEBUFFER, 0);
+            GlNative.glDrawBuffer(GlNative.GL_BACK);
+            GlNative.glReadBuffer(GlNative.GL_BACK);
+
+            if (status != GlNative.GL_FRAMEBUFFER_COMPLETE)
+            {
+                DestroyShadowFbo();
+                return false;
+            }
+            return true;
+        }
+
+        private bool EnsureSceneFbo(int w, int h)
+        {
+            if (!HasPostFbo || w <= 0 || h <= 0) return false;
+            if (_sceneFbo != 0 && _sceneW == w && _sceneH == h) return true;
+
+            DestroySceneFbo();
+            _sceneW = w;
+            _sceneH = h;
+
+            _gl.GenFramebuffers(1, _tmpId);
+            _sceneFbo = _tmpId[0];
+
+            GlNative.glGenTextures(1, _tmpId);
+            _sceneColorTex = _tmpId[0];
+            GlNative.glBindTexture(GlNative.GL_TEXTURE_2D, _sceneColorTex);
+            GlNative.glTexImage2D(GlNative.GL_TEXTURE_2D, 0, (int)GlNative.GL_RGBA, w, h, 0,
+                GlNative.GL_RGBA, GlNative.GL_UNSIGNED_BYTE, IntPtr.Zero);
+            GlNative.glTexParameteri(GlNative.GL_TEXTURE_2D, GlNative.GL_TEXTURE_MIN_FILTER, GlNative.GL_LINEAR);
+            GlNative.glTexParameteri(GlNative.GL_TEXTURE_2D, GlNative.GL_TEXTURE_MAG_FILTER, GlNative.GL_LINEAR);
+            GlNative.glTexParameteri(GlNative.GL_TEXTURE_2D, GlNative.GL_TEXTURE_WRAP_S, GlNative.GL_CLAMP_TO_EDGE);
+            GlNative.glTexParameteri(GlNative.GL_TEXTURE_2D, GlNative.GL_TEXTURE_WRAP_T, GlNative.GL_CLAMP_TO_EDGE);
+            GlNative.glBindTexture(GlNative.GL_TEXTURE_2D, 0);
+
+            _gl.GenRenderbuffers(1, _tmpId);
+            _sceneDepthRbo = _tmpId[0];
+            _gl.BindRenderbuffer(GlNative.GL_RENDERBUFFER, _sceneDepthRbo);
+            _gl.RenderbufferStorage(GlNative.GL_RENDERBUFFER, (uint)GlNative.GL_DEPTH_COMPONENT24, w, h);
+            _gl.BindRenderbuffer(GlNative.GL_RENDERBUFFER, 0);
+
+            _gl.BindFramebuffer(GlNative.GL_FRAMEBUFFER, _sceneFbo);
+            _gl.FramebufferTexture2D(GlNative.GL_FRAMEBUFFER, GlNative.GL_COLOR_ATTACHMENT0, GlNative.GL_TEXTURE_2D, _sceneColorTex, 0);
+            _gl.FramebufferRenderbuffer(GlNative.GL_FRAMEBUFFER, GlNative.GL_DEPTH_ATTACHMENT, GlNative.GL_RENDERBUFFER, _sceneDepthRbo);
+
+            uint status = _gl.CheckFramebufferStatus(GlNative.GL_FRAMEBUFFER);
+            _gl.BindFramebuffer(GlNative.GL_FRAMEBUFFER, 0);
+            if (status != GlNative.GL_FRAMEBUFFER_COMPLETE)
+            {
+                DestroySceneFbo();
+                HasPostFbo = false;
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>1단계: 태양광 시점 2048x2048 섀도우 맵 패스 시작.</summary>
+        public bool BeginShadowPass(float focusX, float focusZ, float camDist)
+        {
+            if (!IsSupported || !HasShadowFbo || _shadowProg == 0) return false;
+
+            float halfExtent = Math.Max(38f, Math.Min(115f, camDist * 1.18f));
+            // 텍셀 격자 스냅으로 카메라 팬 시 그림자 떨림(Shimmer) 제거!
+            float texelWorld = (halfExtent * 2f) / ShadowSize;
+            float snapX = (float)Math.Floor(focusX / texelWorld) * texelWorld;
+            float snapZ = (float)Math.Floor(focusZ / texelWorld) * texelWorld;
+
+            float lightDist = 110f;
+            float lx = snapX + SunDirNorm[0] * lightDist;
+            float ly = SunDirNorm[1] * lightDist;
+            float lz = snapZ + SunDirNorm[2] * lightDist;
+
+            _lightView = GlMat4.LookAt(lx, ly, lz, snapX, 0f, snapZ, 0f, 1f, 0f);
+            _lightProj = GlMat4.Ortho(-halfExtent, halfExtent, -halfExtent, halfExtent, 10f, 240f);
+            _lightVP = GlMat4.Multiply(_lightProj, _lightView);
+
+            _gl.BindFramebuffer(GlNative.GL_FRAMEBUFFER, _shadowFbo);
+            GlNative.glViewport(0, 0, ShadowSize, ShadowSize);
+            GlNative.glClear(GlNative.GL_DEPTH_BUFFER_BIT);
+            GlNative.glEnable(GlNative.GL_DEPTH_TEST);
+            GlNative.glDepthMask(true);
+            GlNative.glEnable(GlNative.GL_POLYGON_OFFSET_FILL);
+            GlNative.glPolygonOffset(2.2f, 4.5f);
+
+            GlNative.glMatrixMode(GlNative.GL_PROJECTION);
+            GlNative.glLoadMatrixf(_lightProj.M);
+            GlNative.glMatrixMode(GlNative.GL_MODELVIEW);
+            GlNative.glLoadMatrixf(_lightView.M);
+
+            _gl.UseProgram(_shadowProg);
+            return true;
+        }
+
+        public void EndShadowPass()
+        {
+            if (!IsSupported) return;
+            _gl.UseProgram(0);
+            GlNative.glDisable(GlNative.GL_POLYGON_OFFSET_FILL);
+            _gl.BindFramebuffer(GlNative.GL_FRAMEBUFFER, 0);
+        }
+
+        /// <summary>2단계: 3D 씬을 오프스크린 Color FBO로 캡처 시작 (Tilt-Shift 후처리용).</summary>
+        public bool BeginSceneCapture(int w, int h)
+        {
+            if (!IsSupported || !EnsureSceneFbo(w, h)) return false;
+            _gl.BindFramebuffer(GlNative.GL_FRAMEBUFFER, _sceneFbo);
+            GlNative.glViewport(0, 0, w, h);
+            return true;
+        }
+
+        /// <summary>2-A: 월드 미니어쳐 표면 셰이더 바인딩 (지형·자원·유닛·건물 공용).</summary>
+        public void BeginWorldShader(in GlMat4 invView, float camEx, float camEy, float camEz, float animTime, float rimBoost)
+        {
+            if (!IsSupported || _worldProg == 0) return;
+
+            _gl.UseProgram(_worldProg);
+            if (_uInvView >= 0) _gl.UniformMatrix4fv(_uInvView, 1, false, invView.M);
+            if (_uLightVP >= 0 && _lightVP.M != null) _gl.UniformMatrix4fv(_uLightVP, 1, false, _lightVP.M);
+            if (_uCamPos >= 0) _gl.Uniform3f(_uCamPos, camEx, camEy, camEz);
+            if (_uSunDir >= 0) _gl.Uniform3f(_uSunDir, SunDirNorm[0], SunDirNorm[1], SunDirNorm[2]);
+            if (_uTime >= 0) _gl.Uniform1f(_uTime, animTime);
+            if (_uRimBoost >= 0) _gl.Uniform1f(_uRimBoost, rimBoost);
+
+            bool bindShadow = HasShadowFbo && _shadowDepthTex != 0 && _lightVP.M != null;
+            if (_uUseShadow >= 0) _gl.Uniform1i(_uUseShadow, bindShadow ? 1 : 0);
+            if (bindShadow && _uShadowMap >= 0)
+            {
+                _gl.ActiveTexture(GlNative.GL_TEXTURE1);
+                GlNative.glBindTexture(GlNative.GL_TEXTURE_2D, _shadowDepthTex);
+                _gl.Uniform1i(_uShadowMap, 1);
+                _gl.ActiveTexture(GlNative.GL_TEXTURE0);
+            }
+        }
+
+        public void SetRimBoost(float rimBoost)
+        {
+            if (IsSupported && _worldProg != 0 && _uRimBoost >= 0)
+                _gl.Uniform1f(_uRimBoost, rimBoost);
+        }
+
+        public void PauseWorldShader()
+        {
+            if (IsSupported) _gl.UseProgram(0);
+        }
+
+        public void ResumeWorldShader()
+        {
+            if (IsSupported && _worldProg != 0) _gl.UseProgram(_worldProg);
+        }
+
+        public void EndWorldShader()
+        {
+            if (!IsSupported) return;
+            _gl.UseProgram(0);
+            if (HasShadowFbo)
+            {
+                _gl.ActiveTexture(GlNative.GL_TEXTURE1);
+                GlNative.glBindTexture(GlNative.GL_TEXTURE_2D, 0);
+                _gl.ActiveTexture(GlNative.GL_TEXTURE0);
+            }
+        }
+
+        /// <summary>3단계: 오프스크린 3D 씬을 틸트시프트 미니어쳐 보케 + 마이크로블룸 + 색감 보정으로 백버퍼에 출력!</summary>
+        public void EndSceneCaptureAndPresentTiltShift(int w, int h, float camDist, float animTime)
+        {
+            if (!IsSupported || _sceneFbo == 0 || _postProg == 0) return;
+
+            _gl.BindFramebuffer(GlNative.GL_FRAMEBUFFER, 0);
+            GlNative.glViewport(0, 0, w, h);
+            GlNative.glDisable(GlNative.GL_DEPTH_TEST);
+            GlNative.glDisable(GlNative.GL_LIGHTING);
+            GlNative.glDisable(GlNative.GL_BLEND);
+
+            GlNative.glMatrixMode(GlNative.GL_PROJECTION);
+            GlNative.glLoadIdentity();
+            GlNative.glOrtho(0, 1, 0, 1, -1, 1);
+            GlNative.glMatrixMode(GlNative.GL_MODELVIEW);
+            GlNative.glLoadIdentity();
+
+            _gl.UseProgram(_postProg);
+            _gl.ActiveTexture(GlNative.GL_TEXTURE0);
+            GlNative.glBindTexture(GlNative.GL_TEXTURE_2D, _sceneColorTex);
+            if (_uSceneTex >= 0) _gl.Uniform1i(_uSceneTex, 0);
+            if (_uTexelSize >= 0) _gl.Uniform2f(_uTexelSize, 1f / Math.Max(1, w), 1f / Math.Max(1, h));
+
+            // 해상도(1080p 기준) 비례 틸트시프트 보케 반경: FHD/QHD에서도 미니어쳐 아웃포커싱이 선명하게 체감!
+            float resScale = Math.Max(0.75f, h / 1080f);
+            float blurRad = Math.Max(6.5f, Math.Min(15.0f, 12.0f * resScale * (58f / Math.Max(30f, camDist))));
+            if (_uBlurRadius >= 0) _gl.Uniform1f(_uBlurRadius, blurRad);
+            if (_uPostTime >= 0) _gl.Uniform1f(_uPostTime, animTime);
+
+            GlNative.glBegin(GlNative.GL_QUADS);
+            GlNative.glTexCoord2f(0f, 0f); GlNative.glVertex2f(0f, 0f);
+            GlNative.glTexCoord2f(1f, 0f); GlNative.glVertex2f(1f, 0f);
+            GlNative.glTexCoord2f(1f, 1f); GlNative.glVertex2f(1f, 1f);
+            GlNative.glTexCoord2f(0f, 1f); GlNative.glVertex2f(0f, 1f);
+            GlNative.glEnd();
+
+            _gl.UseProgram(0);
+            GlNative.glBindTexture(GlNative.GL_TEXTURE_2D, 0);
+            GlNative.glEnable(GlNative.GL_BLEND);
+            GlNative.glEnable(GlNative.GL_DEPTH_TEST);
+        }
+
+        private uint LinkProgram(string vertSrc, string fragSrc, out string err)
+        {
+            err = "";
+            uint vs = CompileShader(GlNative.GL_VERTEX_SHADER, vertSrc, out string vErr);
+            if (vs == 0) { err = "VS: " + vErr; return 0; }
+            uint fs = CompileShader(GlNative.GL_FRAGMENT_SHADER, fragSrc, out string fErr);
+            if (fs == 0) { _gl.DeleteShader(vs); err = "FS: " + fErr; return 0; }
+
+            uint prog = _gl.CreateProgram();
+            _gl.AttachShader(prog, vs);
+            _gl.AttachShader(prog, fs);
+            _gl.LinkProgram(prog);
+            _gl.DeleteShader(vs);
+            _gl.DeleteShader(fs);
+
+            _gl.GetProgramiv(prog, GlNative.GL_LINK_STATUS, out int ok);
+            if (ok == 0)
+            {
+                var sb = new StringBuilder(512);
+                _gl.GetProgramInfoLog?.Invoke(prog, sb.Capacity, out _, sb);
+                err = sb.ToString();
+                _gl.DeleteProgram(prog);
+                return 0;
+            }
+            return prog;
+        }
+
+        private uint CompileShader(uint type, string src, out string err)
+        {
+            err = "";
+            uint sh = _gl.CreateShader(type);
+            _gl.ShaderSource(sh, 1, new[] { src }, null);
+            _gl.CompileShader(sh);
+            _gl.GetShaderiv(sh, GlNative.GL_COMPILE_STATUS, out int ok);
+            if (ok == 0)
+            {
+                var sb = new StringBuilder(512);
+                _gl.GetShaderInfoLog?.Invoke(sh, sb.Capacity, out _, sb);
+                err = sb.ToString();
+                _gl.DeleteShader(sh);
+                return 0;
+            }
+            return sh;
+        }
+
+        private void DestroyShadowFbo()
+        {
+            if (_shadowDepthTex != 0) { _tmpId[0] = _shadowDepthTex; GlNative.glDeleteTextures(1, _tmpId); _shadowDepthTex = 0; }
+            if (_shadowFbo != 0 && _gl.DeleteFramebuffers != null) { _tmpId[0] = _shadowFbo; _gl.DeleteFramebuffers(1, _tmpId); _shadowFbo = 0; }
+        }
+
+        private void DestroySceneFbo()
+        {
+            if (_sceneColorTex != 0) { _tmpId[0] = _sceneColorTex; GlNative.glDeleteTextures(1, _tmpId); _sceneColorTex = 0; }
+            if (_sceneDepthRbo != 0 && _gl.DeleteRenderbuffers != null) { _tmpId[0] = _sceneDepthRbo; _gl.DeleteRenderbuffers(1, _tmpId); _sceneDepthRbo = 0; }
+            if (_sceneFbo != 0 && _gl.DeleteFramebuffers != null) { _tmpId[0] = _sceneFbo; _gl.DeleteFramebuffers(1, _tmpId); _sceneFbo = 0; }
+            _sceneW = 0; _sceneH = 0;
+        }
+
+        public void ReleaseGlResources()
+        {
+            if (!_initialized) return;
+            DestroyShadowFbo();
+            DestroySceneFbo();
+            if (_shadowProg != 0 && _gl.DeleteProgram != null) { _gl.DeleteProgram(_shadowProg); _shadowProg = 0; }
+            if (_worldProg != 0 && _gl.DeleteProgram != null) { _gl.DeleteProgram(_worldProg); _worldProg = 0; }
+            if (_postProg != 0 && _gl.DeleteProgram != null) { _gl.DeleteProgram(_postProg); _postProg = 0; }
+            IsSupported = false;
+            HasShadowFbo = false;
+            HasPostFbo = false;
+            _initialized = false;
+        }
+
+        public void Dispose() => ReleaseGlResources();
+
+        private static float[] NormalizeVec3(float x, float y, float z)
+        {
+            float l = (float)Math.Sqrt(x * x + y * y + z * z);
+            return new[] { x / l, y / l, z / l };
+        }
+
+        #region GLSL 1.20 셰이더 소스 (총 ~3.5 KB ASCII — 외부 파일 0바이트!)
+
+        private const string ShadowVertGlsl = @"
+#version 120
+void main() {
+    gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;
+}";
+
+        private const string ShadowFragGlsl = @"
+#version 120
+void main() { }";
+
+        private const string WorldVertGlsl = @"
+#version 120
+uniform mat4 uInvView;
+uniform mat4 uLightVP;
+varying vec4 vColor;
+varying vec3 vWorldPos;
+varying vec3 vWorldNormal;
+varying vec4 vLightSpacePos;
+
+void main() {
+    vec4 eyePos = gl_ModelViewMatrix * gl_Vertex;
+    vec4 worldPos = uInvView * eyePos;
+    vWorldPos = worldPos.xyz;
+    vWorldNormal = normalize(mat3(uInvView) * (gl_NormalMatrix * gl_Normal));
+    vColor = gl_Color;
+    vLightSpacePos = uLightVP * worldPos;
+    gl_Position = gl_ProjectionMatrix * eyePos;
+}";
+
+        private const string WorldFragGlsl = @"
+#version 120
+uniform vec3 uCamPos;
+uniform vec3 uSunDir;
+uniform float uTime;
+uniform int uUseShadow;
+uniform sampler2D uShadowMap;
+uniform float uRimBoost;
+
+varying vec4 vColor;
+varying vec3 vWorldPos;
+varying vec3 vWorldNormal;
+varying vec4 vLightSpacePos;
+
+float Hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float VNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = Hash21(i);
+    float b = Hash21(i + vec2(1.0, 0.0));
+    float c = Hash21(i + vec2(0.0, 1.0));
+    float d = Hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float SampleShadowPCF(vec4 lsPos, float ndl) {
+    vec3 proj = lsPos.xyz / lsPos.w;
+    proj = proj * 0.5 + 0.5;
+    if (proj.x <= 0.002 || proj.x >= 0.998 || proj.y <= 0.002 || proj.y >= 0.998 || proj.z > 0.999)
+        return 1.0;
+    float bias = max(0.0014, 0.0038 * (1.0 - ndl));
+    float texel = 1.0 / 2048.0;
+    float lit = 0.0;
+    for (int x = -1; x <= 1; x++) {
+        for (int y = -1; y <= 1; y++) {
+            float d = texture2D(uShadowMap, proj.xy + vec2(float(x), float(y)) * texel).r;
+            lit += (proj.z - bias <= d) ? 1.0 : 0.0;
+        }
+    }
+    return mix(0.28, 1.0, lit / 9.0);
+}
+
+void main() {
+    vec3 N = normalize(vWorldNormal);
+    vec3 L = normalize(uSunDir);
+    vec3 V = normalize(uCamPos - vWorldPos);
+    vec3 H = normalize(L + V);
+
+    float ndl = max(dot(N, L), 0.0);
+    float shadow = (uUseShadow == 1) ? SampleShadowPCF(vLightSpacePos, ndl) : 1.0;
+
+    bool isWater = (vWorldPos.y < -0.10) && (vWorldPos.y > -0.22) && (vColor.a < 0.96) && (uRimBoost < 0.5);
+    vec3 baseCol = vColor.rgb;
+    float outAlpha = vColor.a;
+
+    // 1) 지형 프로시저럴 미니어쳐 잔디 플로킹 · 암석 층리 · 곡선 해안 모래사장 & 파도 거품!
+    if (uRimBoost < 0.5 && !isWater) {
+        float nMacro = VNoise(vWorldPos.xz * 0.28);
+        float nMicro = VNoise(vWorldPos.xz * 2.65);
+        float grain = mix(0.88, 1.12, nMacro * 0.65 + nMicro * 0.35);
+        baseCol *= grain;
+        if (N.y < 0.80) {
+            float strata = VNoise(vec2(vWorldPos.x * 0.9 + vWorldPos.z * 0.9, vWorldPos.y * 2.4));
+            baseCol *= mix(0.85, 1.13, strata);
+        }
+        // 연속 높이 등고선 기반 곡선 해변 모래 & 해안선 흰 물보라 (직각 계단 0%!)
+        float shoreWave = (VNoise(vWorldPos.xz * 0.9 + vec2(uTime * 0.45, -uTime * 0.35)) - 0.5) * 0.06;
+        float shoreDist = (vWorldPos.y + shoreWave) - (-0.16);
+        float sandMask = 1.0 - smoothstep(0.02, 0.24, abs(shoreDist));
+        baseCol = mix(baseCol, vec3(0.76, 0.69, 0.50) * grain, sandMask * 0.55);
+        float foamLine = 1.0 - smoothstep(0.0, 0.075, abs(shoreDist + 0.01));
+        baseCol = mix(baseCol, vec3(0.95, 0.99, 1.0), foamLine * 0.72);
+    }
+
+    // 2) 밝고 따뜻한 스튜디오 미니어쳐 반구 조명 (햇살 키 라이트 + 푸른 그림자 보색 대비!)
+    float hemi = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 ambient = mix(vec3(0.30, 0.28, 0.38), vec3(0.68, 0.80, 0.98), hemi);
+    float heightAo = mix(0.84, 1.06, clamp((vWorldPos.y + 1.0) * 0.16, 0.0, 1.0));
+
+    vec3 sunCol = vec3(1.26, 1.15, 0.96);
+    vec3 diffuse = sunCol * ndl * shadow;
+    vec3 shadowTint = mix(vec3(0.74, 0.82, 1.0), vec3(1.0), shadow);
+
+    // 3) 듀얼-로브 미니어쳐 레진/장난감 광택 + 선명한 프레넬 림라이트!
+    float ndh = max(dot(N, H), 0.0);
+    float specBroad = pow(ndh, 16.0) * (0.08 + 0.20 * uRimBoost) * shadow;
+    float specSharp = pow(ndh, 68.0) * (0.04 + 0.42 * uRimBoost) * shadow;
+    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.8);
+    vec3 rim = vec3(0.86, 0.95, 1.0) * fresnel * (0.06 + 0.34 * uRimBoost);
+
+    // 4) 고해상도 프로시저럴 수면: 다중 주파수 잔물결 법선 + 커스틱스 + 부드러운 해안선 물거품!
+    vec3 waterAdd = vec3(0.0);
+    if (isWater) {
+        vec2 wp = vWorldPos.xz;
+        float r1 = VNoise(wp * 1.15 + vec2(uTime * 0.55, uTime * 0.32));
+        float r2 = VNoise(wp * 2.60 - vec2(uTime * 0.42, -uTime * 0.64));
+        float r3 = VNoise(wp * 5.20 + vec2(-uTime * 0.85, uTime * 0.70));
+        float gx = (r1 - r2) * 0.22 + (r3 - 0.5) * 0.10;
+        float gz = (r2 - r3) * 0.22 + (r1 - 0.5) * 0.10;
+        vec3 wN = normalize(vec3(gx, 1.0, gz));
+
+        float wSpec = pow(max(dot(wN, H), 0.0), 56.0) * 0.85 * shadow;
+        float wFres = pow(1.0 - max(dot(wN, V), 0.0), 2.5) * 0.34;
+        float caustic = smoothstep(0.54, 0.86, r1 * 0.55 + r2 * 0.45) * 0.28 * (1.0 - vColor.a * 0.5);
+
+        // 얕은 해안선 가장자리(vColor.a가 낮은 구간)에 유기적으로 넘실거리는 흰 물보라 띠!
+        float shallowFoam = (1.0 - smoothstep(0.24, 0.48, vColor.a)) * smoothstep(0.32, 0.68, r2 + sin(uTime * 2.8 + wp.x * 0.8 + wp.y * 0.8) * 0.14);
+        baseCol = mix(baseCol, vec3(0.92, 0.98, 1.0), shallowFoam * 0.82);
+        outAlpha = clamp(outAlpha + shallowFoam * 0.35, 0.0, 0.96);
+        waterAdd = vec3(0.76, 0.96, 1.0) * (wSpec + wFres + caustic);
+    }
+
+    vec3 col = baseCol * (ambient * heightAo * 0.58 + diffuse * 0.78) * shadowTint + vec3(specBroad + specSharp) * vec3(1.0, 0.97, 0.90) + rim + waterAdd;
+
+    // 원거리 부드러운 미니어쳐 스튜디오 대기 깊이감
+    float dist = length(uCamPos - vWorldPos);
+    float haze = smoothstep(75.0, 210.0, dist) * 0.12;
+    col = mix(col, vec3(0.18, 0.26, 0.38), haze);
+
+    gl_FragColor = vec4(col, outAlpha);
+}";
+
+        private const string PostVertGlsl = @"
+#version 120
+varying vec2 vUv;
+void main() {
+    vUv = gl_MultiTexCoord0.xy;
+    gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;
+}";
+
+        private const string PostFragGlsl = @"
+#version 120
+uniform sampler2D uSceneTex;
+uniform vec2 uTexelSize;
+uniform float uBlurRadius;
+uniform float uTime;
+varying vec2 vUv;
+
+vec3 AcesFilmic(vec3 x) {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+// 경량 FXAA 3.11 안티앨리어싱 — 건물·포탑·경사로·유닛 외곽선 픽셀 계단 현상 제거!
+vec3 SampleFxaa(vec2 uv) {
+    vec3 lumaW = vec3(0.299, 0.587, 0.114);
+    vec3 rgbM  = texture2D(uSceneTex, uv).rgb;
+    vec3 rgbNW = texture2D(uSceneTex, uv + vec2(-1.0, -1.0) * uTexelSize).rgb;
+    vec3 rgbNE = texture2D(uSceneTex, uv + vec2( 1.0, -1.0) * uTexelSize).rgb;
+    vec3 rgbSW = texture2D(uSceneTex, uv + vec2(-1.0,  1.0) * uTexelSize).rgb;
+    vec3 rgbSE = texture2D(uSceneTex, uv + vec2( 1.0,  1.0) * uTexelSize).rgb;
+
+    float lM  = dot(rgbM,  lumaW);
+    float lNW = dot(rgbNW, lumaW);
+    float lNE = dot(rgbNE, lumaW);
+    float lSW = dot(rgbSW, lumaW);
+    float lSE = dot(rgbSE, lumaW);
+
+    float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
+    float lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
+    if (lMax - lMin < max(0.0312, lMax * 0.10)) return rgbM;
+
+    vec2 dir;
+    dir.x = -((lNW + lNE) - (lSW + lSE));
+    dir.y =  ((lNW + lSW) - (lNE + lSE));
+    float dirReduce = max((lNW + lNE + lSW + lSE) * 0.03125, 0.0078125);
+    float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+    dir = clamp(dir * rcpDirMin, vec2(-8.0), vec2(8.0)) * uTexelSize;
+
+    vec3 rgbA = 0.5 * (
+        texture2D(uSceneTex, clamp(uv + dir * (1.0 / 3.0 - 0.5), vec2(0.001), vec2(0.999))).rgb +
+        texture2D(uSceneTex, clamp(uv + dir * (2.0 / 3.0 - 0.5), vec2(0.001), vec2(0.999))).rgb);
+    vec3 rgbB = rgbA * 0.5 + 0.25 * (
+        texture2D(uSceneTex, clamp(uv + dir * -0.5, vec2(0.001), vec2(0.999))).rgb +
+        texture2D(uSceneTex, clamp(uv + dir *  0.5, vec2(0.001), vec2(0.999))).rgb);
+
+    float lB = dot(rgbB, lumaW);
+    return (lB < lMin || lB > lMax) ? rgbA : rgbB;
+}
+
+void main() {
+    // 1) 틸트시프트(Tilt-Shift) 미니어쳐 초점 밴드 + 중앙 영역 FXAA 안티앨리어싱!
+    float distFromFocus = abs(vUv.y - 0.47);
+    float blurAmt = smoothstep(0.13, 0.46, distFromFocus);
+    float rad = blurAmt * uBlurRadius;
+
+    vec3 col;
+    if (rad > 0.35) {
+        vec3 acc = vec3(0.0);
+        float wSum = 0.0;
+        const float golden = 2.3999632;
+        for (int i = 0; i < 20; i++) {
+            float fi = float(i);
+            float r = sqrt((fi + 0.5) / 20.0) * rad;
+            float a = fi * golden;
+            vec2 off = vec2(cos(a), sin(a)) * r * uTexelSize;
+            vec3 s = texture2D(uSceneTex, clamp(vUv + off, vec2(0.001), vec2(0.999))).rgb;
+            float luma = dot(s, vec3(0.299, 0.587, 0.114));
+            float w = 1.0 + smoothstep(0.45, 1.0, luma) * 1.65;
+            acc += s * w;
+            wSum += w;
+        }
+        col = acc / max(0.0001, wSum);
+    } else {
+        col = SampleFxaa(vUv);
+    }
+
+    // 2) 8-tap 마이크로 블룸 (수정·레이저·쉴드·스톰·핵 폭발에 몽환적 미니어쳐 광택 후광)
+    vec3 bloom = vec3(0.0);
+    vec2 b1 = uTexelSize * 2.6;
+    vec2 b2 = uTexelSize * 5.8;
+    bloom += max(texture2D(uSceneTex, clamp(vUv + vec2( b1.x,  b1.y), vec2(0.001), vec2(0.999))).rgb - vec3(0.72), vec3(0.0));
+    bloom += max(texture2D(uSceneTex, clamp(vUv + vec2(-b1.x,  b1.y), vec2(0.001), vec2(0.999))).rgb - vec3(0.72), vec3(0.0));
+    bloom += max(texture2D(uSceneTex, clamp(vUv + vec2( b1.x, -b1.y), vec2(0.001), vec2(0.999))).rgb - vec3(0.72), vec3(0.0));
+    bloom += max(texture2D(uSceneTex, clamp(vUv + vec2(-b1.x, -b1.y), vec2(0.001), vec2(0.999))).rgb - vec3(0.72), vec3(0.0));
+    bloom += max(texture2D(uSceneTex, clamp(vUv + vec2( b2.x,  0.0),  vec2(0.001), vec2(0.999))).rgb - vec3(0.74), vec3(0.0)) * 0.65;
+    bloom += max(texture2D(uSceneTex, clamp(vUv + vec2(-b2.x,  0.0),  vec2(0.001), vec2(0.999))).rgb - vec3(0.74), vec3(0.0)) * 0.65;
+    bloom += max(texture2D(uSceneTex, clamp(vUv + vec2( 0.0,   b2.y), vec2(0.001), vec2(0.999))).rgb - vec3(0.74), vec3(0.0)) * 0.65;
+    bloom += max(texture2D(uSceneTex, clamp(vUv + vec2( 0.0,  -b2.y), vec2(0.001), vec2(0.999))).rgb - vec3(0.74), vec3(0.0)) * 0.65;
+    col += bloom * 0.16;
+
+    // 3) ACES 필르믹 톤매핑 + 미니어쳐 장난감 색감 보정 (따뜻한 햇살 + 생생한 채도 + 부드러운 렌즈 비네팅)
+    col = mix(col, AcesFilmic(col * 1.12), 0.65);
+    float lum = dot(col, vec3(0.299, 0.587, 0.114));
+    col = mix(vec3(lum), col, 1.24);
+    col *= vec3(1.03, 1.01, 0.98);
+
+    vec2 vc = (vUv - 0.5) * vec2(1.12, 1.04);
+    float vig = 1.0 - smoothstep(0.52, 1.10, length(vc)) * 0.22;
+    col *= vig;
+
+    gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}";
+
+        #endregion
+    }
+}

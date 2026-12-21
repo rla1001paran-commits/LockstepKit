@@ -55,12 +55,15 @@ namespace LockstepKit.Playtest
         Yamato = 3,
         GuardianAcid = 4,
         BounceGlaive = 5,
+        HaloRocket = 6,   // 발키리 대공 광역 미사일
+        AcidSpore = 7,    // 디바우러 대공 산성 포자
     }
 
     public enum SpellZoneKind : byte
     {
         PsionicStorm = 0,
         Plague = 1,
+        NuclearStrike = 2, // 고스트 핵미사일 카운트다운 → 500 폭발!
     }
 
     public enum UnitKind
@@ -79,7 +82,7 @@ namespace LockstepKit.Playtest
         Heavy = 14,
         Range = 7,
 
-        // ── 테란 전투 유닛 (10..17) ──
+        // ── 테란 전투 유닛 (10..19, 27) ──
         Marine = 10,
         Firebat = 11,
         Medic = 12,
@@ -88,8 +91,11 @@ namespace LockstepKit.Playtest
         Goliath = 15,
         Wraith = 16,
         Battlecruiser = 17,
+        Ghost = 18,
+        ScienceVessel = 19,
+        Valkyrie = 27,
 
-        // ── 프로토스 전투 유닛 (20..26) ──
+        // ── 프로토스 전투 유닛 (20..26, 28..29, 38, 45..46) ──
         Zealot = 20,
         Dragoon = 21,
         HighTemplar = 22,
@@ -97,8 +103,13 @@ namespace LockstepKit.Playtest
         Reaver = 24,
         Corsair = 25,
         Carrier = 26,
+        Scout = 28,
+        DarkArchon = 29,
+        Arbiter = 38,
+        DarkTemplar = 45,
+        Observer = 46,
 
-        // ── 저그 전투 유닛 (30..37) ──
+        // ── 저그 전투 유닛 (30..37, 39, 42..43, 47) ──
         Zergling = 30,
         Hydralisk = 31,
         Lurker = 32,
@@ -107,10 +118,15 @@ namespace LockstepKit.Playtest
         Mutalisk = 35,
         Guardian = 36,
         Scourge = 37,
+        Devourer = 39,
+        Queen = 42,
+        InfestedTerran = 43,
+        Overlord = 47,
 
-        // ── 소환/매설 서브 엔티티 (40..41) ──
+        // ── 소환/매설 서브 엔티티 (40..41, 44) ──
         SpiderMine = 40,
         Interceptor = 41,
+        Broodling = 44,
     }
 
     public readonly struct UnitSpec
@@ -222,7 +238,7 @@ namespace LockstepKit.Playtest
     public static class StarCraftSpecs
     {
         public const int MaxPlayers = 8;
-        public const int MaxMixSlots = 8;
+        public const int MaxMixSlots = 12;
 
         // ── 시즈 탱크 시즈 모드 상수 ──
         public const int SiegeDamage = 70;
@@ -256,25 +272,71 @@ namespace LockstepKit.Playtest
         public const int PlagueDurationTicks = 240;
         public const int CarrierMaxInterceptors = 6;
 
+        // ── 신규 9종 마법·기믹 상수 (100% 정수 결정론) ──
+        public const int LockdownEnergyCost = 1000;      // 100
+        public const int LockdownDurationTicks = 130;    // 6.5초 기계 정지
+        public const int NukeEnergyCost = 1750;          // 175 (핵미사일)
+        public const int NukeCountdownTicks = 80;        // 4.0초 조준 레이저 후 착탄
+        public const int NukeDamage = 500;
+        public const int NukeRadiusMm = 11_500;          // 11.5m 초대형 폭발!
+
+        public const int MatrixEnergyCost = 1000;        // 100
+        public const int MatrixShieldHp = 250;
+        public const int MatrixDurationTicks = 240;      // 12초
+        public const int IrradiateEnergyCost = 750;      // 75
+        public const int IrradiateDurationTicks = 180;   // 9초
+        public const int IrradiateRadiusMm = 3_200;
+        public const int EmpEnergyCost = 1000;           // 100
+        public const int EmpRadiusMm = 5_200;
+
+        public const int FeedbackEnergyCost = 500;       // 50
+        public const int MaelstromEnergyCost = 1000;     // 100
+        public const int MaelstromRadiusMm = 4_000;
+        public const int MaelstromDurationTicks = 100;   // 5초 생체 마비
+        public const int MindControlEnergyCost = 1500;   // 150 (쉴드 0 소모)
+
+        public const int StasisEnergyCost = 1000;        // 100
+        public const int StasisRadiusMm = 4_500;
+        public const int StasisDurationTicks = 160;      // 8초 무적 동결
+        public const int RecallEnergyCost = 1500;        // 150 (아군 최대 8기 소환)
+
+        public const int BroodlingEnergyCost = 1500;     // 150
+        public const int BroodlingLifeTicks = 360;       // 18초 수명
+        public const int EnsnareEnergyCost = 750;        // 75
+        public const int EnsnareRadiusMm = 4_500;
+        public const int EnsnareDurationTicks = 180;     // 9초 이속·공속 둔화
+        public const int AcidSporeRadiusMm = 3_400;
+        public const int AcidSporeDurationTicks = 220;   // 11초 (최대 9중첩)
+        public const int InfestedTerranDamage = 500;
+        public const int InfestedTerranSplashMm = 5_200;
+
+        // ── 클로킹 & 디텍팅 상수 (100% 정수 결정론) ──
+        public const int CloakActivateEnergy = 250;      // 레이스·고스트 은폐 발동 비용 (25)
+        public const int CloakDrainPerTick = 2;          // 은폐 유지 에너지 소모 (0.2/틱 = 4/초)
+        public const int ArbiterCloakRadiusMm = 11_000;  // 아비터 주변 아군 은폐 오라 반경 (11m)
+        public const int DetectorTurretRangeMm = 16_000; // 방어 타워(터렛·캐논·콜로니) 디텍팅 반경 (16m)
+        public const int DetectorMobileRangeMm = 22_000; // 이동 디텍터(베슬·옵저버·오버로드) 반경 (22m)
+        public const int EmpRevealDurationTicks = 160;   // EMP 피격 시 은폐 강제 노출 (8초)
+
         public static readonly UnitKind[] TerranCombat =
         {
-            UnitKind.Marine, UnitKind.Firebat, UnitKind.Medic,
+            UnitKind.Marine, UnitKind.Firebat, UnitKind.Medic, UnitKind.Ghost,
             UnitKind.Vulture, UnitKind.SiegeTank, UnitKind.Goliath,
-            UnitKind.Wraith, UnitKind.Battlecruiser,
+            UnitKind.Wraith, UnitKind.Valkyrie, UnitKind.ScienceVessel, UnitKind.Battlecruiser,
         };
 
         public static readonly UnitKind[] ProtossCombat =
         {
-            UnitKind.Zealot, UnitKind.Dragoon, UnitKind.HighTemplar,
-            UnitKind.Archon, UnitKind.Reaver,
-            UnitKind.Corsair, UnitKind.Carrier,
+            UnitKind.Zealot, UnitKind.Dragoon, UnitKind.HighTemplar, UnitKind.DarkArchon, UnitKind.DarkTemplar,
+            UnitKind.Archon, UnitKind.Reaver, UnitKind.Observer,
+            UnitKind.Corsair, UnitKind.Scout, UnitKind.Arbiter, UnitKind.Carrier,
         };
 
         public static readonly UnitKind[] ZergCombat =
         {
-            UnitKind.Zergling, UnitKind.Hydralisk,
+            UnitKind.Zergling, UnitKind.Hydralisk, UnitKind.InfestedTerran, UnitKind.Overlord,
             UnitKind.Lurker, UnitKind.Ultralisk, UnitKind.Defiler,
-            UnitKind.Mutalisk, UnitKind.Guardian, UnitKind.Scourge,
+            UnitKind.Mutalisk, UnitKind.Guardian, UnitKind.Devourer, UnitKind.Queen, UnitKind.Scourge,
         };
 
         public static UnitKind[] GetRaceCombatUnits(RaceKind race)
@@ -349,7 +411,7 @@ namespace LockstepKit.Playtest
 
         private static UnitSpec[] BuildSpecs()
         {
-            var arr = new UnitSpec[48];
+            var arr = new UnitSpec[52];
 
             // ── 테란 전투 유닛 (스타 브루드워 Fastest 정통 생산시간·이속·공속) ──
             arr[(int)UnitKind.Marine] = new UnitSpec(
@@ -418,7 +480,7 @@ namespace LockstepKit.Playtest
                 UnitKind.Wraith, RaceKind.Terran, "레이", "레이스",
                 UnitKind.Starport, RoleBucket.AirSpecial,
                 costA: 150, costB: 100, trainTicks: 700, spawnCount: 1,
-                maxHp: 120, maxShield: 0, maxEnergy: 0, armor: 0, armorUpg: 1,
+                maxHp: 120, maxShield: 0, maxEnergy: 2000, armor: 0, armorUpg: 1,
                 UnitSize.Large, radiusMm: 920, speedMm: 345, turnRate: 18, isFlying: true, isBio: false,
                 gDmg: 8, gUpg: 1, DamageType.Normal, gRange: 9_600, gCd: 25,
                 aDmg: 20, aUpg: 2, DamageType.Explosive, aRange: 10_500, aCd: 20,
@@ -618,6 +680,145 @@ namespace LockstepKit.Playtest
                 aDmg: 6, aUpg: 1, DamageType.Normal, aRange: 4_200, aCd: 22,
                 cr: 1.0f, cg: 0.90f, cb: 0.40f);
 
+            // ── 신규 추가 9종 스타크래프트 전투·마법 유닛 + 브루들링 ──
+            arr[(int)UnitKind.Ghost] = new UnitSpec(
+                UnitKind.Ghost, RaceKind.Terran, "고스", "고스트",
+                UnitKind.Barracks, RoleBucket.Ranged,
+                costA: 25, costB: 75, trainTicks: 540, spawnCount: 1,
+                maxHp: 45, maxShield: 0, maxEnergy: 2000, armor: 0, armorUpg: 1,
+                UnitSize.Small, radiusMm: 680, speedMm: 250, turnRate: 24, isFlying: false, isBio: true,
+                gDmg: 10, gUpg: 1, DamageType.Concussive, gRange: 12_800, gCd: 20,
+                aDmg: 10, aUpg: 1, DamageType.Concussive, aRange: 12_800, aCd: 20,
+                cr: 0.72f, cg: 0.78f, cb: 0.94f);
+
+            arr[(int)UnitKind.Valkyrie] = new UnitSpec(
+                UnitKind.Valkyrie, RaceKind.Terran, "발키", "발키리",
+                UnitKind.Starport, RoleBucket.AirSpecial,
+                costA: 250, costB: 125, trainTicks: 620, spawnCount: 1,
+                maxHp: 200, maxShield: 0, maxEnergy: 0, armor: 2, armorUpg: 1,
+                UnitSize.Large, radiusMm: 1_050, speedMm: 330, turnRate: 18, isFlying: true, isBio: false,
+                gDmg: 0, gUpg: 0, DamageType.Normal, gRange: 0, gCd: 0,
+                aDmg: 42, aUpg: 6, DamageType.Explosive, aRange: 11_500, aCd: 34,
+                splash: SplashKind.Radial, splashRadius: 3_800,
+                usesProj: true, proj: ProjectileKind.HaloRocket,
+                cr: 0.98f, cg: 0.52f, cb: 0.30f);
+
+            arr[(int)UnitKind.ScienceVessel] = new UnitSpec(
+                UnitKind.ScienceVessel, RaceKind.Terran, "베슬", "사이언스 베슬",
+                UnitKind.Starport, RoleBucket.AirSpecial,
+                costA: 100, costB: 225, trainTicks: 840, spawnCount: 1,
+                maxHp: 200, maxShield: 0, maxEnergy: 2000, armor: 1, armorUpg: 1,
+                UnitSize.Large, radiusMm: 1_120, speedMm: 270, turnRate: 16, isFlying: true, isBio: false,
+                gDmg: 0, gUpg: 0, DamageType.Spell, gRange: 0, gCd: 0,
+                aDmg: 0, aUpg: 0, DamageType.Spell, aRange: 0, aCd: 0,
+                cr: 0.48f, cg: 0.96f, cb: 0.72f);
+
+            arr[(int)UnitKind.Scout] = new UnitSpec(
+                UnitKind.Scout, RaceKind.Protoss, "스카", "스카웃",
+                UnitKind.Starport, RoleBucket.AirSpecial,
+                costA: 275, costB: 125, trainTicks: 840, spawnCount: 1,
+                maxHp: 150, maxShield: 100, maxEnergy: 0, armor: 0, armorUpg: 1,
+                UnitSize.Large, radiusMm: 960, speedMm: 350, turnRate: 20, isFlying: true, isBio: false,
+                gDmg: 8, gUpg: 1, DamageType.Normal, gRange: 8_200, gCd: 25,
+                aDmg: 28, aUpg: 2, DamageType.Explosive, aRange: 10_200, aCd: 20,
+                usesProj: true, proj: ProjectileKind.Missile,
+                cr: 0.98f, cg: 0.78f, cb: 0.28f);
+
+            arr[(int)UnitKind.DarkArchon] = new UnitSpec(
+                UnitKind.DarkArchon, RaceKind.Protoss, "다아", "다크 아콘",
+                UnitKind.Barracks, RoleBucket.AirSpecial,
+                costA: 250, costB: 200, trainTicks: 760, spawnCount: 1,
+                maxHp: 25, maxShield: 200, maxEnergy: 2000, armor: 1, armorUpg: 1,
+                UnitSize.Large, radiusMm: 1_000, speedMm: 265, turnRate: 20, isFlying: false, isBio: false,
+                gDmg: 0, gUpg: 0, DamageType.Spell, gRange: 0, gCd: 0,
+                aDmg: 0, aUpg: 0, DamageType.Spell, aRange: 0, aCd: 0,
+                cr: 0.96f, cg: 0.22f, cb: 0.42f);
+
+            arr[(int)UnitKind.Arbiter] = new UnitSpec(
+                UnitKind.Arbiter, RaceKind.Protoss, "아비", "아비터",
+                UnitKind.Starport, RoleBucket.AirSpecial,
+                costA: 100, costB: 350, trainTicks: 1450, spawnCount: 1,
+                maxHp: 200, maxShield: 150, maxEnergy: 2000, armor: 1, armorUpg: 1,
+                UnitSize.Large, radiusMm: 1_150, speedMm: 265, turnRate: 16, isFlying: true, isBio: false,
+                gDmg: 10, gUpg: 1, DamageType.Explosive, gRange: 9_800, gCd: 34,
+                aDmg: 10, aUpg: 1, DamageType.Explosive, aRange: 9_800, aCd: 34,
+                usesProj: true, proj: ProjectileKind.DragoonBolt,
+                cr: 0.36f, cg: 0.86f, cb: 1.0f);
+
+            arr[(int)UnitKind.Devourer] = new UnitSpec(
+                UnitKind.Devourer, RaceKind.Zerg, "디바", "디바우러",
+                UnitKind.Starport, RoleBucket.AirSpecial,
+                costA: 250, costB: 150, trainTicks: 720, spawnCount: 1,
+                maxHp: 250, maxShield: 0, maxEnergy: 0, armor: 2, armorUpg: 1,
+                UnitSize.Large, radiusMm: 1_080, speedMm: 260, turnRate: 16, isFlying: true, isBio: true,
+                gDmg: 0, gUpg: 0, DamageType.Normal, gRange: 0, gCd: 0,
+                aDmg: 25, aUpg: 2, DamageType.Explosive, aRange: 11_500, aCd: 48,
+                splash: SplashKind.Radial, splashRadius: AcidSporeRadiusMm,
+                usesProj: true, proj: ProjectileKind.AcidSpore,
+                cr: 0.62f, cg: 0.28f, cb: 0.96f);
+
+            arr[(int)UnitKind.Queen] = new UnitSpec(
+                UnitKind.Queen, RaceKind.Zerg, "퀸", "퀸",
+                UnitKind.Starport, RoleBucket.AirSpecial,
+                costA: 100, costB: 100, trainTicks: 540, spawnCount: 1,
+                maxHp: 120, maxShield: 0, maxEnergy: 2000, armor: 0, armorUpg: 1,
+                UnitSize.Medium, radiusMm: 920, speedMm: 340, turnRate: 20, isFlying: true, isBio: true,
+                gDmg: 0, gUpg: 0, DamageType.Spell, gRange: 0, gCd: 0,
+                aDmg: 0, aUpg: 0, DamageType.Spell, aRange: 0, aCd: 0,
+                cr: 0.92f, cg: 0.56f, cb: 0.98f);
+
+            arr[(int)UnitKind.InfestedTerran] = new UnitSpec(
+                UnitKind.InfestedTerran, RaceKind.Zerg, "감테", "감염된 테란",
+                UnitKind.Barracks, RoleBucket.Frontline,
+                costA: 100, costB: 50, trainTicks: 420, spawnCount: 1,
+                maxHp: 60, maxShield: 0, maxEnergy: 0, armor: 0, armorUpg: 1,
+                UnitSize.Small, radiusMm: 720, speedMm: 300, turnRate: 24, isFlying: false, isBio: true,
+                gDmg: InfestedTerranDamage, gUpg: 0, DamageType.Explosive, gRange: 2_200, gCd: 10,
+                aDmg: 0, aUpg: 0, DamageType.Normal, aRange: 0, aCd: 0,
+                splash: SplashKind.Radial, splashRadius: InfestedTerranSplashMm,
+                isSuicide: true, cr: 0.98f, cg: 0.34f, cb: 0.24f);
+
+            arr[(int)UnitKind.Broodling] = new UnitSpec(
+                UnitKind.Broodling, RaceKind.Zerg, "브루", "브루들링",
+                UnitKind.Barracks, RoleBucket.Frontline,
+                costA: 0, costB: 0, trainTicks: 10, spawnCount: 1,
+                maxHp: 30, maxShield: 0, maxEnergy: 0, armor: 0, armorUpg: 1,
+                UnitSize.Small, radiusMm: 520, speedMm: 360, turnRate: 28, isFlying: false, isBio: true,
+                gDmg: 4, gUpg: 1, DamageType.Normal, gRange: 2_300, gCd: 12,
+                aDmg: 0, aUpg: 0, DamageType.Normal, aRange: 0, aCd: 0,
+                cr: 0.72f, cg: 0.96f, cb: 0.36f);
+
+            // ── 은폐 · 디텍팅 신규 3종 (다크 템플러 · 옵저버 · 오버로드) ──
+            arr[(int)UnitKind.DarkTemplar] = new UnitSpec(
+                UnitKind.DarkTemplar, RaceKind.Protoss, "다템", "다크 템플러",
+                UnitKind.Barracks, RoleBucket.Frontline,
+                costA: 125, costB: 100, trainTicks: 540, spawnCount: 1,
+                maxHp: 80, maxShield: 40, maxEnergy: 0, armor: 1, armorUpg: 1,
+                UnitSize.Small, radiusMm: 740, speedMm: 295, turnRate: 26, isFlying: false, isBio: true,
+                gDmg: 40, gUpg: 3, DamageType.Normal, gRange: 2_700, gCd: 25,
+                aDmg: 0, aUpg: 0, DamageType.Normal, aRange: 0, aCd: 0,
+                cr: 0.44f, cg: 0.86f, cb: 0.82f);
+
+            arr[(int)UnitKind.Observer] = new UnitSpec(
+                UnitKind.Observer, RaceKind.Protoss, "옵저", "옵저버",
+                UnitKind.Factory, RoleBucket.AirSpecial,
+                costA: 25, costB: 75, trainTicks: 480, spawnCount: 1,
+                maxHp: 40, maxShield: 20, maxEnergy: 0, armor: 0, armorUpg: 1,
+                UnitSize.Small, radiusMm: 620, speedMm: 270, turnRate: 24, isFlying: true, isBio: false,
+                gDmg: 0, gUpg: 0, DamageType.Normal, gRange: 0, gCd: 0,
+                aDmg: 0, aUpg: 0, DamageType.Normal, aRange: 0, aCd: 0,
+                cr: 0.56f, cg: 0.94f, cb: 1.0f);
+
+            arr[(int)UnitKind.Overlord] = new UnitSpec(
+                UnitKind.Overlord, RaceKind.Zerg, "오버", "오버로드",
+                UnitKind.Barracks, RoleBucket.AirSpecial,
+                costA: 100, costB: 0, trainTicks: 480, spawnCount: 1,
+                maxHp: 200, maxShield: 0, maxEnergy: 0, armor: 0, armorUpg: 1,
+                UnitSize.Large, radiusMm: 1_050, speedMm: 185, turnRate: 14, isFlying: true, isBio: true,
+                gDmg: 0, gUpg: 0, DamageType.Normal, gRange: 0, gCd: 0,
+                aDmg: 0, aUpg: 0, DamageType.Normal, aRange: 0, aCd: 0,
+                cr: 0.74f, cg: 0.46f, cb: 0.28f);
+
             return arr;
         }
 
@@ -636,13 +837,31 @@ namespace LockstepKit.Playtest
         }
 
         public static bool IsSubEntity(UnitKind kind)
-            => kind == UnitKind.SpiderMine || kind == UnitKind.Interceptor;
+            => kind == UnitKind.SpiderMine || kind == UnitKind.Interceptor || kind == UnitKind.Broodling;
 
         public static bool IsPlayableCombatUnit(UnitKind kind)
             => HasCombatSpec(kind) && !IsSubEntity(kind);
 
         public static bool IsFlying(UnitKind kind)
             => HasCombatSpec(kind) && _specs[(int)kind].IsFlying;
+
+        public static bool IsDetectorKind(UnitKind kind)
+            => kind == UnitKind.Turret || kind == UnitKind.ScienceVessel
+            || kind == UnitKind.Observer || kind == UnitKind.Overlord;
+
+        public static int GetDetectorRangeMm(UnitKind kind)
+        {
+            if (kind == UnitKind.Turret) return DetectorTurretRangeMm;
+            if (kind == UnitKind.ScienceVessel || kind == UnitKind.Observer || kind == UnitKind.Overlord)
+                return DetectorMobileRangeMm;
+            return 0;
+        }
+
+        public static bool IsPermanentCloakKind(UnitKind kind)
+            => kind == UnitKind.DarkTemplar || kind == UnitKind.Observer;
+
+        public static bool CanActiveCloak(UnitKind kind)
+            => kind == UnitKind.Wraith || kind == UnitKind.Ghost;
 
         public static int GetRaceCombatSlotIndex(RaceKind race, UnitKind kind)
         {
@@ -734,13 +953,13 @@ namespace LockstepKit.Playtest
                 case UnitKind.Base:
                     return "자원 반납 · 일꾼 자동 생성 (13.5초/1기)";
                 case UnitKind.Barracks:
-                    return race == RaceKind.Protoss ? "1티어 생산 (질럿·드라군·하템)" : (race == RaceKind.Zerg ? "1티어 생산 (저글링·히드라)" : "1티어 생산 (마린·파이어뱃·메딕)");
+                    return race == RaceKind.Protoss ? "1티어 생산 (질럿·드라군·하템·다크아콘·다템)" : (race == RaceKind.Zerg ? "1티어 생산 (저글링·히드라·감테·오버로드)" : "1티어 생산 (마린·파이어뱃·메딕·고스트)");
                 case UnitKind.Factory:
-                    return race == RaceKind.Protoss ? "2티어 생산 (아콘·리버)" : (race == RaceKind.Zerg ? "2티어 생산 (러커·울트라·디파일러)" : "2티어 생산 (벌처·탱크·골리앗)");
+                    return race == RaceKind.Protoss ? "2티어 생산 (아콘·리버·옵저버)" : (race == RaceKind.Zerg ? "2티어 생산 (러커·울트라·디파일러)" : "2티어 생산 (벌처·탱크·골리앗)");
                 case UnitKind.Starport:
-                    return race == RaceKind.Protoss ? "공중 생산 (커세어·캐리어)" : (race == RaceKind.Zerg ? "공중 생산 (뮤탈·가디언·스커지)" : "공중 생산 (레이스·배틀크루저)");
+                    return race == RaceKind.Protoss ? "공중 생산 (커세어·스카웃·아비터·캐리어)" : (race == RaceKind.Zerg ? "공중 생산 (뮤탈·가디언·디바우러·퀸·스커지)" : "공중 생산 (레이스·발키리·베슬·배틀)");
                 case UnitKind.Turret:
-                    return race == RaceKind.Protoss ? "고정 방어 · 지/공 양용 + 쉴드" : (race == RaceKind.Zerg ? "고정 방어 · 대지 고화력 + 대공" : "고정 방어 · 대공 특화 미사일");
+                    return race == RaceKind.Protoss ? "디텍터(16m) · 지/공 양용 + 쉴드" : (race == RaceKind.Zerg ? "디텍터(16m) · 대지 고화력 + 대공" : "디텍터(16m) · 대공 특화 미사일");
                 case UnitKind.Worker:
                     return "미네랄·가스 채집 및 건물 건설";
                 case UnitKind.Marine:
@@ -758,7 +977,7 @@ namespace LockstepKit.Playtest
                 case UnitKind.Goliath:
                     return "대공 장사거리 폭발 미사일 (공업 +4)";
                 case UnitKind.Wraith:
-                    return "고속 공중 전투기 · 대공 폭발 미사일";
+                    return "[D] 클로킹(에너지 지속 소모) · 고속 대공 폭발 미사일";
                 case UnitKind.Battlecruiser:
                     return "[D] 야마토 포 (에너지 150 · 260 스펠 투사체)";
                 case UnitKind.Zealot:
@@ -781,8 +1000,8 @@ namespace LockstepKit.Playtest
                     return "저그 자연 재생 · 지/공 만능 폭발 원거리";
                 case UnitKind.Lurker:
                     return isBurrowed
-                        ? "[D] 버로우 해제 · 직선 관통 가시 스플래시"
-                        : "[D] 버로우 매복 (매복 시 직선 관통 가시 공격)";
+                        ? "[D] 버로우 해제 · 매복 은폐 + 직선 관통 가시 스플래시"
+                        : "[D] 버로우 매복 (매복 시 은폐 + 직선 관통 가시 공격)";
                 case UnitKind.Ultralisk:
                     return "초고체력 400 · 방업 +2 키틴질 장갑 근접 탱커";
                 case UnitKind.Defiler:
@@ -794,9 +1013,35 @@ namespace LockstepKit.Playtest
                 case UnitKind.Scourge:
                     return "1회 생산 2기 동시 부화 · 대공 110 자폭";
                 case UnitKind.SpiderMine:
-                    return "지상 적 접근 시 추격 자폭 (125 폭발 스플래시)";
+                    return "매설 은폐 · 지상 적 접근 시 추격 자폭 (125 폭발 스플래시)";
                 case UnitKind.Interceptor:
                     return "캐리어 소속 소형 공중 드론 (지/공 사격)";
+                case UnitKind.Ghost:
+                    return "[D] 클로킹 · 락다운(기계 정지) · 에너지175 핵미사일(500 광역)";
+                case UnitKind.Valkyrie:
+                    return "대공 전용 할로 로켓 · 공중 폭발 원형 스플래시(42)";
+                case UnitKind.ScienceVessel:
+                    return "디텍터(22m) · [D] 매트릭스 · 이레디에이트 · EMP(은폐 해제)";
+                case UnitKind.Scout:
+                    return "고속 공중 · 대공 초강력 폭발 미사일(28) + 대지 레이저";
+                case UnitKind.DarkArchon:
+                    return "[D] 피드백 · 마엘스트롬(생체마비) · 마인드컨트롤(적 유닛 탈취)";
+                case UnitKind.Arbiter:
+                    return "주변 아군 은폐 필드(11m) · [D] 스테이시스 · 리콜";
+                case UnitKind.Devourer:
+                    return "대공 산성 포자(최대 9중첩 · 피격+1 & 공속둔화)";
+                case UnitKind.Queen:
+                    return "[D] 브루들링(지상 즉사+2기 소환) · 인스네어(둔화+은폐노출)";
+                case UnitKind.InfestedTerran:
+                    return "지상 자폭 특공대 · 500 폭발 초대형 스플래시(5.2m)";
+                case UnitKind.Broodling:
+                    return "퀸이 소환한 고속 근접 유기체 (18초 후 소멸)";
+                case UnitKind.DarkTemplar:
+                    return "영구 은폐 암살자 · 막강한 근접 40 일반 공격";
+                case UnitKind.Observer:
+                    return "영구 은폐 이동 디텍터(22m) · 초광역 정찰(26m)";
+                case UnitKind.Overlord:
+                    return "저그 이동 디텍터(22m) · 고체력 공중 정찰기(26m)";
                 default:
                     return "";
             }

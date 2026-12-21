@@ -65,6 +65,29 @@ namespace LockstepKit.Playtest.Rendering
         public const uint GL_TEXTURE_ENV_MODE = 0x2200;
         public const int GL_MODULATE = 0x2100;
         public const uint GL_SCISSOR_TEST = 0x0C11;
+        public const uint GL_POLYGON_OFFSET_FILL = 0x8037;
+
+        public const uint GL_NONE = 0;
+        public const uint GL_FRONT = 0x0404;
+        public const uint GL_FLOAT = 0x1406;
+        public const uint GL_DEPTH_COMPONENT = 0x1902;
+        public const int GL_DEPTH_COMPONENT24 = 0x81A6;
+        public const int GL_CLAMP_TO_EDGE = 0x812F;
+        public const int GL_CLAMP_TO_BORDER = 0x812D;
+        public const uint GL_TEXTURE_BORDER_COLOR = 0x1004;
+        public const uint GL_TEXTURE0 = 0x84C0;
+        public const uint GL_TEXTURE1 = 0x84C1;
+
+        public const uint GL_FRAGMENT_SHADER = 0x8B30;
+        public const uint GL_VERTEX_SHADER = 0x8B31;
+        public const uint GL_COMPILE_STATUS = 0x8B81;
+        public const uint GL_LINK_STATUS = 0x8B82;
+
+        public const uint GL_FRAMEBUFFER = 0x8D40;
+        public const uint GL_RENDERBUFFER = 0x8D41;
+        public const uint GL_COLOR_ATTACHMENT0 = 0x8CE0;
+        public const uint GL_DEPTH_ATTACHMENT = 0x8D00;
+        public const uint GL_FRAMEBUFFER_COMPLETE = 0x8CD5;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct PIXELFORMATDESCRIPTOR
@@ -107,9 +130,13 @@ namespace LockstepKit.Playtest.Rendering
         [DllImport("opengl32.dll")] public static extern IntPtr wglCreateContext(IntPtr hdc);
         [DllImport("opengl32.dll")] public static extern bool wglDeleteContext(IntPtr hglrc);
         [DllImport("opengl32.dll")] public static extern bool wglMakeCurrent(IntPtr hdc, IntPtr hglrc);
+        [DllImport("opengl32.dll", CharSet = CharSet.Ansi, ExactSpelling = true)]
+        public static extern IntPtr wglGetProcAddress(string procName);
 
         [DllImport("opengl32.dll")] public static extern void glViewport(int x, int y, int width, int height);
+        [DllImport("opengl32.dll")] public static extern void glDrawBuffer(uint mode);
         [DllImport("opengl32.dll")] public static extern void glReadBuffer(uint mode);
+        [DllImport("opengl32.dll")] public static extern void glCullFace(uint mode);
         [DllImport("opengl32.dll")] public static extern void glPixelStorei(uint pname, int param);
         [DllImport("opengl32.dll")] public static extern void glReadPixels(int x, int y, int width, int height, uint format, uint type, byte[] pixels);
         [DllImport("opengl32.dll")] public static extern void glFinish();
@@ -118,6 +145,7 @@ namespace LockstepKit.Playtest.Rendering
         [DllImport("opengl32.dll")] public static extern void glEnable(uint cap);
         [DllImport("opengl32.dll")] public static extern void glDisable(uint cap);
         [DllImport("opengl32.dll")] public static extern void glDepthFunc(uint func);
+        [DllImport("opengl32.dll")] public static extern void glPolygonOffset(float factor, float units);
         [DllImport("opengl32.dll")] public static extern void glDepthMask(bool flag);
         [DllImport("opengl32.dll")] public static extern void glBlendFunc(uint sfactor, uint dfactor);
         [DllImport("opengl32.dll")] public static extern void glShadeModel(uint mode);
@@ -154,10 +182,149 @@ namespace LockstepKit.Playtest.Rendering
         [DllImport("opengl32.dll")] public static extern void glBindTexture(uint target, uint texture);
         [DllImport("opengl32.dll")] public static extern void glDeleteTextures(int n, uint[] textures);
         [DllImport("opengl32.dll")] public static extern void glTexParameteri(uint target, uint pname, int param);
+        [DllImport("opengl32.dll")] public static extern void glTexParameterfv(uint target, uint pname, float[] param);
         [DllImport("opengl32.dll")] public static extern void glTexEnvi(uint target, uint pname, int param);
         [DllImport("opengl32.dll")] public static extern void glTexImage2D(uint target, int level, int internalformat, int width, int height, int border, uint format, uint type, IntPtr pixels);
         [DllImport("opengl32.dll")] public static extern void glTexCoord2f(float s, float t);
         [DllImport("opengl32.dll")] public static extern void glScissor(int x, int y, int width, int height);
+    }
+
+    /// <summary>
+    /// 외부 NuGet 없이 WGL wglGetProcAddress로 OpenGL 2.0+ GLSL 셰이더 및 FBO(OpenGL 3.0 / EXT) 함수를 동적 바인딩합니다.
+    /// 구형 드라이버에서 미지원 시 안전하게 false를 반환해 기존 고정 파이프라인으로 자동 폴백합니다.
+    /// </summary>
+    internal sealed class GlExt
+    {
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void ActiveTextureDelegate(uint texture);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate uint CreateShaderDelegate(uint type);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void ShaderSourceDelegate(uint shader, int count, string[] source, int[] length);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void CompileShaderDelegate(uint shader);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void GetShaderivDelegate(uint shader, uint pname, out int param);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void GetShaderInfoLogDelegate(uint shader, int maxLength, out int length, System.Text.StringBuilder infoLog);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate uint CreateProgramDelegate();
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void AttachShaderDelegate(uint program, uint shader);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void LinkProgramDelegate(uint program);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void GetProgramivDelegate(uint program, uint pname, out int param);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void GetProgramInfoLogDelegate(uint program, int maxLength, out int length, System.Text.StringBuilder infoLog);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void UseProgramDelegate(uint program);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void DeleteShaderDelegate(uint shader);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void DeleteProgramDelegate(uint program);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int GetUniformLocationDelegate(uint program, [MarshalAs(UnmanagedType.LPStr)] string name);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void Uniform1iDelegate(int location, int v0);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void Uniform1fDelegate(int location, float v0);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void Uniform2fDelegate(int location, float v0, float v1);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void Uniform3fDelegate(int location, float v0, float v1, float v2);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void UniformMatrix4fvDelegate(int location, int count, [MarshalAs(UnmanagedType.I1)] bool transpose, float[] value);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void GenFramebuffersDelegate(int n, uint[] ids);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void BindFramebufferDelegate(uint target, uint framebuffer);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void DeleteFramebuffersDelegate(int n, uint[] ids);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void FramebufferTexture2DDelegate(uint target, uint attachment, uint textarget, uint texture, int level);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void GenRenderbuffersDelegate(int n, uint[] ids);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void BindRenderbufferDelegate(uint target, uint renderbuffer);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void DeleteRenderbuffersDelegate(int n, uint[] ids);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void RenderbufferStorageDelegate(uint target, uint internalformat, int width, int height);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void FramebufferRenderbufferDelegate(uint target, uint attachment, uint renderbuffertarget, uint renderbuffer);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate uint CheckFramebufferStatusDelegate(uint target);
+
+        public ActiveTextureDelegate ActiveTexture;
+        public CreateShaderDelegate CreateShader;
+        public ShaderSourceDelegate ShaderSource;
+        public CompileShaderDelegate CompileShader;
+        public GetShaderivDelegate GetShaderiv;
+        public GetShaderInfoLogDelegate GetShaderInfoLog;
+        public CreateProgramDelegate CreateProgram;
+        public AttachShaderDelegate AttachShader;
+        public LinkProgramDelegate LinkProgram;
+        public GetProgramivDelegate GetProgramiv;
+        public GetProgramInfoLogDelegate GetProgramInfoLog;
+        public UseProgramDelegate UseProgram;
+        public DeleteShaderDelegate DeleteShader;
+        public DeleteProgramDelegate DeleteProgram;
+        public GetUniformLocationDelegate GetUniformLocation;
+        public Uniform1iDelegate Uniform1i;
+        public Uniform1fDelegate Uniform1f;
+        public Uniform2fDelegate Uniform2f;
+        public Uniform3fDelegate Uniform3f;
+        public UniformMatrix4fvDelegate UniformMatrix4fv;
+
+        public GenFramebuffersDelegate GenFramebuffers;
+        public BindFramebufferDelegate BindFramebuffer;
+        public DeleteFramebuffersDelegate DeleteFramebuffers;
+        public FramebufferTexture2DDelegate FramebufferTexture2D;
+        public GenRenderbuffersDelegate GenRenderbuffers;
+        public BindRenderbufferDelegate BindRenderbuffer;
+        public DeleteRenderbuffersDelegate DeleteRenderbuffers;
+        public RenderbufferStorageDelegate RenderbufferStorage;
+        public FramebufferRenderbufferDelegate FramebufferRenderbuffer;
+        public CheckFramebufferStatusDelegate CheckFramebufferStatus;
+
+        public bool HasShaders { get; private set; }
+        public bool HasFbo { get; private set; }
+
+        public bool Load()
+        {
+            ActiveTexture = LoadProc<ActiveTextureDelegate>("glActiveTexture", "glActiveTextureARB");
+            CreateShader = LoadProc<CreateShaderDelegate>("glCreateShader");
+            ShaderSource = LoadProc<ShaderSourceDelegate>("glShaderSource");
+            CompileShader = LoadProc<CompileShaderDelegate>("glCompileShader");
+            GetShaderiv = LoadProc<GetShaderivDelegate>("glGetShaderiv");
+            GetShaderInfoLog = LoadProc<GetShaderInfoLogDelegate>("glGetShaderInfoLog");
+            CreateProgram = LoadProc<CreateProgramDelegate>("glCreateProgram");
+            AttachShader = LoadProc<AttachShaderDelegate>("glAttachShader");
+            LinkProgram = LoadProc<LinkProgramDelegate>("glLinkProgram");
+            GetProgramiv = LoadProc<GetProgramivDelegate>("glGetProgramiv");
+            GetProgramInfoLog = LoadProc<GetProgramInfoLogDelegate>("glGetProgramInfoLog");
+            UseProgram = LoadProc<UseProgramDelegate>("glUseProgram");
+            DeleteShader = LoadProc<DeleteShaderDelegate>("glDeleteShader");
+            DeleteProgram = LoadProc<DeleteProgramDelegate>("glDeleteProgram");
+            GetUniformLocation = LoadProc<GetUniformLocationDelegate>("glGetUniformLocation");
+            Uniform1i = LoadProc<Uniform1iDelegate>("glUniform1i");
+            Uniform1f = LoadProc<Uniform1fDelegate>("glUniform1f");
+            Uniform2f = LoadProc<Uniform2fDelegate>("glUniform2f");
+            Uniform3f = LoadProc<Uniform3fDelegate>("glUniform3f");
+            UniformMatrix4fv = LoadProc<UniformMatrix4fvDelegate>("glUniformMatrix4fv");
+
+            HasShaders = ActiveTexture != null && CreateShader != null && ShaderSource != null &&
+                         CompileShader != null && GetShaderiv != null && CreateProgram != null &&
+                         AttachShader != null && LinkProgram != null && GetProgramiv != null &&
+                         UseProgram != null && GetUniformLocation != null &&
+                         Uniform1i != null && Uniform1f != null && Uniform2f != null &&
+                         Uniform3f != null && UniformMatrix4fv != null;
+
+            GenFramebuffers = LoadProc<GenFramebuffersDelegate>("glGenFramebuffers", "glGenFramebuffersEXT");
+            BindFramebuffer = LoadProc<BindFramebufferDelegate>("glBindFramebuffer", "glBindFramebufferEXT");
+            DeleteFramebuffers = LoadProc<DeleteFramebuffersDelegate>("glDeleteFramebuffers", "glDeleteFramebuffersEXT");
+            FramebufferTexture2D = LoadProc<FramebufferTexture2DDelegate>("glFramebufferTexture2D", "glFramebufferTexture2DEXT");
+            GenRenderbuffers = LoadProc<GenRenderbuffersDelegate>("glGenRenderbuffers", "glGenRenderbuffersEXT");
+            BindRenderbuffer = LoadProc<BindRenderbufferDelegate>("glBindRenderbuffer", "glBindRenderbufferEXT");
+            DeleteRenderbuffers = LoadProc<DeleteRenderbuffersDelegate>("glDeleteRenderbuffers", "glDeleteRenderbuffersEXT");
+            RenderbufferStorage = LoadProc<RenderbufferStorageDelegate>("glRenderbufferStorage", "glRenderbufferStorageEXT");
+            FramebufferRenderbuffer = LoadProc<FramebufferRenderbufferDelegate>("glFramebufferRenderbuffer", "glFramebufferRenderbufferEXT");
+            CheckFramebufferStatus = LoadProc<CheckFramebufferStatusDelegate>("glCheckFramebufferStatus", "glCheckFramebufferStatusEXT");
+
+            HasFbo = GenFramebuffers != null && BindFramebuffer != null && DeleteFramebuffers != null &&
+                     FramebufferTexture2D != null && GenRenderbuffers != null && BindRenderbuffer != null &&
+                     DeleteRenderbuffers != null && RenderbufferStorage != null &&
+                     FramebufferRenderbuffer != null && CheckFramebufferStatus != null;
+
+            return HasShaders;
+        }
+
+        private static T LoadProc<T>(string name, string fallback = null) where T : class
+        {
+            IntPtr p = GlNative.wglGetProcAddress(name);
+            if (!IsValidProc(p) && fallback != null)
+                p = GlNative.wglGetProcAddress(fallback);
+            if (!IsValidProc(p)) return null;
+            return Marshal.GetDelegateForFunctionPointer<T>(p);
+        }
+
+        private static bool IsValidProc(IntPtr p)
+        {
+            long v = p.ToInt64();
+            return v != 0 && v != 1 && v != 2 && v != 3 && v != -1;
+        }
     }
 
     /// <summary>
@@ -166,6 +333,19 @@ namespace LockstepKit.Playtest.Rendering
     internal struct GlMat4
     {
         public float[] M; // 길이 16, OpenGL column-major: M[col * 4 + row]
+
+        public static GlMat4 Ortho(float left, float right, float bottom, float top, float zNear, float zFar)
+        {
+            var m = new float[16];
+            m[0] = 2f / (right - left);
+            m[5] = 2f / (top - bottom);
+            m[10] = -2f / (zFar - zNear);
+            m[12] = -(right + left) / (right - left);
+            m[13] = -(top + bottom) / (top - bottom);
+            m[14] = -(zFar + zNear) / (zFar - zNear);
+            m[15] = 1f;
+            return new GlMat4 { M = m };
+        }
 
         public static GlMat4 Perspective(float fovYDeg, float aspect, float zNear, float zFar)
         {

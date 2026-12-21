@@ -447,7 +447,7 @@ namespace LockstepKit.Playtest
                 w.RegisterSystem(rts);
                 w.Reset(42u);
 
-                // 8인 시작 검증: 각 플레이어 본진 1 + 일꾼 4
+                // 8인 시작 검증: 각 플레이어 본진 1 + 일꾼 4 + 전장의 안개(워포그) 초기 시야 검증
                 for (int pid = 1; pid <= 8; pid++)
                 {
                     if (rts.CountUnitsOfKind(pid, UnitKind.Base) != 1 || rts.CountUnitsOfKind(pid, UnitKind.Worker) != 4)
@@ -455,6 +455,13 @@ namespace LockstepKit.Playtest
                         Console.WriteLine($"[FAIL] P{pid} 시작 병력 오류: Base={rts.CountUnitsOfKind(pid, UnitKind.Base)}, Worker={rts.CountUnitsOfKind(pid, UnitKind.Worker)}");
                         return 1;
                     }
+                }
+                var p1Base = rts.FindBase(1);
+                var p5Base = rts.FindBase(5);
+                if (!rts.FogOfWar.IsVisibleAtMm(1, p1Base.Xmm, p1Base.Ymm) || rts.FogOfWar.IsExploredAtMm(1, p5Base.Xmm, p5Base.Ymm))
+                {
+                    Console.WriteLine("[FAIL] 워포그 초기 시야 오류 (자신 본진 Visible / 원거리 적 본진 Unexplored 위반)");
+                    return 1;
                 }
 
                 // 크기 × 공격타입 상성 검증 (진동형 100/50/25, 폭발형 50/75/100)
@@ -489,6 +496,63 @@ namespace LockstepKit.Playtest
                 if (car.MaxShield <= 0 || muta.IsFlying == false)
                 {
                     Console.WriteLine("[FAIL] 쉴드/공중 속성 오류");
+                    return 1;
+                }
+
+                // 신규 9종(+브루들링) 전투/마법 유닛 기믹 및 스냅샷 해시 결정론 검증
+                var ghost = rts.SpawnUnit(1, UnitKind.Ghost, 120_000, 120_000);
+                var vessel = rts.SpawnUnit(1, UnitKind.ScienceVessel, 121_000, 120_000);
+                var valk = rts.SpawnUnit(1, UnitKind.Valkyrie, 122_000, 120_000);
+                var scout = rts.SpawnUnit(2, UnitKind.Scout, 126_000, 120_000);
+                var da = rts.SpawnUnit(2, UnitKind.DarkArchon, 127_000, 120_000);
+                var arb = rts.SpawnUnit(2, UnitKind.Arbiter, 128_000, 120_000);
+                var dev = rts.SpawnUnit(3, UnitKind.Devourer, 123_000, 125_000);
+                var queen = rts.SpawnUnit(3, UnitKind.Queen, 124_000, 126_000);
+                var infT = rts.SpawnUnit(3, UnitKind.InfestedTerran, 121_500, 121_500);
+                var targetTank = rts.SpawnUnit(1, UnitKind.SiegeTank, 124_000, 124_000);
+                ghost.Energy = 2000; vessel.Energy = 2000; da.Energy = 2000; arb.Energy = 2000; queen.Energy = 2000;
+                rts.IssueSmartSpecialAbility(1, new[] { ghost.Id, vessel.Id }, tick: 121);
+                rts.IssueSmartSpecialAbility(2, new[] { da.Id, arb.Id }, tick: 121);
+                rts.IssueSmartSpecialAbility(3, new[] { queen.Id }, tick: 121);
+                for (int t = 121; t <= 220; t++) w.UpdateTick(t);
+                if (!valk.IsFlying || !scout.IsFlying || !dev.IsFlying || targetTank == null || infT == null)
+                {
+                    Console.WriteLine("[FAIL] 신규 공중/특수 유닛 속성 오류");
+                    return 1;
+                }
+
+                // 클로킹 & 디텍팅(다크 템플러·옵저버·오버로드·레이스 클로킹·아비터 은폐 필드) 검증
+                var dt = rts.SpawnUnit(2, UnitKind.DarkTemplar, 160_000, 160_000);
+                var obs = rts.SpawnUnit(2, UnitKind.Observer, 162_000, 160_000);
+                var ovl = rts.SpawnUnit(3, UnitKind.Overlord, 168_000, 160_000);
+                var wr = rts.SpawnUnit(1, UnitKind.Wraith, 100_000, 100_000);
+                var zlot = rts.SpawnUnit(2, UnitKind.Zealot, 180_000, 180_000);
+                var arbCloak = rts.SpawnUnit(2, UnitKind.Arbiter, 183_000, 180_000);
+                wr.Energy = 1000;
+                rts.IssueSmartSpecialAbility(1, new[] { wr.Id }, tick: 221);
+                w.UpdateTick(221);
+                if (!rts.IsUnitCloaked(dt) || !rts.IsUnitCloaked(obs) || !rts.IsUnitCloaked(wr) || !rts.IsUnitCloaked(zlot))
+                {
+                    Console.WriteLine($"[FAIL] 클로킹 판정 오류: dt={rts.IsUnitCloaked(dt)}, obs={rts.IsUnitCloaked(obs)}, wr={rts.IsUnitCloaked(wr)}, arbZlot={rts.IsUnitCloaked(zlot)}");
+                    return 1;
+                }
+                if (rts.IsUnitDetectedBy(dt, 1) || !rts.IsUnitDetectedBy(dt, 3) || !obs.IsFlying || !ovl.IsFlying || arbCloak == null)
+                {
+                    Console.WriteLine($"[FAIL] 디텍팅 판정 오류: p1DetDt={rts.IsUnitDetectedBy(dt, 1)}, p3OvlDetDt={rts.IsUnitDetectedBy(dt, 3)}");
+                    return 1;
+                }
+                // 스냅샷 직렬화·역직렬화 상태 해시 일치 검증
+                uint hBefore = w.ComputeStateHash();
+                var snapWriter = new LockstepKit.Core.Snapshot.SnapshotWriter();
+                w.WriteSnapshot(snapWriter);
+                var wCopy = new LockstepKit.Simulation.SimulationWorld();
+                var rtsCopy = new PlaytestRtsSystem(wCopy.Random) { ActivePlayerCount = 8 };
+                wCopy.RegisterSystem(rtsCopy);
+                wCopy.ReadSnapshot(new LockstepKit.Core.Snapshot.SnapshotReader(snapWriter.Buffer, snapWriter.Length));
+                uint hAfter = wCopy.ComputeStateHash();
+                if (hBefore != hAfter)
+                {
+                    Console.WriteLine($"[FAIL] 신규 상태 스냅샷 해시 불일치: before=0x{hBefore:X8}, after=0x{hAfter:X8}");
                     return 1;
                 }
 

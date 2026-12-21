@@ -90,6 +90,7 @@ namespace LockstepKit.Playtest
             public int EnemyGround;
             public int EnemySmall;
             public int EnemyLarge;
+            public int EnemyCloakThreat;
         }
 
         public static void Decide(
@@ -177,10 +178,15 @@ namespace LockstepKit.Playtest
             {
                 desiredB = 1;
             }
+            else if (resA >= 450 && resB < 300)
+            {
+                // 미네랄 과잉 & 가스 부족 시(러커·가디언·디바우러·캐리어 등 고급 병종 저축) 가스 일꾼 대폭 증원!
+                desiredB = Math.Min(readyBases.Count * 5, Math.Max(2, (workers * 48) / 100));
+            }
             else
             {
-                desiredB = Math.Min(readyBases.Count * 3, Math.Max(1, (workers * 28) / 100));
-                if (resB < 100 && resA >= 220) desiredB = Math.Min(workers - 3, desiredB + 1);
+                desiredB = Math.Min(readyBases.Count * 4, Math.Max(1, (workers * 34) / 100));
+                if (resB < 140 && resA >= 200) desiredB = Math.Min(workers - 3, desiredB + 2);
             }
 
             for (int i = 0; i < rts.Units.Count; i++)
@@ -314,12 +320,12 @@ namespace LockstepKit.Playtest
             {
                 sink.Train(UnitKind.Worker); resA -= wA; builtMacro = true;
             }
-            else if (!savingForExpansion && totalBks >= 1 && totalFac == 0 && (totalBases >= 2 || tick >= 2200) && resA >= facA && resB >= facB)
+            else if (!savingForExpansion && totalBks >= 1 && totalFac == 0 && (totalBases >= 2 || tick >= 1900) && resA >= facA && resB >= facB)
             {
                 if (TryFindBuildSpot(rts, primaryBase, UnitKind.Factory, out int fx, out int fy))
                 { sink.Build(Array.Empty<int>(), UnitKind.Factory, fx, fy); resA -= facA; resB -= facB; builtMacro = true; }
             }
-            else if (!savingForExpansion && totalFac >= 1 && totalAir == 0 && (tick >= 2600 || intel.EnemyAir >= 2) && resA >= airA && resB >= airB)
+            else if (!savingForExpansion && totalFac >= 1 && totalAir == 0 && (tick >= 2400 || intel.EnemyAir >= 1) && resA >= airA && resB >= airB)
             {
                 if (TryFindBuildSpot(rts, primaryBase, UnitKind.Starport, out int sx, out int sy))
                 { sink.Build(Array.Empty<int>(), UnitKind.Starport, sx, sy); resA -= airA; resB -= airB; builtMacro = true; }
@@ -367,15 +373,32 @@ namespace LockstepKit.Playtest
                 }
             }
 
-            // ── 2) 상대 병력 수·조합 분석 기반 스타 상성 카운터 유닛 생산 ──
+            // ── 2) 상대 병력 수·조합 분석 기반 스타 상성 카운터 유닛 생산 (+ 테크·고급유닛 저축선!) ──
+            int reserveTechA = 0, reserveTechB = 0;
+            if (!savingForExpansion && baseThreat == null && !outnumbered && combatCount >= 4 && workers >= 6)
+            {
+                if (totalBks >= 1 && totalFac == 0 && (totalBases >= 2 || tick >= 1900) &&
+                    rts.HasRemainingResource(ResourceType.TypeA) && rts.HasRemainingResource(ResourceType.TypeB))
+                {
+                    reserveTechA = facA; reserveTechB = facB;
+                }
+                else if (totalFac >= 1 && totalAir == 0 && (tick >= 2400 || intel.EnemyAir >= 1) &&
+                         rts.HasRemainingResource(ResourceType.TypeA) && rts.HasRemainingResource(ResourceType.TypeB))
+                {
+                    reserveTechA = airA; reserveTechB = airB;
+                }
+            }
+
             bool allowCombatTrain = !savingForExpansion || combatCount < 2 || baseThreat != null || outnumbered;
+            bool allowUnitSave = baseThreat == null && !outnumbered && combatCount >= 5 && workers >= 6;
             if (allowCombatTrain && totalPop < PlaytestRtsSystem.MaxUnitsPerPlayer - 1)
             {
                 // 자원이 넉넉하거나 열세이면 1틱에 최대 2기까지 생산 큐 투입
                 int maxTrains = (outnumbered || resA >= 400) ? 2 : 1;
                 for (int tr = 0; tr < maxTrains && totalPop < PlaytestRtsSystem.MaxUnitsPerPlayer - 1; tr++)
                 {
-                    if (!TryPickBestCounterUnit(rts, playerId, race, resA, resB, combatCount, myAntiAir, myAntiGround, intel, ref trainIndex, out UnitKind chosen))
+                    if (!TryPickBestCounterUnit(rts, playerId, race, resA, resB, combatCount, myAntiAir, myAntiGround,
+                        intel, reserveTechA, reserveTechB, allowUnitSave, ref trainIndex, out UnitKind chosen))
                         break;
                     PlaytestRtsSystem.GetUnitCost(chosen, out int cA, out int cB);
                     sink.Train(chosen);
@@ -487,38 +510,67 @@ namespace LockstepKit.Playtest
             int myAntiAir,
             int myAntiGround,
             in EnemyIntel intel,
+            int reserveA,
+            int reserveB,
+            bool allowUnitSave,
             ref int trainIndex,
             out UnitKind bestUnit)
         {
             bestUnit = UnitKind.Marine;
             var roster = StarCraftSpecs.GetRaceCombatUnits(race);
-            int bestScore = int.MinValue;
-            int bestOffset = -1;
+            bool hasRemA = rts.HasRemainingResource(ResourceType.TypeA);
+            bool hasRemB = rts.HasRemainingResource(ResourceType.TypeB);
+
+            int[] scores = new int[roster.Length];
+            int[] costAs = new int[roster.Length];
+            int[] costBs = new int[roster.Length];
+            int idealScore = int.MinValue;
+            int idealOffset = -1;
 
             for (int attempt = 0; attempt < roster.Length; attempt++)
             {
+                scores[attempt] = int.MinValue;
                 int idx = (trainIndex + attempt) % roster.Length;
                 var cand = roster[idx];
 
                 var prodKind = PlaytestRtsSystem.GetProducerBuilding(cand);
                 if (!rts.HasProducerWithCapacity(playerId, prodKind, maxQueue: 2)) continue;
                 PlaytestRtsSystem.GetUnitCost(cand, out int cA, out int cB);
-                if (resA < cA || resB < cB) continue;
+                costAs[attempt] = cA;
+                costBs[attempt] = cB;
+
+                bool affordableNow = resA >= cA && resB >= cB;
+                if (!affordableNow)
+                {
+                    if (!allowUnitSave) continue;
+                    if (cA > resA && !hasRemA) continue;
+                    if (cB > resB && !hasRemB) continue;
+                }
 
                 int existing = rts.CountUnitsOfKindIncludingQueued(playerId, cand);
 
-                // 1) 비공격 지원·마법 유닛 상한
-                if (cand == UnitKind.Medic || cand == UnitKind.HighTemplar || cand == UnitKind.Defiler)
+                // 1) 비공격·마법·특수·디텍터 유닛 상한 (전선 주력 부족 방지)
+                if (cand == UnitKind.Medic || cand == UnitKind.HighTemplar || cand == UnitKind.Defiler ||
+                    cand == UnitKind.Ghost || cand == UnitKind.ScienceVessel || cand == UnitKind.DarkArchon ||
+                    cand == UnitKind.Arbiter || cand == UnitKind.Queen || cand == UnitKind.InfestedTerran ||
+                    cand == UnitKind.Observer || cand == UnitKind.Overlord)
                 {
-                    int supCap = myCombatTotal >= 20 ? 3 : 2;
-                    if (myCombatTotal < 4 || existing >= supCap) continue;
+                    bool isDet = cand == UnitKind.ScienceVessel || cand == UnitKind.Observer || cand == UnitKind.Overlord;
+                    int supCap = (isDet || cand == UnitKind.DarkArchon || cand == UnitKind.Arbiter || cand == UnitKind.Queen)
+                        ? (myCombatTotal >= 18 || intel.EnemyCloakThreat >= 2 ? 2 : 1)
+                        : (myCombatTotal >= 20 ? 3 : 2);
+                    int minArmy = (isDet && intel.EnemyCloakThreat > 0) ? 3 : 5;
+                    if (myCombatTotal < minArmy || existing >= supCap) continue;
                 }
+                if (cand == UnitKind.DarkTemplar && existing >= 4) continue;
 
-                // 2) 대공 전용 유닛(커세어·스커지) — 적 공중이 없으면 절대 생산 금지! 적 공중 수에 비례해 제한
-                if (cand == UnitKind.Corsair || cand == UnitKind.Scourge)
+                // 2) 대공 전용 유닛(커세어·스커지·발키리·디바우러) — 적 공중이 없으면 절대 생산 금지! 적 공중 수에 비례해 제한
+                if (cand == UnitKind.Corsair || cand == UnitKind.Scourge || cand == UnitKind.Valkyrie || cand == UnitKind.Devourer)
                 {
                     if (intel.EnemyAir <= 0) continue;
-                    int aaCap = cand == UnitKind.Scourge ? Math.Min(6, intel.EnemyAir * 2) : Math.Min(5, intel.EnemyAir + 1);
+                    int aaCap = cand == UnitKind.Scourge
+                        ? Math.Min(6, intel.EnemyAir * 2)
+                        : Math.Min(4, Math.Max(1, intel.EnemyAir));
                     if (existing >= aaCap) continue;
                 }
 
@@ -553,8 +605,10 @@ namespace LockstepKit.Playtest
                         {
                             score += 85;
                             if (cand == UnitKind.Goliath || cand == UnitKind.Dragoon || cand == UnitKind.Hydralisk ||
-                                cand == UnitKind.Corsair || cand == UnitKind.Scourge)
+                                cand == UnitKind.Corsair || cand == UnitKind.Scourge || cand == UnitKind.Valkyrie ||
+                                cand == UnitKind.Scout || cand == UnitKind.Devourer)
                                 score += 30;
+                            if (cand == UnitKind.Devourer && existing < 3) score += 18;
                         }
                         else
                         {
@@ -564,6 +618,7 @@ namespace LockstepKit.Playtest
                     else if (canAir)
                     {
                         score += 20;
+                        if (cand == UnitKind.Devourer && existing < 2) score += 24;
                     }
                 }
 
@@ -582,25 +637,74 @@ namespace LockstepKit.Playtest
                     if (sp.GroundDamageType == DamageType.Explosive || cand == UnitKind.SiegeTank ||
                         cand == UnitKind.Battlecruiser || cand == UnitKind.Dragoon || cand == UnitKind.Carrier ||
                         cand == UnitKind.Reaver || cand == UnitKind.Hydralisk || cand == UnitKind.Ultralisk ||
-                        cand == UnitKind.Defiler)
+                        cand == UnitKind.Defiler || cand == UnitKind.Guardian)
                         score += 45;
                 }
 
-                // 후반 고급 유닛(캐리어·배틀·울트라·아콘) 화력 보너스
-                if (myCombatTotal >= 12 && (cand == UnitKind.Battlecruiser || cand == UnitKind.Carrier ||
-                    cand == UnitKind.Ultralisk || cand == UnitKind.Archon || cand == UnitKind.SiegeTank))
-                    score += 22;
-
-                if (score > bestScore)
+                // [카운터 4] 적 은폐 위협(다템·러커·레이스·고스트·아비터) 대응 — 이동 디텍터 최우선 생산!
+                if (cand == UnitKind.ScienceVessel || cand == UnitKind.Observer || cand == UnitKind.Overlord)
                 {
-                    bestScore = score;
-                    bestUnit = cand;
-                    bestOffset = attempt;
+                    if (intel.EnemyCloakThreat > 0)
+                        score += existing == 0 ? 110 : 55;
+                    else if (existing == 0 && myCombatTotal >= 8)
+                        score += 24;
+                }
+
+                // 2~3티어 핵심 특화 유닛(다템·러커·가디언·캐리어·배틀·울트라·아콘·시즈·아비터·발키리) 편성 보너스
+                if (cand == UnitKind.DarkTemplar && existing < 3) score += 28;
+                if (cand == UnitKind.Lurker && myCombatTotal >= 6 && existing < 3) score += 34;
+                if (cand == UnitKind.Guardian && myCombatTotal >= 8 && existing < 3) score += 34 + (intel.EnemyGround >= 4 ? 16 : 0);
+                if (myCombatTotal >= 10 && existing < 3 && (cand == UnitKind.Battlecruiser || cand == UnitKind.Carrier ||
+                    cand == UnitKind.Ultralisk || cand == UnitKind.Archon || cand == UnitKind.SiegeTank ||
+                    cand == UnitKind.Arbiter || cand == UnitKind.Valkyrie || cand == UnitKind.Scout))
+                    score += 28;
+
+                scores[attempt] = score;
+                if (score > idealScore)
+                {
+                    idealScore = score;
+                    idealOffset = attempt;
                 }
             }
 
-            if (bestOffset < 0) return false;
-            trainIndex = (trainIndex + bestOffset + 1) % roster.Length;
+            if (idealOffset < 0) return false;
+
+            // 1순위 이상적 카운터 유닛이 지금 바로 살 수 있고 테크 저축선도 지키면 즉시 생산!
+            int idealA = costAs[idealOffset];
+            int idealB = costBs[idealOffset];
+            bool idealOkTech = (idealA == 0 || resA - idealA >= reserveA) && (idealB == 0 || resB - idealB >= reserveB);
+            if (resA >= idealA && resB >= idealB && idealOkTech)
+            {
+                bestUnit = roster[(trainIndex + idealOffset) % roster.Length];
+                trainIndex = (trainIndex + idealOffset + 1) % roster.Length;
+                return true;
+            }
+
+            // 1순위 고급 유닛(러커·가디언·디바우러·캐리어·배틀 등) 자원 부족 시 → AI 자동 저축선 설정!
+            // 저축선을 초과하는 잉여 자원으로만 보조 병종(예: 0가스 저글링·마린·질럿)을 생산하고 가스를 지켜냄!
+            int saveA = Math.Max(reserveA, allowUnitSave ? idealA : 0);
+            int saveB = Math.Max(reserveB, allowUnitSave ? idealB : 0);
+
+            int bestSubScore = int.MinValue;
+            int bestSubOffset = -1;
+            for (int attempt = 0; attempt < roster.Length; attempt++)
+            {
+                if (scores[attempt] == int.MinValue) continue;
+                int cA = costAs[attempt];
+                int cB = costBs[attempt];
+                if (resA < cA || resB < cB) continue;
+                if (cA > 0 && resA - cA < saveA) continue;
+                if (cB > 0 && resB - cB < saveB) continue;
+                if (scores[attempt] > bestSubScore)
+                {
+                    bestSubScore = scores[attempt];
+                    bestSubOffset = attempt;
+                }
+            }
+
+            if (bestSubOffset < 0) return false;
+            bestUnit = roster[(trainIndex + bestSubOffset) % roster.Length];
+            trainIndex = (trainIndex + bestSubOffset + 1) % roster.Length;
             return true;
         }
 
@@ -623,6 +727,7 @@ namespace LockstepKit.Playtest
             intel.RivalPlayerId = rivalBase != null ? rivalBase.OwnerId : -1;
 
             const long nearAlertR2 = 42_000L * 42_000L;
+            const long airAlertR2 = 85_000L * 85_000L;
             for (int i = 0; i < rts.Units.Count; i++)
             {
                 var u = rts.Units[i];
@@ -632,15 +737,19 @@ namespace LockstepKit.Playtest
                 bool countIt = (u.OwnerId == intel.RivalPlayerId);
                 if (!countIt)
                 {
+                    long limR2 = u.IsFlying ? airAlertR2 : nearAlertR2;
                     for (int bi = 0; bi < myBases.Count; bi++)
                     {
                         long dx = u.Xmm - myBases[bi].Xmm, dy = u.Ymm - myBases[bi].Ymm;
-                        if (dx * dx + dy * dy <= nearAlertR2) { countIt = true; break; }
+                        if (dx * dx + dy * dy <= limR2) { countIt = true; break; }
                     }
                 }
                 if (!countIt) continue;
 
                 intel.EnemyCombatTotal++;
+                if (u.Kind == UnitKind.DarkTemplar || u.Kind == UnitKind.Lurker || u.Kind == UnitKind.Wraith ||
+                    u.Kind == UnitKind.Ghost || u.Kind == UnitKind.Arbiter || u.Kind == UnitKind.Observer)
+                    intel.EnemyCloakThreat++;
                 if (u.IsFlying)
                 {
                     intel.EnemyAir++;

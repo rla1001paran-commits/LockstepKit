@@ -655,53 +655,58 @@ namespace LockstepKit.Playtest
                 }
             }
 
-            // 2) 1패스 선택적 스무딩 (경사로와 물가 경사만 부드럽게 연결, 평지·고지대·절벽 경계는 선명하게 유지)
-            for (int vz = 0; vz < VertexHeight; vz++)
+            // 2) 선택적 스무딩 (경사로 1패스 + 물가/해안선 2패스 부드러운 곡선 스무딩, 평지·고지대·절벽 경계는 선명하게 유지)
+            for (int pass = 0; pass < 2; pass++)
             {
-                for (int vx = 0; vx < VertexWidth; vx++)
+                for (int vz = 0; vz < VertexHeight; vz++)
                 {
-                    int vIdx = vz * VertexWidth + vx;
-                    float center = _vertexHeights[vIdx];
-
-                    bool touchesRamp = false;
-                    bool touchesWater = false;
-                    for (int dy = -1; dy <= 0; dy++)
+                    for (int vx = 0; vx < VertexWidth; vx++)
                     {
-                        int ty = Clamp(vz + dy, 0, Height - 1);
-                        for (int dx = -1; dx <= 0; dx++)
+                        int vIdx = vz * VertexWidth + vx;
+                        float center = _vertexHeights[vIdx];
+
+                        bool touchesRamp = false;
+                        bool touchesWater = false;
+                        for (int dy = -1; dy <= 0; dy++)
                         {
-                            int tx = Clamp(vx + dx, 0, Width - 1);
-                            var t = _tiles[ty * Width + tx];
-                            if (t == TileTerrain.Ramp) touchesRamp = true;
-                            else if (t == TileTerrain.ShallowWater || t == TileTerrain.DeepWater) touchesWater = true;
+                            int ty = Clamp(vz + dy, 0, Height - 1);
+                            for (int dx = -1; dx <= 0; dx++)
+                            {
+                                int tx = Clamp(vx + dx, 0, Width - 1);
+                                var t = _tiles[ty * Width + tx];
+                                if (t == TileTerrain.Ramp) touchesRamp = true;
+                                else if (t == TileTerrain.ShallowWater || t == TileTerrain.DeepWater) touchesWater = true;
+                            }
                         }
-                    }
 
-                    float blend = touchesRamp ? 0.55f : (touchesWater ? 0.25f : 0f);
-                    if (blend <= 0f)
-                    {
-                        temp[vIdx] = center;
-                        continue;
-                    }
-
-                    float wSum = 0f;
-                    float hSum = 0f;
-                    for (int oz = -1; oz <= 1; oz++)
-                    {
-                        int nz = Clamp(vz + oz, 0, Height);
-                        for (int ox = -1; ox <= 1; ox++)
+                        float blend = pass == 0
+                            ? (touchesRamp ? 0.55f : (touchesWater ? 0.60f : 0f))
+                            : (touchesWater ? 0.55f : 0f);
+                        if (blend <= 0f)
                         {
-                            int nx = Clamp(vx + ox, 0, Width);
-                            float w = (ox == 0 && oz == 0) ? 4f : ((ox == 0 || oz == 0) ? 2f : 1f);
-                            hSum += _vertexHeights[nz * VertexWidth + nx] * w;
-                            wSum += w;
+                            temp[vIdx] = center;
+                            continue;
                         }
+
+                        float wSum = 0f;
+                        float hSum = 0f;
+                        for (int oz = -1; oz <= 1; oz++)
+                        {
+                            int nz = Clamp(vz + oz, 0, Height);
+                            for (int ox = -1; ox <= 1; ox++)
+                            {
+                                int nx = Clamp(vx + ox, 0, Width);
+                                float w = (ox == 0 && oz == 0) ? 4f : ((ox == 0 || oz == 0) ? 2f : 1f);
+                                hSum += _vertexHeights[nz * VertexWidth + nx] * w;
+                                wSum += w;
+                            }
+                        }
+                        float blurred = hSum / wSum;
+                        temp[vIdx] = center + (blurred - center) * blend;
                     }
-                    float blurred = hSum / wSum;
-                    temp[vIdx] = center + (blurred - center) * blend;
                 }
+                Array.Copy(temp, _vertexHeights, _vertexHeights.Length);
             }
-            Array.Copy(temp, _vertexHeights, _vertexHeights.Length);
         }
 
         /// <summary>렌더링 전용: 각 경사로 타일이 평지(0m)에서 고지대(+1.9m)까지 부드럽게 계단식 상승하도록 고도 캐시 계산.</summary>

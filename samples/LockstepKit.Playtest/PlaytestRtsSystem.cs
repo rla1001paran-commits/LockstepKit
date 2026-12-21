@@ -156,6 +156,19 @@ namespace LockstepKit.Playtest
             public int CarrierSpawnTimer;  // 캐리어 인터셉터 자동 보충 타이머
             public int PlagueTicksLeft;    // 디파일러 플레이그 지속 틱
             public int RegenAccum;         // 저그 HP 자동 재생 카운터
+            public int MatrixHp;           // 사이언스 베슬 디펜시브 매트릭스 보호막
+            public int MatrixTicksLeft;
+            public int IrradiateTicksLeft; // 이레디에이트 방사능 지속 틱
+            public int LockdownTicksLeft;  // 고스트 락다운 / 다크아콘 마엘스트롬 정지 틱
+            public int StasisTicksLeft;    // 아비터 스테이시스 무적 동결 틱
+            public int EnsnareTicksLeft;   // 퀸 인스네어 둔화 틱
+            public int AcidSpores;         // 디바우러 애시드 스포어 중첩 (0..9)
+            public int AcidSporeTicksLeft;
+            public int LifeTicksLeft;      // 브루들링 등 소환수 수명 (0=영구)
+            public bool IsCloaked;         // 레이스·고스트 액티브 클로킹 활성 여부
+            public bool IsArbiterCloaked;  // 아비터 주변 은폐 오라 적용 여부 (매 틱 갱신)
+            public int RevealTicksLeft;    // EMP·인스네어·플레이그·이레디에이트 강제 노출 틱
+            public byte DetectedByMask;    // bit(pid-1): 해당 플레이어 디텍터에 탐지됨 (매 틱 갱신)
 
             public UnitOrder Order;
             public int TargetXmm;
@@ -301,8 +314,8 @@ namespace LockstepKit.Playtest
                 SaveMode = false;
                 AutoWorker = true;
                 AutoJoin = true;
-                // 기본 균형 신장도 (초반 병종 살짝 높게, 고급/공중 적당히)
-                int[] defaults = { 85, 65, 55, 70, 80, 65, 60, 50 };
+                // 기본 균형 신장도 (최대 12슬롯, 초반 주력 높게 · 특수/마법 적당히)
+                int[] defaults = { 85, 65, 55, 45, 75, 75, 65, 60, 50, 45, 50, 45 };
                 for (int i = 0; i < StarCraftSpecs.MaxMixSlots; i++)
                     TargetMixPct[i] = defaults[i];
                 FreeWorkerSpawnTimer = 0;
@@ -349,6 +362,7 @@ namespace LockstepKit.Playtest
 
         public TerrainMap Terrain { get; } = new TerrainMap();
         public FlowFieldCache FlowFields { get; }
+        public FogOfWarMap FogOfWar { get; } = new FogOfWarMap();
 
         private readonly DeterministicRandom _rng;
         private readonly List<UnitState> _units = new List<UnitState>(512);
@@ -411,6 +425,85 @@ namespace LockstepKit.Playtest
 
         public static int GetTeamId(int playerId) => playerId;
         public static bool IsEnemy(int pA, int pB) => pA != pB;
+
+        /// <summary>유닛이 현재 은폐 상태인지 판정 (영구은폐·액티브클로킹·러커버로우·마인매설·아비터필드, 강제노출 시 해제).</summary>
+        public bool IsUnitCloaked(UnitState u)
+        {
+            if (u == null || u.Hp <= 0 || u.RevealTicksLeft > 0 || u.IsUnderConstruction) return false;
+            if (StarCraftSpecs.IsPermanentCloakKind(u.Kind)) return true;
+            if (StarCraftSpecs.CanActiveCloak(u.Kind) && u.IsCloaked) return true;
+            if (u.Kind == UnitKind.Lurker && u.IsBurrowed) return true;
+            if (u.Kind == UnitKind.SpiderMine && u.IsBurrowed) return true;
+            if (u.IsArbiterCloaked) return true;
+            return false;
+        }
+
+        /// <summary>특정 플레이어가 대상 유닛의 은폐를 간파(탐지)하고 있는지 여부.</summary>
+        public bool IsUnitDetectedBy(UnitState target, int viewerPlayerId)
+        {
+            if (target == null || target.Hp <= 0) return false;
+            if (viewerPlayerId < 1 || viewerPlayerId > MaxPlayers) return true;
+            if (!IsEnemy(viewerPlayerId, target.OwnerId)) return true;
+            if (!IsUnitCloaked(target)) return true;
+            return (target.DetectedByMask & (1 << (viewerPlayerId - 1))) != 0;
+        }
+
+        /// <summary>전장의 안개 + 은폐/디텍팅을 모두 고려한 최종 가시성 판정.</summary>
+        public bool IsUnitVisibleToPlayer(UnitState target, int viewerPlayerId)
+        {
+            if (target == null || target.Hp <= 0) return false;
+            if (viewerPlayerId < 1 || viewerPlayerId > MaxPlayers) return true;
+            if (!IsEnemy(viewerPlayerId, target.OwnerId)) return true;
+            if (!FogOfWar.IsVisibleAtMm(viewerPlayerId, target.Xmm, target.Ymm)) return false;
+            return IsUnitDetectedBy(target, viewerPlayerId);
+        }
+
+        /// <summary>아비터 은폐 오라 및 모든 디텍터(터렛·베슬·옵저버·오버로드)의 탐지 비트마스크를 결정론적으로 갱신.</summary>
+        private void UpdateCloakingAndDetection()
+        {
+            int count = _units.Count;
+            for (int i = 0; i < count; i++)
+            {
+                var u = _units[i];
+                u.IsArbiterCloaked = false;
+                u.DetectedByMask = 0;
+            }
+
+            // 1) 아비터 주변 11m 아군 은폐 오라 (건물·다른 아비터 제외, 동결/락다운 시 비활성)
+            long arbR2 = (long)StarCraftSpecs.ArbiterCloakRadiusMm * StarCraftSpecs.ArbiterCloakRadiusMm;
+            for (int i = 0; i < count; i++)
+            {
+                var arb = _units[i];
+                if (arb.Hp <= 0 || arb.Kind != UnitKind.Arbiter || arb.IsUnderConstruction || arb.StasisTicksLeft > 0 || arb.LockdownTicksLeft > 0) continue;
+                for (int j = 0; j < count; j++)
+                {
+                    var ally = _units[j];
+                    if (ally.Hp <= 0 || ally.OwnerId != arb.OwnerId || ally.Kind == UnitKind.Arbiter || IsBuilding(ally.Kind)) continue;
+                    long dx = ally.Xmm - arb.Xmm, dy = ally.Ymm - arb.Ymm;
+                    if (dx * dx + dy * dy <= arbR2)
+                        ally.IsArbiterCloaked = true;
+                }
+            }
+
+            // 2) 디텍터(방어타워 16m · 베슬/옵저버/오버로드 22m) 적 은폐 탐지 비트마스크 갱신
+            for (int i = 0; i < count; i++)
+            {
+                var det = _units[i];
+                if (det.Hp <= 0 || det.IsUnderConstruction || det.StasisTicksLeft > 0 || det.LockdownTicksLeft > 0) continue;
+                int detRange = StarCraftSpecs.GetDetectorRangeMm(det.Kind);
+                if (detRange <= 0) continue;
+                long detR2 = (long)detRange * detRange;
+                byte maskBit = (byte)(1 << (det.OwnerId - 1));
+                for (int j = 0; j < count; j++)
+                {
+                    var tgt = _units[j];
+                    if (tgt.Hp <= 0 || !IsEnemy(det.OwnerId, tgt.OwnerId) || !IsUnitCloaked(tgt)) continue;
+                    long dx = tgt.Xmm - det.Xmm, dy = tgt.Ymm - det.Ymm;
+                    if (dx * dx + dy * dy <= detR2)
+                        tgt.DetectedByMask |= maskBit;
+                }
+            }
+        }
 
         public RaceKind GetPlayerRace(int playerId)
             => (playerId >= 1 && playerId <= MaxPlayers) ? _playerAuto[playerId].Race : RaceKind.Terran;
@@ -664,6 +757,9 @@ namespace LockstepKit.Playtest
                 int by = hb.MainY * TerrainMap.TileSizeMm;
                 SpawnStartingForce(pid, bx, by, hb.OutDirX, hb.OutDirY);
             }
+
+            FogOfWar.Reset(Terrain);
+            FogOfWar.UpdateAll(this);
         }
 
         private void SpawnHuntersResourceNodes()
@@ -1901,6 +1997,66 @@ namespace LockstepKit.Playtest
             return true;
         }
 
+        public bool HasRemainingResource(ResourceType type)
+        {
+            for (int i = 0; i < _resourceNodes.Count; i++)
+                if (_resourceNodes[i].Remaining > 0 && _resourceNodes[i].Type == type)
+                    return true;
+            return false;
+        }
+
+        /// <summary>
+        /// 목표 조합 그래프에서 생산 건물이 유휴 상태인 1순위 부족 병종이 아직 자원 부족일 때,
+        /// 싼 유닛이 자원을 가로채지 못하도록 보호하는 자동 저축선(reserveA, reserveB)을 계산합니다.
+        /// </summary>
+        public bool TryGetAutoSaveTarget(int playerId, out UnitKind saveKind, out int reserveA, out int reserveB)
+        {
+            saveKind = UnitKind.Marine;
+            reserveA = 0;
+            reserveB = 0;
+            if (playerId < 1 || playerId > MaxPlayers) return false;
+            var a = _playerAuto[playerId];
+            if (!a.AutoOpsEnabled || a.SaveMode || a.HasActiveReservation) return false;
+            if (CountUnitsIncludingQueued(playerId) >= MaxUnitsPerPlayer) return false;
+
+            var roster = StarCraftSpecs.GetRaceCombatUnits(a.Race);
+            GetEffectiveMixPct(playerId, _mixScratch);
+
+            int total = 0;
+            for (int i = 0; i < roster.Length; i++)
+                if (_mixScratch[i] > 0) total += CountUnitsOfKindIncludingQueued(playerId, roster[i]);
+            int denom = Math.Max(1, total);
+
+            int topIdx = -1;
+            int topDef = int.MinValue;
+            for (int k = 0; k < roster.Length; k++)
+            {
+                if (_mixScratch[k] <= 0) continue;
+                var prod = StarCraftSpecs.GetSpec(roster[k]).ProducerBuilding;
+                if (!HasIdleAutoProducer(playerId, prod)) continue;
+                int c = CountUnitsOfKindIncludingQueued(playerId, roster[k]);
+                int def = _mixScratch[k] * denom - c * 100;
+                if (topIdx < 0 || def > topDef) { topDef = def; topIdx = k; }
+            }
+            if (topIdx < 0) return false;
+
+            var topUnit = roster[topIdx];
+            GetUnitCost(topUnit, out int cA, out int cB);
+            int resA = GetResourceA(playerId);
+            int resB = GetResourceB(playerId);
+            if (resA >= cA && resB >= cB) return false; // 이미 생산 가능 (저축 불필요)
+
+            // 데드락 방지: 부족한 자원이 맵에 남아 있고 일꾼이 있을 때만 저축선 발동
+            if (CountUnitsOfKind(playerId, UnitKind.Worker) <= 0) return false;
+            if (resA < cA && !HasRemainingResource(ResourceType.TypeA)) return false;
+            if (resB < cB && !HasRemainingResource(ResourceType.TypeB)) return false;
+
+            saveKind = topUnit;
+            reserveA = cA;
+            reserveB = cB;
+            return true;
+        }
+
         public int GetAutoGatherRatioAPct(int playerId)
         {
             if (playerId < 1 || playerId > MaxPlayers) return 100;
@@ -1931,6 +2087,13 @@ namespace LockstepKit.Playtest
                     GetResearchInfo(rk, nextLv, out int cA, out int cB, out _);
                     if (cB > GetResourceB(playerId)) { sumA += Math.Max(1000, cA * 40); sumB += cB * 120; }
                 }
+            }
+            else if (TryGetAutoSaveTarget(playerId, out _, out int svA, out int svB))
+            {
+                int curA = GetResourceA(playerId);
+                int curB = GetResourceB(playerId);
+                if (svB > curB && curA >= svA) sumB += svB * 90;
+                else if (svA > curA && curB >= svB) sumA += svA * 90;
             }
 
             if (sumB <= 0) return 100;
@@ -2089,14 +2252,53 @@ namespace LockstepKit.Playtest
                 for (int i = 0; i < roster.Length; i++) total += counts[i];
                 int denom = Math.Max(1, total);
 
-                int bestIdx = -1;
-                int bestDef = int.MinValue;
+                // 1) 생산 건물이 유휴 상태인 최우선(1순위) 부족 병종 탐색 (자원 여부 무관!)
+                int topIdleIdx = -1;
+                int topIdleDef = int.MinValue;
                 for (int k = 0; k < roster.Length; k++)
                 {
                     if (_mixScratch[k] <= 0) continue;
                     var prod = StarCraftSpecs.GetSpec(roster[k]).ProducerBuilding;
                     if (!HasIdleAutoProducer(playerId, prod)) continue;
-                    if (!CanAfford(playerId, roster[k])) continue;
+                    int def = _mixScratch[k] * denom - counts[k] * 100;
+                    if (topIdleIdx < 0 || def > topIdleDef) { topIdleDef = def; topIdleIdx = k; }
+                }
+                if (topIdleIdx < 0) break;
+
+                var topUnit = roster[topIdleIdx];
+                GetUnitCost(topUnit, out int topA, out int topB);
+                int curA = GetResourceA(playerId);
+                int curB = GetResourceB(playerId);
+
+                // 1순위 병종을 바로 살 수 있으면 즉시 생산!
+                if (curA >= topA && curB >= topB)
+                {
+                    if (TryAutoTrainOneFromIdleBuilding(playerId, topUnit, StarCraftSpecs.GetSpec(topUnit).ProducerBuilding))
+                        counts[topIdleIdx]++;
+                    else break;
+                    continue;
+                }
+
+                // 2) 1순위 고가 병종(캐리어·배틀·탱크·리버 등) 자원 부족 시 → 자동 저축선(reserveA, reserveB) 설정!
+                //    저축선 미만에서는 싼 유닛이 자원을 가로채지 못하며, 저축선을 초과한 잉여 자원으로만 보조 생산 허용
+                bool canEverSave = CountUnitsOfKind(playerId, UnitKind.Worker) > 0
+                    && (curA >= topA || HasRemainingResource(ResourceType.TypeA))
+                    && (curB >= topB || HasRemainingResource(ResourceType.TypeB));
+                int reserveA = canEverSave ? topA : 0;
+                int reserveB = canEverSave ? topB : 0;
+
+                int bestIdx = -1;
+                int bestDef = int.MinValue;
+                for (int k = 0; k < roster.Length; k++)
+                {
+                    if (k == topIdleIdx || _mixScratch[k] <= 0) continue;
+                    var prod = StarCraftSpecs.GetSpec(roster[k]).ProducerBuilding;
+                    if (!HasIdleAutoProducer(playerId, prod)) continue;
+                    GetUnitCost(roster[k], out int cA, out int cB);
+                    if (curA < cA || curB < cB) continue;
+                    // 저축선 보호: 지출 후에도 1순위 병종의 저축선 이상이 남거나(또는 해당 자원을 안 쓰는 경우)만 허용!
+                    if (cA > 0 && curA - cA < reserveA) continue;
+                    if (cB > 0 && curB - cB < reserveB) continue;
                     int def = _mixScratch[k] * denom - counts[k] * 100;
                     if (bestIdx < 0 || def > bestDef) { bestDef = def; bestIdx = k; }
                 }
@@ -2172,6 +2374,7 @@ namespace LockstepKit.Playtest
 
             // 2) 이전 위치·회전 저장 · 쿨다운 · 쉴드/에너지/저그 재생 · 스팀/모프/플레이그 틱
             UpdateUnitPassiveTimers(tick);
+            UpdateCloakingAndDetection();
 
             // 2.5) 생산 건물 훈련 큐 진행
             int preSpawnCount = _units.Count;
@@ -2190,8 +2393,8 @@ namespace LockstepKit.Playtest
                 if (u.Hp <= 0 || u.IsUnderConstruction) continue;
                 if (u.Kind == UnitKind.Barracks || u.Kind == UnitKind.Starport || u.Kind == UnitKind.Factory || u.Kind == UnitKind.Base) continue;
 
-                // 변신 중(시즈/버로우)이면 행동 불가
-                if (u.MorphTicksLeft > 0) continue;
+                // 변신 중(시즈/버로우) 또는 락다운/마엘스트롬/스테이시스 상태면 행동 불가
+                if (u.MorphTicksLeft > 0 || u.LockdownTicksLeft > 0 || u.StasisTicksLeft > 0) continue;
 
                 // 서브 엔티티 전용 로직
                 if (u.Kind == UnitKind.SpiderMine) { UpdateSpiderMine(u, tick); continue; }
@@ -2356,6 +2559,10 @@ namespace LockstepKit.Playtest
 
             if (aliveOwnerCount == 1) _winnerPlayerId = lastAliveOwner;
             else if (aliveOwnerCount == 0) _winnerPlayerId = -1;
+
+            // 6) 전장의 안개 (Fog of War) 5Hz 결정론 갱신 (128x128 2m 그리드 · 고지대 시야 규칙)
+            if (tick % 4 == 0)
+                FogOfWar.UpdateAll(this);
         }
 
         private bool MoveOrderStep(UnitState u, int tick)
@@ -2405,6 +2612,7 @@ namespace LockstepKit.Playtest
         {
             int spd = u.SpeedPerTickMm;
             if (u.StimTicksLeft > 0) spd = spd * 135 / 100;
+            if (u.EnsnareTicksLeft > 0) spd = spd * 55 / 100;
             return spd;
         }
 
@@ -3100,8 +3308,8 @@ namespace LockstepKit.Playtest
                 hash ^= unchecked((uint)(u.OwnerId * 17 + (int)u.Kind * 31) * SimulationConst.HashPrime2);
                 hash ^= unchecked((uint)u.Xmm * SimulationConst.HashPrime3);
                 hash ^= unchecked((uint)u.Ymm * SimulationConst.HashPrime1);
-                hash ^= unchecked((uint)(u.Hp * 7 + u.Shield * 13 + u.Energy * 3 + u.PlagueTicksLeft * 11) * SimulationConst.HashPrime2);
-                hash ^= unchecked((uint)(u.CooldownLeft * 5 + u.FacingDeg * 19 + (u.IsSieged ? 1 : 0) + (u.IsBurrowed ? 2 : 0) + u.MorphTicksLeft * 23 + u.StimTicksLeft * 29 + u.MinesLeft * 37 + u.ParentUnitId * 41) * SimulationConst.HashPrime3);
+                hash ^= unchecked((uint)(u.Hp * 7 + u.Shield * 13 + u.Energy * 3 + u.PlagueTicksLeft * 11 + u.MatrixHp * 17 + u.IrradiateTicksLeft * 19 + u.LockdownTicksLeft * 23 + u.StasisTicksLeft * 29 + u.EnsnareTicksLeft * 31 + u.AcidSpores * 37 + u.LifeTicksLeft * 41 + u.RevealTicksLeft * 43 + u.DetectedByMask * 47) * SimulationConst.HashPrime2);
+                hash ^= unchecked((uint)(u.CooldownLeft * 5 + u.FacingDeg * 19 + (u.IsSieged ? 1 : 0) + (u.IsBurrowed ? 2 : 0) + (u.IsCloaked ? 4 : 0) + (u.IsArbiterCloaked ? 8 : 0) + u.MorphTicksLeft * 23 + u.StimTicksLeft * 29 + u.MinesLeft * 37 + u.ParentUnitId * 41) * SimulationConst.HashPrime3);
                 hash ^= unchecked((uint)(u.CarryAmount * 53 + (int)u.CarryType * 7 + (int)u.DesiredResourceType * 11 + (u.IsWaitingForResource ? 29 : 0) + u.GatherWorkTicks * 17 + u.BuildProgress * 19 + (u.IsUnderConstruction ? 1 : 0)) * SimulationConst.HashPrime3);
                 hash ^= unchecked((uint)(u.TrainProgress * 23 + u.TrainTotalTicks * 13 + u.TrainQueue.Count * 41) * SimulationConst.HashPrime2);
                 for (int q = 0; q < u.TrainQueue.Count; q++)
@@ -3197,6 +3405,13 @@ namespace LockstepKit.Playtest
                 w.Int("Stim", u.StimTicksLeft); w.Int("Mine", u.MinesLeft); w.Int("MineCd", u.MinePlaceCooldown);
                 w.Int("Par", u.ParentUnitId); w.Int("CSpn", u.CarrierSpawnTimer);
                 w.Int("Plg", u.PlagueTicksLeft); w.Int("Rgn", u.RegenAccum);
+                w.Int("MtxH", u.MatrixHp); w.Int("MtxT", u.MatrixTicksLeft);
+                w.Int("IrrT", u.IrradiateTicksLeft); w.Int("LckT", u.LockdownTicksLeft);
+                w.Int("StsT", u.StasisTicksLeft); w.Int("EnsT", u.EnsnareTicksLeft);
+                w.Int("ASp", u.AcidSpores); w.Int("ASpT", u.AcidSporeTicksLeft);
+                w.Int("LifT", u.LifeTicksLeft);
+                w.Bool("Clk", u.IsCloaked); w.Bool("AClk", u.IsArbiterCloaked);
+                w.Int("RevT", u.RevealTicksLeft); w.Int("DetM", u.DetectedByMask);
                 w.Int("Order", (int)u.Order); w.Int("TX", u.TargetXmm); w.Int("TY", u.TargetYmm);
                 w.Int("PX", u.PatrolAnchorXmm); w.Int("PY", u.PatrolAnchorYmm);
                 w.Int("Tgt", u.TargetUnitId); w.Int("Stance", (int)u.Stance); w.Bool("AutoDis", u.AutoProductionDisabled);
@@ -3243,7 +3458,8 @@ namespace LockstepKit.Playtest
             SimAiPlayerMask = r.Int();
             GatherSpeedPercent = r.Int();
             ProductionSpeedPercent = r.Int();
-            _nextUnitId = r.Int();
+            int savedNextUnitId = r.Int();
+            _nextUnitId = savedNextUnitId;
             _nextResourceId = r.Int();
             _nextProjectileId = r.Int();
             _nextSpellZoneId = r.Int();
@@ -3308,6 +3524,13 @@ namespace LockstepKit.Playtest
                 u.StimTicksLeft = r.Int(); u.MinesLeft = r.Int(); u.MinePlaceCooldown = r.Int();
                 u.ParentUnitId = r.Int(); u.CarrierSpawnTimer = r.Int();
                 u.PlagueTicksLeft = r.Int(); u.RegenAccum = r.Int();
+                u.MatrixHp = r.Int(); u.MatrixTicksLeft = r.Int();
+                u.IrradiateTicksLeft = r.Int(); u.LockdownTicksLeft = r.Int();
+                u.StasisTicksLeft = r.Int(); u.EnsnareTicksLeft = r.Int();
+                u.AcidSpores = r.Int(); u.AcidSporeTicksLeft = r.Int();
+                u.LifeTicksLeft = r.Int();
+                u.IsCloaked = r.Bool(); u.IsArbiterCloaked = r.Bool();
+                u.RevealTicksLeft = r.Int(); u.DetectedByMask = (byte)r.Int();
                 u.Order = (UnitOrder)r.Int(); u.TargetXmm = r.Int(); u.TargetYmm = r.Int();
                 u.PatrolAnchorXmm = r.Int(); u.PatrolAnchorYmm = r.Int();
                 u.TargetUnitId = r.Int(); u.Stance = (UnitStance)r.Int(); u.AutoProductionDisabled = r.Bool();
@@ -3326,6 +3549,7 @@ namespace LockstepKit.Playtest
                 u.StuckTicks = r.Int(); u.ProgressAnchorXmm = r.Int();
                 u.ProgressAnchorYmm = r.Int(); u.ProgressTicks = r.Int();
             }
+            _nextUnitId = savedNextUnitId;
 
             int pCount = r.Int();
             _projectiles.Clear();
@@ -3359,6 +3583,8 @@ namespace LockstepKit.Playtest
             FlowFields.Clear(resetStats: false);
             _recentEffects.Clear();
             _recentWorkEffects.Clear();
+            FogOfWar.Reset(Terrain);
+            FogOfWar.UpdateAll(this);
         }
 
         #endregion

@@ -44,7 +44,7 @@ namespace LockstepKit.Playtest
         private bool _isDragging;
         private bool _isMinimapDragging;
         private int _draggedRadialSlot = -1;
-        private readonly int[] _lastMix = { 85, 65, 55, 70, 80, 65, 60, 50 };
+        private readonly int[] _lastMix = { 85, 65, 55, 45, 75, 75, 65, 60, 50, 45, 50, 45 };
         private Point _dragStart;
         private Point _dragCurrent;
         private bool _isCameraPanning;
@@ -53,6 +53,7 @@ namespace LockstepKit.Playtest
         private readonly List<GlClickPulse> _pulses = new List<GlClickPulse>(16);
         private bool _initialAutoPolicySent;
         private int _captureStage;
+        private bool _fogOfWarEnabled = true;
 
         // 제로 에셋 실시간 프로시저럴 오디오 (BGM + 스테레오 SFX)
         private readonly ProceduralAudioEngine _audio;
@@ -448,6 +449,18 @@ namespace LockstepKit.Playtest
                         ShowToast(_audio.SfxEnabled ? "효과음(SFX) 켜짐" : "효과음(SFX) 꺼짐");
                     }
                     break;
+                case HudActionKind.ToggleFogOfWar:
+                    _fogOfWarEnabled = !_fogOfWarEnabled;
+                    _audio?.PlaySfx(SfxKind.UiClick, 0.55f);
+                    ShowToast(_fogOfWarEnabled ? "전장의 안개(Fog of War) 켜짐 (F8)" : "전장의 안개 꺼짐 — 관전 전체 시야 (F8)");
+                    break;
+                case HudActionKind.ToggleMiniatureShader:
+                    _glView.MiniatureShaderEnabled = !_glView.MiniatureShaderEnabled;
+                    _audio?.PlaySfx(SfxKind.UiClick, 0.55f);
+                    ShowToast(_glView.MiniatureShaderEnabled
+                        ? (_glView.IsMiniatureShaderSupported ? "미니어쳐 셰이더 켜짐 (틸트시프트 + 2048 그림자 · F7)" : $"미니어쳐 셰이더 미지원 ({_glView.MiniatureShaderStatus})")
+                        : "미니어쳐 셰이더 꺼짐 — 클래식 렌더 (F7)");
+                    break;
             }
         }
 
@@ -778,7 +791,7 @@ namespace LockstepKit.Playtest
             _initialAutoPolicySent = false;
             _draggedRadialSlot = -1;
             _hud.ActiveRadialVertexSlot = -1;
-            int[] defMix = { 85, 65, 55, 70, 80, 65, 60, 50 };
+            int[] defMix = { 85, 65, 55, 45, 75, 75, 65, 60, 50, 45, 50, 45 };
             Array.Copy(defMix, _lastMix, defMix.Length);
             ResetAudioTracking();
         }
@@ -801,6 +814,24 @@ namespace LockstepKit.Playtest
             // 시스템 & 세션 팝업
             if (e.KeyCode == Keys.F12) { _hud.SessionPopupOpen = !_hud.SessionPopupOpen; e.SuppressKeyPress = true; return; }
             if (e.KeyCode == Keys.Escape) { CancelOrReturn(clearSelection: true); e.SuppressKeyPress = true; return; }
+            if (e.KeyCode == Keys.F7)
+            {
+                _glView.MiniatureShaderEnabled = !_glView.MiniatureShaderEnabled;
+                _audio?.PlaySfx(SfxKind.UiClick, 0.55f);
+                ShowToast(_glView.MiniatureShaderEnabled
+                    ? (_glView.IsMiniatureShaderSupported ? "미니어쳐 셰이더 켜짐 (틸트시프트 + 2048 그림자 · F7)" : $"미니어쳐 셰이더 미지원 ({_glView.MiniatureShaderStatus})")
+                    : "미니어쳐 셰이더 꺼짐 — 클래식 렌더 (F7)");
+                e.SuppressKeyPress = true;
+                return;
+            }
+            if (e.KeyCode == Keys.F8)
+            {
+                _fogOfWarEnabled = !_fogOfWarEnabled;
+                _audio?.PlaySfx(SfxKind.UiClick, 0.55f);
+                ShowToast(_fogOfWarEnabled ? "전장의 안개(Fog of War) 켜짐 (F8)" : "전장의 안개 꺼짐 — 관전 전체 시야 (F8)");
+                e.SuppressKeyPress = true;
+                return;
+            }
             if (e.KeyCode == Keys.F9) { ToggleSpeed(); e.SuppressKeyPress = true; return; }
             if (e.KeyCode == Keys.F10) { StartReplay(); e.SuppressKeyPress = true; return; }
             if (e.KeyCode == Keys.F11) { _glView.ShowFlowFieldDebug = !_glView.ShowFlowFieldDebug; e.SuppressKeyPress = true; return; }
@@ -1257,6 +1288,7 @@ namespace LockstepKit.Playtest
             {
                 var u = rts.Units[i];
                 if (u.Hp <= 0 || !PlaytestRtsSystem.IsEnemy(myPlayerId, u.OwnerId)) continue;
+                if (_fogOfWarEnabled && (!rts.FogOfWar.IsUnitVisibleTo(myPlayerId, u) || !rts.IsUnitDetectedBy(u, myPlayerId))) continue;
                 int hitR = u.RadiusMm + 1_100;
                 long dx = u.Xmm - wx, dy = u.Ymm - wy;
                 long d2 = dx * dx + dy * dy;
@@ -1306,7 +1338,7 @@ namespace LockstepKit.Playtest
                 bool humanControlled = _opt.IsNetworkMode ? !_netSession.AiEnabled : !_localSession.P1AiEnabled;
                 if (humanControlled)
                 {
-                    int[] defMix = { 85, 65, 55, 70, 80, 65, 60, 50 };
+                    int[] defMix = { 85, 65, 55, 45, 75, 75, 65, 60, 50, 45, 50, 45 };
                     Array.Copy(defMix, _lastMix, defMix.Length);
                     IssueSetRadialMix(true, _lastMix, true);
                     FocusCameraOnBase();
@@ -1337,9 +1369,9 @@ namespace LockstepKit.Playtest
             SyncHudState(rts);
             UpdateAudioFromSimulation(rts, dt);
 
-            // 마우스 오버 유닛/건물 3D 투영 픽킹 (HUD 위·드래그 중·팝업 중 제외, 공중 유닛 포함)
+            // 마우스 오버 유닛/건물 3D 투영 픽킹 (HUD 위·드래그 중·팝업 중 제외, 공중 유닛 포함 · 워포그 미공개 적 제외)
             if (rts != null && !_hud.SessionPopupOpen && !_isDragging && !_isCameraPanning && !_isMinimapDragging && _draggedRadialSlot < 0 && !_glView.HitTestHud(_lastMousePos, out _))
-                _hud.HoveredUnitId = _glView.PickHoveredUnitId(rts, InterpFactor, _lastMousePos);
+                _hud.HoveredUnitId = _glView.PickHoveredUnitId(rts, InterpFactor, _lastMousePos, _fogOfWarEnabled, ControlledPlayerId);
             else
                 _hud.HoveredUnitId = -1;
 
@@ -1378,6 +1410,8 @@ namespace LockstepKit.Playtest
             _hud.SpeedMultiplier = _opt.IsNetworkMode ? _netSession.SpeedMultiplier : _localSession.SpeedMultiplier;
             _hud.IsPaused = _opt.IsNetworkMode ? _netSession.IsPaused : _localSession.IsPaused;
             _hud.ShowFlowField = _glView.ShowFlowFieldDebug;
+            _hud.FogOfWarEnabled = _fogOfWarEnabled;
+            _hud.MiniatureShaderEnabled = _glView.MiniatureShaderEnabled && _glView.IsMiniatureShaderSupported;
             _hud.BgmEnabled = _audio != null && _audio.BgmEnabled;
             _hud.SfxEnabled = _audio != null && _audio.SfxEnabled;
             _hud.IsNetworkMode = _opt.IsNetworkMode;
@@ -1575,7 +1609,9 @@ namespace LockstepKit.Playtest
                 if (u == null || u.Hp <= 0) continue;
                 if (u.Kind == UnitKind.Marine || u.Kind == UnitKind.Firebat) hasStim = true;
                 else if (u.Kind == UnitKind.SiegeTank || u.Kind == UnitKind.Lurker || u.Kind == UnitKind.Vulture) hasMorph = true;
-                else if (u.Kind == UnitKind.HighTemplar || u.Kind == UnitKind.Defiler || u.Kind == UnitKind.Battlecruiser) hasCast = true;
+                else if (u.Kind == UnitKind.HighTemplar || u.Kind == UnitKind.Defiler || u.Kind == UnitKind.Battlecruiser ||
+                         u.Kind == UnitKind.Wraith || u.Kind == UnitKind.Ghost || u.Kind == UnitKind.ScienceVessel ||
+                         u.Kind == UnitKind.DarkArchon || u.Kind == UnitKind.Arbiter || u.Kind == UnitKind.Queen) hasCast = true;
             }
             if (hasStim) _audio.PlaySfx(SfxKind.Stimpack, 0.72f);
             else if (hasMorph) _audio.PlaySfx(SfxKind.SiegeMorph, 0.72f);
@@ -1631,6 +1667,7 @@ namespace LockstepKit.Playtest
             {
                 var fx = effects[i];
                 if (fx.SpawnTick <= _lastAudioTick) continue;
+                if (_fogOfWarEnabled && fx.OwnerId != me && !rts.FogOfWar.IsVisibleAtMm(me, fx.ToXmm, fx.ToYmm)) continue;
 
                 SfxKind sfx;
                 float vol = 0.52f;
@@ -1680,6 +1717,7 @@ namespace LockstepKit.Playtest
                         deadIds ??= new List<int>(8);
                         deadIds.Add(kv.Key);
                         var info = kv.Value;
+                        if (_fogOfWarEnabled && info.ownerId != me && !rts.FogOfWar.IsVisibleAtMm(me, info.xMm, info.yMm)) continue;
                         if (PlaytestRtsSystem.IsBuilding(info.kind))
                             PlayWorldSfx(SfxKind.BuildingExplosion, info.xMm, info.yMm, 0.85f);
                         else if (!StarCraftSpecs.IsSubEntity(info.kind))
