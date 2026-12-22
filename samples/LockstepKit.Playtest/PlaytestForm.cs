@@ -1500,10 +1500,10 @@ namespace LockstepKit.Playtest
             var b = rts.FindBase(ControlledPlayerId);
             int mask = rts.GetUnlockedCombatMask(ControlledPlayerId);
 
-            if (_captureStage == 0 && tick >= 70)
+            if (_captureStage == 0 && tick >= 70 && b != null)
             {
                 if (!_opt.IsNetworkMode) _localSession.P2AiEnabled = false;
-                _glView.CamX = 36f; _glView.CamZ = 34f; _glView.CamDist = 80f; _glView.CamPitchDeg = 52f;
+                _glView.CamX = b.Xmm / 1000f; _glView.CamZ = b.Ymm / 1000f + 2f; _glView.CamDist = 38f; _glView.CamPitchDeg = 50f;
                 _glView.UpdateCameraMatrices();
                 _glView.RequestScreenshot(System.IO.Path.Combine(_opt.CaptureDir, "hud_v4_1_empty.png"));
                 _captureStage = 1;

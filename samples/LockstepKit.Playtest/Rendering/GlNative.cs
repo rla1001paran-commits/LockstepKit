@@ -186,6 +186,7 @@ namespace LockstepKit.Playtest.Rendering
         [DllImport("opengl32.dll")] public static extern void glTexEnvi(uint target, uint pname, int param);
         [DllImport("opengl32.dll")] public static extern void glTexImage2D(uint target, int level, int internalformat, int width, int height, int border, uint format, uint type, IntPtr pixels);
         [DllImport("opengl32.dll")] public static extern void glTexCoord2f(float s, float t);
+        [DllImport("opengl32.dll")] public static extern void glTexCoord4f(float s, float t, float r, float q);
         [DllImport("opengl32.dll")] public static extern void glScissor(int x, int y, int width, int height);
     }
 

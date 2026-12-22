@@ -427,13 +427,13 @@ namespace LockstepKit.Playtest.Rendering
             _animTime += dt;
             if (_shakeAmp > 0.002f)
             {
-                _shakePhase += dt * 46f;
-                _shakeAmp *= (float)Math.Exp(-dt * 5.2f);
+                _shakePhase += dt * 52f;
+                _shakeAmp *= (float)Math.Exp(-dt * 8.2f);
                 if (_shakeAmp < 0.004f) _shakeAmp = 0f;
             }
             if (_flashAlpha > 0.002f)
             {
-                _flashAlpha -= dt * 1.55f;
+                _flashAlpha -= dt * 2.1f;
                 if (_flashAlpha < 0f) _flashAlpha = 0f;
             }
             UpdateCameraMatrices();
@@ -557,11 +557,11 @@ namespace LockstepKit.Playtest.Rendering
                 DrawOrderLines3D(rts, alpha, selectedIds);
                 DrawWorkEffects3D(rts, fogActive, viewerId);
                 DrawAttackBeams3D(rts, fogActive, viewerId);
-                _particles.UpdateAndRender(rts, dt, hudState != null ? hudState.CurrentTick : 0, CamX, CamZ, CamDist, fogActive, viewerId);
+                _particles.UpdateAndRender(rts, dt, hudState != null ? hudState.CurrentTick : 0, CamX, CamZ, CamDist, _viewProj, _matricesValid, fogActive, viewerId);
                 if (_particles.ConsumeJuice(out float addShake, out float addFlash))
                 {
-                    if (addShake > _shakeAmp) _shakeAmp = Math.Min(2.4f, addShake);
-                    if (addFlash > _flashAlpha) _flashAlpha = Math.Min(0.82f, addFlash);
+                    if (addShake > _shakeAmp) _shakeAmp = Math.Min(1.45f, addShake);
+                    if (addFlash > _flashAlpha) _flashAlpha = Math.Min(0.60f, addFlash);
                 }
                 DrawClickPulses3D(pulses, rts.Terrain);
             }
@@ -591,6 +591,15 @@ namespace LockstepKit.Playtest.Rendering
             if (hudState != null)
                 _hudRenderer.Render(w, h, rts, selectedIds, hudState, CamX, CamZ, CamDist);
             EndOrtho2D();
+
+            // 4.5) 제로 이미지 3D HUD 아이콘 (자원 수정/가스 · 병력 조합 미니 유닛) → 최상단 2D 오버레이
+            if (hudState != null)
+            {
+                DrawHud3DIcons(rts, w, h);
+                BeginOrtho2D(w, h);
+                _hudRenderer.RenderOverlay(w, h, rts, hudState);
+                EndOrtho2D();
+            }
 
             if (!string.IsNullOrEmpty(_pendingCapturePath))
             {
@@ -1326,18 +1335,18 @@ namespace LockstepKit.Playtest.Rendering
             }
         }
 
-        private void DrawUnit3D(PlaytestRtsSystem rts, PlaytestRtsSystem.UnitState u, TerrainMap terrain, float alpha, bool selected, bool hovered = false, bool shaderActive = false, bool shadowPass = false)
+        private void DrawUnit3D(PlaytestRtsSystem rts, PlaytestRtsSystem.UnitState u, TerrainMap terrain, float alpha, bool selected, bool hovered = false, bool shaderActive = false, bool shadowPass = false, bool hudIcon = false)
         {
             float x = Lerp(u.PrevXmm, u.Xmm, alpha) / 1000f;
             float z = Lerp(u.PrevYmm, u.Ymm, alpha) / 1000f;
             float groundY = terrain != null ? terrain.GetVisualHeightM(x, z) : 0f;
-            float flyOffset = u.IsFlying ? (4.4f + (float)Math.Sin(_animTime * 2.8f + u.Id) * 0.22f) : 0f;
+            float flyOffset = (u.IsFlying && !hudIcon) ? (4.4f + (float)Math.Sin(_animTime * 2.8f + u.Id) * 0.22f) : 0f;
             float unitY = groundY + flyOffset;
             float r = u.RadiusMm / 1000f;
             var race = rts.GetPlayerRace(u.OwnerId);
-            bool isCloaked = rts.IsUnitCloaked(u);
+            bool isCloaked = !hudIcon && rts.IsUnitCloaked(u);
 
-            if (!shadowPass)
+            if (!shadowPass && !hudIcon)
             {
                 // 접지 그림자 · 물결 · 고지대 · 스팀/쉴드/플레이그 오라 · 선택 링 (비조명)
                 if (shaderActive) _miniShader.PauseWorldShader();
@@ -2185,6 +2194,111 @@ namespace LockstepKit.Playtest.Rendering
             GlNative.glPopMatrix();
         }
 
+        // ── 제로 이미지 3D HUD 아이콘: 전장과 동일한 프로시저럴 메시 + 베벨 셰이더를 소형 뷰포트에 직접 렌더 ──
+        private readonly PlaytestRtsSystem.UnitState _hudDummyUnit = new PlaytestRtsSystem.UnitState();
+        private static readonly float[] HudIconLightPos = { 18f, 38f, 22f, 0f };
+
+        private void DrawHud3DIcons(PlaytestRtsSystem rts, int viewW, int viewH)
+        {
+            var slots = _hudRenderer.IconSlots3D;
+            if (slots.Count == 0) return;
+
+            const float ex = 0f, ey = 2.7f, ez = 4.9f;
+            var proj = GlMat4.Perspective(30f, 1f, 0.5f, 60f);
+            var view = GlMat4.LookAt(ex, ey, ez, 0f, 0f, 0f, 0f, 1f, 0f);
+            GlMat4 invView = default;
+            bool shader = MiniatureShaderEnabled && _miniShader.IsSupported && view.TryInvert(out invView);
+
+            GlNative.glEnable(GlNative.GL_SCISSOR_TEST);
+            GlNative.glEnable(GlNative.GL_DEPTH_TEST);
+            GlNative.glDepthMask(true);
+            GlNative.glMatrixMode(GlNative.GL_PROJECTION);
+            GlNative.glLoadMatrixf(proj.M);
+            GlNative.glMatrixMode(GlNative.GL_MODELVIEW);
+            GlNative.glLoadMatrixf(view.M);
+            GlNative.glEnable(GlNative.GL_LIGHTING);
+            GlNative.glEnable(GlNative.GL_LIGHT0);
+            GlNative.glLightfv(GlNative.GL_LIGHT0, GlNative.GL_POSITION, HudIconLightPos);
+            if (shader)
+                _miniShader.BeginWorldShader(invView, ex, ey, ez, _animTime, rimBoost: 1.0f, useShadow: false);
+
+            for (int i = 0; i < slots.Count; i++)
+            {
+                var slot = slots[i];
+                if (slot.Kind == Hud3DIconKind.Unit && rts == null) continue;
+
+                // 호버/드래그 시 뷰포트 자체를 1.35배 키워 모델이 잘림 없이 커짐!
+                float szF = slot.SizePx * (slot.Highlighted ? 1.35f : 1f);
+                int sz = Math.Max(8, (int)Math.Round(szF));
+                int vx = (int)Math.Round(slot.CenterX - sz * 0.5f);
+                int vy = viewH - (int)Math.Round(slot.CenterY + sz * 0.5f); // OpenGL 뷰포트 Y는 아래→위
+                GlNative.glViewport(vx, vy, sz, sz);
+                GlNative.glScissor(vx, vy, sz, sz);
+                GlNative.glClear(GlNative.GL_DEPTH_BUFFER_BIT);
+
+                GlNative.glLoadMatrixf(view.M);
+                GlNative.glPushMatrix();
+                _primitiveAlpha = 1f;
+
+                if (slot.Kind == Hud3DIconKind.Mineral)
+                {
+                    // 미네랄: 전장 수정 클러스터와 동일한 3피라미드 (천천히 회전)
+                    GlNative.glScalef(0.74f, 0.74f, 0.74f);
+                    GlNative.glRotatef(_animTime * 38f, 0f, 1f, 0f);
+                    GlNative.glTranslatef(0f, -1.22f, 0f);
+                    float pulse = 0.08f * (float)Math.Sin(_animTime * 3.0f);
+                    float mr = Math.Min(1f, 0.16f + pulse), mg = Math.Min(1f, 0.80f + pulse), mb = 1.0f;
+                    DrawPyramid(0f, 0f, 0f, 1.35f, 2.55f, mr, mg, mb);
+                    DrawPyramid(-0.68f, 0f, 0.45f, 0.88f, 1.65f, mr * 0.85f, mg * 0.92f, Math.Min(1f, mb + 0.1f));
+                    DrawPyramid(0.65f, 0f, -0.40f, 0.92f, 1.85f, Math.Min(1f, mr + 0.12f), Math.Min(1f, mg + 0.12f), mb);
+                }
+                else if (slot.Kind == Hud3DIconKind.Gas)
+                {
+                    // 가스: 전장 베스핀 기단 + 부유 에메랄드 코어
+                    float pulse = 0.08f * (float)Math.Sin(_animTime * 3.0f);
+                    float gr = Math.Min(1f, 0.14f + pulse * 0.5f), gg = Math.Min(1f, 0.94f + pulse), gb = Math.Min(1f, 0.42f + pulse * 0.5f);
+                    GlNative.glScalef(0.62f, 0.62f, 0.62f);
+                    GlNative.glRotatef(-28f + (float)Math.Sin(_animTime * 0.9f) * 10f, 0f, 1f, 0f);
+                    GlNative.glTranslatef(0f, -1.45f, 0f);
+                    DrawBox(0f, 0.32f, 0f, 2.25f, 0.64f, 2.25f, 0.20f, 0.24f, 0.28f);
+                    DrawBox(0f, 0.78f, 0f, 1.45f, 0.40f, 1.45f, gr * 0.55f, gg * 0.55f, gb * 0.55f);
+                    GlNative.glTranslatef(0f, 1.95f + (float)Math.Sin(_animTime * 3.5f) * 0.14f, 0f);
+                    GlNative.glRotatef(_animTime * 65f, 0f, 1f, 0f);
+                    DrawOctahedron(0.85f, gr, gg, gb);
+                }
+                else
+                {
+                    var k = slot.UnitKind;
+                    bool hasSpec = StarCraftSpecs.HasCombatSpec(k);
+                    var d = _hudDummyUnit;
+                    d.Kind = k;
+                    d.OwnerId = slot.OwnerId;
+                    d.Id = 1 + (int)k;
+                    d.RadiusMm = hasSpec ? StarCraftSpecs.GetSpec(k).RadiusMm : 850;
+                    d.IsFlying = hasSpec && StarCraftSpecs.GetSpec(k).IsFlying;
+
+                    float r = d.RadiusMm / 1000f;
+                    float extent = Math.Max(r * 2.3f, 1.8f);
+                    float scale = 2.25f / extent;
+                    float yaw = slot.Highlighted
+                        ? _animTime * 140f
+                        : -30f + (float)Math.Sin(_animTime * 1.3f + d.Id) * 14f;
+                    GlNative.glScalef(scale, scale, scale);
+                    GlNative.glRotatef(yaw, 0f, 1f, 0f);
+                    GlNative.glTranslatef(0f, -0.78f, 0f);
+                    DrawUnit3D(rts, d, null, 1f, false, false, shaderActive: shader, shadowPass: true, hudIcon: true);
+                }
+
+                GlNative.glPopMatrix();
+            }
+
+            _primitiveAlpha = 1f;
+            if (shader) _miniShader.EndWorldShader();
+            GlNative.glDisable(GlNative.GL_LIGHTING);
+            GlNative.glDisable(GlNative.GL_SCISSOR_TEST);
+            GlNative.glViewport(0, 0, viewW, viewH);
+        }
+
         private void DrawProjectiles3D(PlaytestRtsSystem rts, float alpha, bool fogActive, int viewerId)
         {
             var projs = rts.Projectiles;
@@ -2735,24 +2849,45 @@ namespace LockstepKit.Playtest.Rendering
             float y0 = cy - hy, y1 = cy + hy;
             float z0 = cz - hz, z1 = cz + hz;
 
+            // 물리 폭 기반 균일 베벨 비율 (작은 포신부터 거대 커맨드센터까지 동일한 둥근 모서리 곡률!)
+            float bX = Clamp(0.24f / Math.Max(0.16f, sx), 0.11f, 0.38f);
+            float bY = Clamp(0.24f / Math.Max(0.16f, sy), 0.11f, 0.38f);
+            float bZ = Clamp(0.24f / Math.Max(0.16f, sz), 0.11f, 0.38f);
+
             GlNative.glColor4f(r, g, b, _primitiveAlpha);
             GlNative.glBegin(GlNative.GL_QUADS);
-            // 상면
+            // 상면 (+Y: T=+X, B=+Z)
             GlNative.glNormal3f(0, 1, 0);
-            GlNative.glVertex3f(x0, y1, z0); GlNative.glVertex3f(x0, y1, z1); GlNative.glVertex3f(x1, y1, z1); GlNative.glVertex3f(x1, y1, z0);
-            // 앞면 (+Z)
+            GlNative.glTexCoord4f(-1f, -1f, bX, bZ); GlNative.glVertex3f(x0, y1, z0);
+            GlNative.glTexCoord4f(-1f,  1f, bX, bZ); GlNative.glVertex3f(x0, y1, z1);
+            GlNative.glTexCoord4f( 1f,  1f, bX, bZ); GlNative.glVertex3f(x1, y1, z1);
+            GlNative.glTexCoord4f( 1f, -1f, bX, bZ); GlNative.glVertex3f(x1, y1, z0);
+            // 앞면 (+Z: T=+X, B=+Y)
             GlNative.glNormal3f(0, 0, 1);
-            GlNative.glVertex3f(x0, y0, z1); GlNative.glVertex3f(x1, y0, z1); GlNative.glVertex3f(x1, y1, z1); GlNative.glVertex3f(x0, y1, z1);
-            // 뒷면 (-Z)
+            GlNative.glTexCoord4f(-1f, -1f, bX, bY); GlNative.glVertex3f(x0, y0, z1);
+            GlNative.glTexCoord4f( 1f, -1f, bX, bY); GlNative.glVertex3f(x1, y0, z1);
+            GlNative.glTexCoord4f( 1f,  1f, bX, bY); GlNative.glVertex3f(x1, y1, z1);
+            GlNative.glTexCoord4f(-1f,  1f, bX, bY); GlNative.glVertex3f(x0, y1, z1);
+            // 뒷면 (-Z: T=+X, B=+Y)
             GlNative.glNormal3f(0, 0, -1);
-            GlNative.glVertex3f(x1, y0, z0); GlNative.glVertex3f(x0, y0, z0); GlNative.glVertex3f(x0, y1, z0); GlNative.glVertex3f(x1, y1, z0);
-            // 우측면 (+X)
+            GlNative.glTexCoord4f( 1f, -1f, bX, bY); GlNative.glVertex3f(x1, y0, z0);
+            GlNative.glTexCoord4f(-1f, -1f, bX, bY); GlNative.glVertex3f(x0, y0, z0);
+            GlNative.glTexCoord4f(-1f,  1f, bX, bY); GlNative.glVertex3f(x0, y1, z0);
+            GlNative.glTexCoord4f( 1f,  1f, bX, bY); GlNative.glVertex3f(x1, y1, z0);
+            // 우측면 (+X: T=+Z, B=+Y)
             GlNative.glNormal3f(1, 0, 0);
-            GlNative.glVertex3f(x1, y0, z1); GlNative.glVertex3f(x1, y0, z0); GlNative.glVertex3f(x1, y1, z0); GlNative.glVertex3f(x1, y1, z1);
-            // 좌측면 (-X)
+            GlNative.glTexCoord4f( 1f, -1f, bZ, bY); GlNative.glVertex3f(x1, y0, z1);
+            GlNative.glTexCoord4f(-1f, -1f, bZ, bY); GlNative.glVertex3f(x1, y0, z0);
+            GlNative.glTexCoord4f(-1f,  1f, bZ, bY); GlNative.glVertex3f(x1, y1, z0);
+            GlNative.glTexCoord4f( 1f,  1f, bZ, bY); GlNative.glVertex3f(x1, y1, z1);
+            // 좌측면 (-X: T=+Z, B=+Y)
             GlNative.glNormal3f(-1, 0, 0);
-            GlNative.glVertex3f(x0, y0, z0); GlNative.glVertex3f(x0, y0, z1); GlNative.glVertex3f(x0, y1, z1); GlNative.glVertex3f(x0, y1, z0);
+            GlNative.glTexCoord4f(-1f, -1f, bZ, bY); GlNative.glVertex3f(x0, y0, z0);
+            GlNative.glTexCoord4f( 1f, -1f, bZ, bY); GlNative.glVertex3f(x0, y0, z1);
+            GlNative.glTexCoord4f( 1f,  1f, bZ, bY); GlNative.glVertex3f(x0, y1, z1);
+            GlNative.glTexCoord4f(-1f,  1f, bZ, bY); GlNative.glVertex3f(x0, y1, z0);
             GlNative.glEnd();
+            GlNative.glTexCoord4f(0f, 0f, 0f, 0f);
         }
 
         private static void DrawPyramid(float cx, float y0, float cz, float baseSize, float height, float r, float g, float b)

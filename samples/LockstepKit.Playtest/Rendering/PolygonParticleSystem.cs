@@ -71,9 +71,12 @@ namespace LockstepKit.Playtest.Rendering
         private int _scorchCursor;
         private uint _rng = 0x51A7C3E9u;
 
-        // 누적 타격감 피드백 (OpenGlViewport가 프레임당 소비)
+        // 누적 타격감 피드백 (OpenGlViewport가 프레임당 소비 · 쿨다운으로 연속 지진 방지)
         private float _pendingShake;
         private float _pendingFlash;
+        private float _shakeCooldown;
+        private GlMat4 _viewProj;
+        private bool _hasViewProj;
 
         private int _lastTick = -1;
         private float _spellEmitAccum;
@@ -102,10 +105,17 @@ namespace LockstepKit.Playtest.Rendering
             _prevUnits.Clear();
         }
 
-        public void UpdateAndRender(PlaytestRtsSystem rts, float dt, int currentTick, float camX, float camZ, float camDist, bool fogActive = false, int viewerId = 1)
+        public void UpdateAndRender(
+            PlaytestRtsSystem rts, float dt, int currentTick,
+            float camX, float camZ, float camDist,
+            in GlMat4 viewProj, bool hasViewProj,
+            bool fogActive = false, int viewerId = 1)
         {
             if (rts == null) return;
             if (currentTick < _lastTick) Clear();
+            if (_shakeCooldown > 0f) _shakeCooldown = Math.Max(0f, _shakeCooldown - dt);
+            _viewProj = viewProj;
+            _hasViewProj = hasViewProj;
 
             float maxVisDist = Math.Max(78f, camDist * 1.25f);
             float maxVisDist2 = maxVisDist * maxVisDist;
@@ -170,21 +180,25 @@ namespace LockstepKit.Playtest.Rendering
                     case 3: // 핵폭발 · 시즈탱크 · 리버 · 마인 · 감염테란 · 스커지 · 야마토 폭발!
                     {
                         float rad = fx.RadiusMm > 0 ? Math.Max(1.6f, fx.RadiusMm / 1000f) : 2.4f;
-                        float camDistFactor = 1f / (1f + (float)Math.Sqrt(cdx * cdx + cdz * cdz) / 52f);
                         if (rad >= 9.0f)
                         {
-                            // 핵 미사일 대폭발: 다단 버섯구름 + 이중 지상 충격파 + 초대형 분화구 그을림 + 강진 쉐이크 + 섬광!
+                            // 핵 미사일 대폭발: 버섯구름 + 이중 충격파 + 분화구, 화면 내부(약간 여유 1.12)일 때만 쉐이크/섬광!
                             SpawnNuclearExplosion(tx, groundY, tz, rad);
                             AddScorch(tx, groundY, tz, fx.ToXmm, fx.ToYmm, Math.Min(9.5f, rad * 0.85f), 42f, 1.0f);
-                            TriggerJuice(2.15f * camDistFactor, 0.78f * Math.Min(1f, camDistFactor * 1.4f));
+                            if (IsPointInCameraView(tx, groundY + 1.0f, tz, marginNdc: 1.12f, out float centerWeight))
+                                TriggerJuice(1.35f * centerWeight, 0.55f * centerWeight, bypassCooldown: true);
                         }
                         else
                         {
                             SpawnExplosion(tx, ty, tz, rad, big: rad >= 3.2f);
                             if (!fx.ToAir)
                                 AddScorch(tx, groundY, tz, fx.ToXmm, fx.ToYmm, Math.Max(1.6f, rad * 0.72f), 22f, rad >= 4.0f ? 0.85f : 0.58f);
-                            if (rad >= 4.2f) TriggerJuice(0.75f * camDistFactor, 0.16f * camDistFactor);
-                            else if (rad >= 2.6f) TriggerJuice(0.32f * camDistFactor, 0.04f * camDistFactor);
+                            // 카메라 화면 안에 실제로 보이는 폭발에만 절제된 쉐이크! (일반 포격은 섬광 없음 + 쿨다운 적용)
+                            if (IsPointInCameraView(tx, ty, tz, marginNdc: 0.94f, out float centerWeight))
+                            {
+                                if (rad >= 4.5f) TriggerJuice(0.48f * centerWeight, 0.08f * centerWeight, bypassCooldown: false);
+                                else if (rad >= 3.0f) TriggerJuice(0.16f * centerWeight, 0f, bypassCooldown: false);
+                            }
                         }
                         break;
                     }
@@ -683,10 +697,12 @@ namespace LockstepKit.Playtest.Rendering
 
                 if (PlaytestRtsSystem.IsBuilding(info.Kind))
                 {
-                    float camDistFactor = 1f / (1f + (float)Math.Sqrt(cdx * cdx + cdz * cdz) / 50f);
                     SpawnExplosion(x, y + 0.5f, z, 4.5f, big: true);
                     AddScorch(x, gy, z, info.Xmm, info.Ymm, info.Kind == UnitKind.Base ? 5.2f : 3.6f, 30f, 0.88f);
-                    TriggerJuice((info.Kind == UnitKind.Base ? 0.95f : 0.55f) * camDistFactor, (info.Kind == UnitKind.Base ? 0.22f : 0.08f) * camDistFactor);
+                    if (IsPointInCameraView(x, y, z, marginNdc: 0.94f, out float centerWeight))
+                        TriggerJuice((info.Kind == UnitKind.Base ? 0.55f : 0.30f) * centerWeight,
+                                     (info.Kind == UnitKind.Base ? 0.12f : 0f) * centerWeight,
+                                     bypassCooldown: info.Kind == UnitKind.Base);
                 }
                 else if (info.Race == RaceKind.Zerg)
                 {
@@ -940,10 +956,27 @@ namespace LockstepKit.Playtest.Rendering
             }
         }
 
-        private void TriggerJuice(float shake, float flash)
+        private bool IsPointInCameraView(float wx, float wy, float wz, float marginNdc, out float centerWeight)
         {
+            centerWeight = 0f;
+            if (!_hasViewProj || _viewProj.M == null) return false;
+            _viewProj.Transform4(wx, wy, wz, 1f, out float cx, out float cy, out _, out float cw);
+            if (cw <= 0.1f) return false;
+            float nx = Math.Abs(cx / cw);
+            float ny = Math.Abs(cy / cw);
+            if (nx > marginNdc || ny > marginNdc) return false;
+            // 화면 중앙에 가까울수록 강하게(1.0), 가장자리일수록 부드럽게(0.45) 감쇠!
+            float edge = Math.Max(nx, ny) / Math.Max(0.01f, marginNdc);
+            centerWeight = 1.0f - edge * 0.55f;
+            return true;
+        }
+
+        private void TriggerJuice(float shake, float flash, bool bypassCooldown)
+        {
+            if (!bypassCooldown && _shakeCooldown > 0f) return;
             if (shake > _pendingShake) _pendingShake = shake;
             if (flash > _pendingFlash) _pendingFlash = flash;
+            if (!bypassCooldown && shake > 0.05f) _shakeCooldown = 0.35f;
         }
 
         private void AddScorch(float x, float groundY, float z, int xMm, int yMm, float radius, float life, float intensity)

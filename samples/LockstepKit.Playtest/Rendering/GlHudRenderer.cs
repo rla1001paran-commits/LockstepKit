@@ -146,8 +146,28 @@ namespace LockstepKit.Playtest.Rendering
     /// - 좌하단 미니맵 + 1줄 4버튼 (전체/보병/원거리/전차)
     /// - 하단 중앙 영구 고정 1줄 전투 바 (6전투 + [B] 건설) + 필요 시에만 위로 1줄 열리는 건설/연구/건물 바
     /// </summary>
+    /// <summary>HUD 안에 실시간 렌더되는 3D 미니 모델 아이콘 종류 (이미지 0바이트!)</summary>
+    internal enum Hud3DIconKind : byte { Mineral = 0, Gas = 1, Unit = 2 }
+
+    /// <summary>2D HUD가 예약하고 OpenGlViewport가 소형 3D 뷰포트로 그려주는 아이콘 슬롯.</summary>
+    internal struct Hud3DIconSlot
+    {
+        public Hud3DIconKind Kind;
+        public UnitKind UnitKind;
+        public int OwnerId;
+        public float CenterX, CenterY, SizePx;
+        public bool Highlighted;
+    }
+
     internal sealed class GlHudRenderer : IDisposable
     {
+        private struct HudIconLabel
+        {
+            public string Text;
+            public float X, Y;
+            public float R, G, B;
+        }
+
         private struct RadialVertexSlot
         {
             public UnitKind Kind;
@@ -176,6 +196,15 @@ namespace LockstepKit.Playtest.Rendering
         private int _cachedMiniFogPlayer = -1;
         private readonly byte[] _minimapFogRgba = new byte[FogOfWarMap.Width * FogOfWarMap.Height * 4];
         private readonly uint[] _texTmp = new uint[1];
+
+        // ── 3D HUD 아이콘 (자원 · 병력 조합 유닛) ──
+        private readonly List<Hud3DIconSlot> _iconSlots3D = new List<Hud3DIconSlot>(16);
+        private readonly List<HudIconLabel> _iconLabels = new List<HudIconLabel>(16);
+        private bool _hoverPillValid;
+        private string _hoverPillText;
+        private float _hoverPillX, _hoverPillY, _hoverPillR, _hoverPillG, _hoverPillB;
+        private bool _hoverPillBelow;
+        public IReadOnlyList<Hud3DIconSlot> IconSlots3D => _iconSlots3D;
 
         public bool HitTest(Point pt, out HudHitRegion region)
         {
@@ -283,6 +312,9 @@ namespace LockstepKit.Playtest.Rendering
         {
             _hits.Clear();
             _text.BeginFrame();
+            _iconSlots3D.Clear();
+            _iconLabels.Clear();
+            _hoverPillValid = false;
 
             if (rts != null && rts.Terrain != null && rts.Terrain.Revision != _cachedMiniTerrainRev)
                 RebuildMinimapTerrainTexture(rts.Terrain);
@@ -309,6 +341,39 @@ namespace LockstepKit.Playtest.Rendering
                 // ④ 우측 정삼각형 조합 도형 패드 + 자동 현황
                 DrawRightTrianglePanel(viewW, rts, hud, s, pad);
             }
+        }
+
+        /// <summary>
+        /// 3D HUD 아이콘이 그려진 "뒤"에 올라가는 최상단 2D 레이어:
+        /// 아이콘 % 배지 · 꼭짓점 호버 이름표 · F12 팝업 · 커서 배지 · 유닛 툴팁 (3D 아이콘이 절대 덮지 않음!)
+        /// </summary>
+        public void RenderOverlay(int viewW, int viewH, PlaytestRtsSystem rts, GlHudState hud)
+        {
+            float s = Clamp(Math.Min(viewW / 1440f, viewH / 860f), 0.78f, 1.12f);
+
+            // 3D 아이콘 하단 % 배지
+            int fPct = Math.Max(8, (int)Math.Round(9f * s));
+            for (int i = 0; i < _iconLabels.Count; i++)
+            {
+                var lb = _iconLabels[i];
+                var sz = _text.Measure(lb.Text, fPct, bold: true, mono: true);
+                float pw = sz.Width + 6f * s, ph = fPct + 4f * s;
+                FillRect(lb.X - pw * 0.5f, lb.Y - ph * 0.5f, pw, ph, 0.02f, 0.04f, 0.08f, 0.78f);
+                _text.DrawCentered(lb.Text, lb.X, lb.Y, fPct, lb.R, lb.G, lb.B, 1f, bold: true, mono: true);
+            }
+
+            // 호버/드래그 중인 꼭짓점: 유닛 풀네임 + % 이름표
+            if (_hoverPillValid && !hud.SessionPopupOpen)
+            {
+                int fPill = Math.Max(10, (int)Math.Round(11f * s));
+                var tsz = _text.Measure(_hoverPillText, fPill, bold: true);
+                float pw = tsz.Width + 14f * s, ph = fPill + 9f * s;
+                float px = Clamp(_hoverPillX - pw * 0.5f, 4f, viewW - pw - 4f);
+                float py = _hoverPillBelow ? _hoverPillY : _hoverPillY - ph;
+                FillRect(px, py, pw, ph, 0.03f, 0.05f, 0.10f, 0.94f);
+                DrawRectOutline(px, py, pw, ph, _hoverPillR, _hoverPillG, _hoverPillB, 0.95f, 1.4f);
+                _text.DrawCentered(_hoverPillText, px + pw * 0.5f, py + ph * 0.5f, fPill, 0.96f, 0.98f, 1f, 1f, bold: true);
+            }
 
             // ⑥ 세션·프리셋 팝업 (F12)
             if (hud.SessionPopupOpen)
@@ -321,6 +386,61 @@ namespace LockstepKit.Playtest.Rendering
             // 마우스 오버 유닛/건물 상세 정보 툴팁 카드
             if (!hud.SessionPopupOpen && rts != null && hud.HoveredUnitId > 0)
                 DrawUnitHoverTooltip(viewW, viewH, rts, hud, s);
+        }
+
+        private void QueueResourceIcon(Hud3DIconKind kind, float cx, float cy, float sz)
+        {
+            _iconSlots3D.Add(new Hud3DIconSlot { Kind = kind, CenterX = cx, CenterY = cy, SizePx = sz });
+        }
+
+        /// <summary>방사형 패드 꼭짓점 바깥에 3D 미니 유닛 배지 + % 배지 + (호버 시) 이름표 예약.</summary>
+        private void QueueRadialUnitIcon(RadialVertexSlot sl, float ix, float iy, float sz, GlHudState hud, int me, float s, RectangleF box)
+        {
+            float dx = hud.MousePos.X - ix, dy = hud.MousePos.Y - iy;
+            float hx = hud.MousePos.X - sl.HandlePos.X, hy = hud.MousePos.Y - sl.HandlePos.Y;
+            float br = sz * 0.5f;
+            bool hoverIcon = dx * dx + dy * dy <= (br * 1.1f) * (br * 1.1f);
+            bool hoverHandle = hx * hx + hy * hy <= (15f * s) * (15f * s);
+            bool active = hud.ActiveRadialVertexSlot == sl.SlotIndex;
+            bool hi = !hud.SessionPopupOpen && (hoverIcon || hoverHandle || active);
+
+            // 유리 배지 받침 (3D 미니 모델이 패널 위에서 또렷하게 떠 보이도록)
+            DrawDisc2D(ix, iy, br, 0.02f, 0.04f, 0.08f, 0.90f);
+            DrawDisc2D(ix, iy, br, sl.R, sl.G, sl.B, hi ? 0.30f : 0.13f);
+            DrawCircleOutline2D(ix, iy, br, sl.R, sl.G, sl.B, hi ? 1f : 0.62f, hi ? 2.0f : 1.3f);
+
+            _iconSlots3D.Add(new Hud3DIconSlot
+            {
+                Kind = Hud3DIconKind.Unit,
+                UnitKind = sl.Kind,
+                OwnerId = me,
+                CenterX = ix,
+                CenterY = iy,
+                SizePx = sz,
+                Highlighted = hi,
+            });
+
+            _iconLabels.Add(new HudIconLabel
+            {
+                Text = $"{sl.EffectivePct}%",
+                X = ix,
+                Y = iy + br - 1f * s,
+                R = Math.Min(1f, sl.R + 0.30f),
+                G = Math.Min(1f, sl.G + 0.24f),
+                B = Math.Min(1f, sl.B + 0.18f),
+            });
+
+            // 이름표: 드래그 중인 꼭짓점 > 호버 꼭짓점 우선
+            if (hi && (!_hoverPillValid || active))
+            {
+                float bigHalf = br * 1.35f;
+                _hoverPillValid = true;
+                _hoverPillText = $"{GetUnitKoreanName(sl.Kind)} {sl.EffectivePct}%";
+                _hoverPillX = ix;
+                _hoverPillBelow = iy - bigHalf - 26f * s < box.Y;
+                _hoverPillY = _hoverPillBelow ? iy + bigHalf + 8f * s : iy - bigHalf - 3f * s;
+                _hoverPillR = sl.R; _hoverPillG = sl.G; _hoverPillB = sl.B;
+            }
         }
 
         #region ① 상단 텔레메트리 필 & F12 메뉴
@@ -347,13 +467,15 @@ namespace LockstepKit.Playtest.Rendering
             int fSub = Math.Max(10, (int)Math.Round(11f * s));
             float cy = pillRect.Y + pillH * 0.5f;
 
-            float x = pillRect.X + 14f * s;
-            FillRect(x, cy - 4f * s, 8f * s, 8f * s, 0.18f, 0.86f, 0.96f, 1f);
-            _text.Draw($"M {resA}", x + 12f * s, cy - fMain * 0.55f, fMain, 0.72f, 0.95f, 1.0f, 1f, bold: true, mono: true);
+            // 자원: 텍스트 "M/G" 대신 실시간 3D 미네랄 수정 · 베스핀 가스 코어 미니 모델 (아이콘 이미지 0장!)
+            float iconSz = 30f * s;
+            float x = pillRect.X + 8f * s;
+            QueueResourceIcon(Hud3DIconKind.Mineral, x + iconSz * 0.5f, cy, iconSz);
+            _text.Draw($"{resA}", x + iconSz + 3f * s, cy - fMain * 0.55f, fMain, 0.72f, 0.95f, 1.0f, 1f, bold: true, mono: true);
 
-            x = pillRect.X + pillW * 0.21f;
-            FillRect(x, cy - 4f * s, 8f * s, 8f * s, 0.20f, 0.90f, 0.58f, 1f);
-            _text.Draw($"G {resB}", x + 12f * s, cy - fMain * 0.55f, fMain, 0.66f, 0.98f, 0.78f, 1f, bold: true, mono: true);
+            x = pillRect.X + pillW * 0.20f;
+            QueueResourceIcon(Hud3DIconKind.Gas, x + iconSz * 0.5f, cy, iconSz);
+            _text.Draw($"{resB}", x + iconSz + 3f * s, cy - fMain * 0.55f, fMain, 0.66f, 0.98f, 0.78f, 1f, bold: true, mono: true);
 
             _text.Draw($"{raceTag} · 병력 {combat} · 일꾼 {workers} · {totalUnits}/{PlaytestRtsSystem.MaxUnitsPerPlayer}", pillRect.X + pillW * 0.40f, cy - fSub * 0.55f, fSub, 0.88f, 0.92f, 0.97f, 1f);
             _text.DrawRight($"{(hud.IsReplay ? "RP " : "")}{timeText}", pillRect.Right - 14f * s, cy - fMain * 0.55f, fMain, 0.85f, 0.90f, 0.96f, 0.95f, bold: true, mono: true);
@@ -871,8 +993,8 @@ namespace LockstepKit.Playtest.Rendering
             float ip = (float)Math.Round(9f * s);
             float gap = (float)Math.Round(6f * s);
 
-            // 생산 건물 수에 따라 도형 패드 크기 확장 (0개→점→선→삼각형→최대 12각형, 좌우 외곽 라벨 잘림 방지!)
-            float triH = (float)Math.Round((n == 0 ? 84f : (n == 1 ? 104f : (n == 2 ? 120f : (n <= 4 ? 186f : (n <= 7 ? 216f : 262f))))) * s);
+            // 생산 건물 수에 따라 도형 패드 크기 확장 (0개→점→선→삼각형→최대 12각형, 꼭짓점 바깥 3D 미니 유닛 배지 공간 확보!)
+            float triH = (float)Math.Round((n == 0 ? 84f : (n == 1 ? 116f : (n == 2 ? 120f : (n <= 4 ? 206f : (n <= 7 ? 230f : 272f))))) * s);
             bool showPresets = n >= 2;
             float presetH = showPresets ? (float)Math.Round(28f * s) : 0f;
             float gatherH = (float)Math.Round(26f * s);
@@ -1115,13 +1237,13 @@ namespace LockstepKit.Playtest.Rendering
             if (n == 1)
             {
                 var sl = _radialSlots[0];
-                float cy = box.Y + box.Height * 0.40f;
-                DrawDisc2D(cx, cy, 20f * s, sl.R, sl.G, sl.B, 0.16f);
-                DrawDisc2D(cx, cy, 12f * s, sl.R, sl.G, sl.B, 0.32f);
-                DrawDisc2D(cx, cy, 6.5f * s, sl.R, sl.G, sl.B, 1f);
-                DrawCircleOutline2D(cx, cy, 6.5f * s, 1f, 1f, 1f, 0.92f, 1.5f);
-                _text.DrawCentered($"{sl.ShortName} 100%", cx, cy + 25f * s, fLbl, Math.Min(1f, sl.R + 0.25f), Math.Min(1f, sl.G + 0.18f), Math.Min(1f, sl.B + 0.15f), 1f, bold: true);
-                _text.DrawCentered("생산 건물 추가 시 선·삼각형 확장", cx, cy + 40f * s, fTiny, 0.58f, 0.68f, 0.80f, 0.90f);
+                float cy = box.Y + box.Height * 0.38f;
+                sl.HandlePos = new PointF(cx, cy);
+                sl.RimPos = sl.HandlePos;
+                _radialSlots[0] = sl;
+                DrawDisc2D(cx, cy, 30f * s, sl.R, sl.G, sl.B, 0.10f);
+                QueueRadialUnitIcon(sl, cx, cy, 44f * s, hud, me, s, box);
+                _text.DrawCentered("생산 건물 추가 시 선·삼각형 확장", cx, cy + 42f * s, fTiny, 0.58f, 0.68f, 0.80f, 0.90f);
                 return;
             }
 
@@ -1140,8 +1262,8 @@ namespace LockstepKit.Playtest.Rendering
             if (n == 2)
             {
                 // 수평 2축 선분: 좌(slot0) ← 중심 O(0%) → 우(slot1)
-                _radialCenter = new PointF(cx, box.Y + box.Height * 0.52f);
-                _radialRadius = box.Width * 0.39f;
+                _radialCenter = new PointF(cx, box.Y + box.Height * 0.50f);
+                _radialRadius = box.Width * 0.30f;
 
                 float[] dirsX = { -1f, 1f };
                 float[] dirsY = { 0f, 0f };
@@ -1214,21 +1336,24 @@ namespace LockstepKit.Playtest.Rendering
                 for (int i = 0; i < 2; i++)
                     DrawRadialVertexHandle(_radialSlots[i], hud, s);
 
-                // 좌/우 라벨 + 하단 힌트
-                var s0 = _radialSlots[0];
-                var s1 = _radialSlots[1];
-                _text.Draw($"{s0.ShortName} {s0.EffectivePct}%", box.X + 8f * s, box.Y + 8f * s, fLbl, Math.Min(1f, s0.R + 0.22f), Math.Min(1f, s0.G + 0.16f), Math.Min(1f, s0.B + 0.12f), 1f, bold: true);
-                _text.DrawRight($"{s1.ShortName} {s1.EffectivePct}%", box.Right - 8f * s, box.Y + 8f * s, fLbl, Math.Min(1f, s1.R + 0.22f), Math.Min(1f, s1.G + 0.16f), Math.Min(1f, s1.B + 0.12f), 1f, bold: true);
+                // 양 끝 3D 미니 유닛 배지 (이름 텍스트 제거 → 호버 시에만 이름표) + 하단 힌트
+                float iconSz2 = 34f * s;
+                for (int i = 0; i < 2; i++)
+                {
+                    var sl = _radialSlots[i];
+                    float ring = _radialRadius + iconSz2 * 0.5f + 4f * s;
+                    QueueRadialUnitIcon(sl, _radialCenter.X + sl.DirX * ring, _radialCenter.Y, iconSz2, hud, me, s, box);
+                }
                 _text.DrawCentered("0%", _radialCenter.X, _radialCenter.Y - 19f * s, fTiny, 0.56f, 0.66f, 0.78f, 0.85f, mono: true);
                 _text.DrawCentered("꼭짓점을 중앙(0)↔외곽(최대)으로 드래그", cx, box.Bottom - 18f * s, fTiny, 0.56f, 0.66f, 0.78f, 0.88f);
                 return;
             }
 
             // ── 3개(삼각형) 이상: 방사형 다각형 ──
-            _radialCenter = new PointF(cx, box.Y + box.Height * (n >= 8 ? 0.51f : 0.54f));
+            _radialCenter = new PointF(cx, box.Y + box.Height * 0.50f);
             _radialRadius = n >= 8
-                ? Math.Min(box.Width * 0.28f, box.Height * 0.31f)
-                : Math.Min(box.Width * 0.35f, box.Height * 0.36f);
+                ? Math.Min(box.Width * 0.31f, box.Height * 0.31f)
+                : Math.Min(box.Width * 0.28f, box.Height * 0.28f);
 
             // 3개일 때 위(-90°)=보병, 좌하(150°)=원거, 우하(30°)=전차
             for (int i = 0; i < n; i++)
@@ -1326,27 +1451,15 @@ namespace LockstepKit.Playtest.Rendering
             for (int i = 0; i < n; i++)
                 DrawRadialVertexHandle(_radialSlots[i], hud, s);
 
-            // 6) 꼭짓점 외곽 라벨 + 유효 비중% (10~12각형에서도 러커·디바 등 3시/9시 라벨이 절대 잘리지 않도록 자동 클램프!)
-            int fVert = n >= 8 ? Math.Max(8, (int)Math.Round(9.2f * s)) : fLbl;
-            float lblOff = (n >= 8 ? 16f : 14f) * s;
+            // 6) 꼭짓점 바깥 3D 미니 유닛 배지 + 유효 비중% (이름 텍스트 0개 → 호버/드래그 시에만 풀네임 이름표!)
+            float iconSz = (n >= 8 ? 28f : 30f) * s;
+            float ringR = _radialRadius + iconSz * 0.5f + 8f * s;
             for (int i = 0; i < n; i++)
             {
                 var sl = _radialSlots[i];
-                string lbl = $"{sl.ShortName} {sl.EffectivePct}%";
-                float cr = Math.Min(1f, sl.R + 0.24f), cg = Math.Min(1f, sl.G + 0.18f), cb = Math.Min(1f, sl.B + 0.12f);
-                if (n == 3 && i == 0)
-                    _text.DrawCentered(lbl, sl.RimPos.X, sl.RimPos.Y - 14f * s, fLbl, cr, cg, cb, 1f, bold: true);
-                else if (n == 3 && i == 1)
-                    _text.Draw(lbl, box.X + 8f * s, sl.RimPos.Y + 8f * s, fLbl, cr, cg, cb, 1f, bold: true);
-                else if (n == 3 && i == 2)
-                    _text.DrawRight(lbl, box.Right - 8f * s, sl.RimPos.Y + 8f * s, fLbl, cr, cg, cb, 1f, bold: true);
-                else
-                {
-                    float tw = _text.Measure(lbl, fVert, bold: true).Width;
-                    float lx = Clamp(sl.RimPos.X + sl.DirX * lblOff, box.X + tw * 0.5f + 4f * s, box.Right - tw * 0.5f - 4f * s);
-                    float ly = Clamp(sl.RimPos.Y + sl.DirY * lblOff, box.Y + 10f * s, box.Bottom - 10f * s);
-                    _text.DrawCentered(lbl, lx, ly, fVert, cr, cg, cb, 1f, bold: true);
-                }
+                float ix = Clamp(_radialCenter.X + sl.DirX * ringR, box.X + iconSz * 0.5f + 2f * s, box.Right - iconSz * 0.5f - 2f * s);
+                float iy = Clamp(_radialCenter.Y + sl.DirY * ringR, box.Y + iconSz * 0.5f + 2f * s, box.Bottom - iconSz * 0.5f - 8f * s);
+                QueueRadialUnitIcon(sl, ix, iy, iconSz, hud, me, s, box);
             }
         }
 

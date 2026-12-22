@@ -253,7 +253,7 @@ namespace LockstepKit.Playtest.Rendering
         }
 
         /// <summary>2-A: 월드 미니어쳐 표면 셰이더 바인딩 (지형·자원·유닛·건물 공용).</summary>
-        public void BeginWorldShader(in GlMat4 invView, float camEx, float camEy, float camEz, float animTime, float rimBoost)
+        public void BeginWorldShader(in GlMat4 invView, float camEx, float camEy, float camEz, float animTime, float rimBoost, bool useShadow = true)
         {
             if (!IsSupported || _worldProg == 0) return;
 
@@ -265,7 +265,7 @@ namespace LockstepKit.Playtest.Rendering
             if (_uTime >= 0) _gl.Uniform1f(_uTime, animTime);
             if (_uRimBoost >= 0) _gl.Uniform1f(_uRimBoost, rimBoost);
 
-            bool bindShadow = HasShadowFbo && _shadowDepthTex != 0 && _lightVP.M != null;
+            bool bindShadow = useShadow && HasShadowFbo && _shadowDepthTex != 0 && _lightVP.M != null;
             if (_uUseShadow >= 0) _gl.Uniform1i(_uUseShadow, bindShadow ? 1 : 0);
             if (bindShadow && _uShadowMap >= 0)
             {
@@ -446,6 +446,9 @@ uniform mat4 uLightVP;
 varying vec4 vColor;
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
+varying vec3 vWorldTangent;
+varying vec3 vWorldBitangent;
+varying vec4 vBevelInfo;
 varying vec4 vLightSpacePos;
 
 void main() {
@@ -453,6 +456,15 @@ void main() {
     vec4 worldPos = uInvView * eyePos;
     vWorldPos = worldPos.xyz;
     vWorldNormal = normalize(mat3(uInvView) * (gl_NormalMatrix * gl_Normal));
+
+    // 박스 6면 법선(±X, ±Y, ±Z)에서 접선/종접선 자동 산출 → 폴리곤 0개 추가로 둥근 베벨 노멀 구현!
+    vec3 an = abs(gl_Normal);
+    vec3 localT = (an.x > 0.5) ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 localB = (an.y > 0.5) ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+    vWorldTangent = normalize((uInvView * (gl_ModelViewMatrix * vec4(localT, 0.0))).xyz);
+    vWorldBitangent = normalize((uInvView * (gl_ModelViewMatrix * vec4(localB, 0.0))).xyz);
+    vBevelInfo = gl_MultiTexCoord0;
+
     vColor = gl_Color;
     vLightSpacePos = uLightVP * worldPos;
     gl_Position = gl_ProjectionMatrix * eyePos;
@@ -470,6 +482,9 @@ uniform float uRimBoost;
 varying vec4 vColor;
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
+varying vec3 vWorldTangent;
+varying vec3 vWorldBitangent;
+varying vec4 vBevelInfo;
 varying vec4 vLightSpacePos;
 
 float Hash21(vec2 p) {
@@ -512,12 +527,32 @@ void main() {
     vec3 V = normalize(uCamPos - vWorldPos);
     vec3 H = normalize(L + V);
 
-    float ndl = max(dot(N, L), 0.0);
-    float shadow = (uUseShadow == 1) ? SampleShadowPCF(vLightSpacePos, ndl) : 1.0;
-
     bool isWater = (vWorldPos.y < -0.10) && (vWorldPos.y > -0.22) && (vColor.a < 0.96) && (uRimBoost < 0.5);
     vec3 baseCol = vColor.rgb;
     float outAlpha = vColor.a;
+
+    // 0) 프로시저럴 노멀 라운딩 (Bevel Shading) — 모든 유닛·건물 큐브를 매끈한 토이 블록 / 레진 피규어처럼!
+    float bevelRimBoost = 0.0;
+    if (uRimBoost >= 0.5 && vBevelInfo.z > 0.01 && vBevelInfo.w > 0.01) {
+        vec2 uv = vBevelInfo.xy;
+        vec2 bw = vBevelInfo.zw;
+        float bx = sign(uv.x) * smoothstep(1.0 - bw.x, 1.0, abs(uv.x));
+        float by = sign(uv.y) * smoothstep(1.0 - bw.y, 1.0, abs(uv.y));
+        vec3 T = normalize(vWorldTangent);
+        vec3 B = normalize(vWorldBitangent);
+        N = normalize(N + T * (bx * 0.88) + B * (by * 0.88));
+
+        // 맞닿은 블록 경계 이음새 미세 홈 음영(Seam AO) + 모서리 광택 강조
+        float edgeU = smoothstep(1.0 - bw.x * 0.52, 1.0, abs(uv.x));
+        float edgeV = smoothstep(1.0 - bw.y * 0.52, 1.0, abs(uv.y));
+        float seam = max(edgeU, edgeV);
+        float bevelBand = clamp(length(vec2(bx, by)), 0.0, 1.0);
+        baseCol *= (1.0 - seam * 0.22);
+        bevelRimBoost = bevelBand * 0.32;
+    }
+
+    float ndl = max(dot(N, L), 0.0);
+    float shadow = (uUseShadow == 1) ? SampleShadowPCF(vLightSpacePos, ndl) : 1.0;
 
     // 1) 지형 프로시저럴 미니어쳐 잔디 플로킹 · 암석 층리 · 곡선 해안 모래사장 & 파도 거품!
     if (uRimBoost < 0.5 && !isWater) {
@@ -547,12 +582,12 @@ void main() {
     vec3 diffuse = sunCol * ndl * shadow;
     vec3 shadowTint = mix(vec3(0.74, 0.82, 1.0), vec3(1.0), shadow);
 
-    // 3) 듀얼-로브 미니어쳐 레진/장난감 광택 + 선명한 프레넬 림라이트!
+    // 3) 듀얼-로브 미니어쳐 레진/장난감 광택 + 선명한 프레넬 림라이트 (+ 둥근 베벨 모서리 하이라이트!)
     float ndh = max(dot(N, H), 0.0);
-    float specBroad = pow(ndh, 16.0) * (0.08 + 0.20 * uRimBoost) * shadow;
-    float specSharp = pow(ndh, 68.0) * (0.04 + 0.42 * uRimBoost) * shadow;
+    float specBroad = pow(ndh, 16.0) * (0.08 + 0.22 * uRimBoost) * shadow;
+    float specSharp = pow(ndh, 64.0) * (0.04 + 0.48 * uRimBoost + bevelRimBoost * 0.45) * shadow;
     float fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.8);
-    vec3 rim = vec3(0.86, 0.95, 1.0) * fresnel * (0.06 + 0.34 * uRimBoost);
+    vec3 rim = vec3(0.88, 0.96, 1.0) * fresnel * (0.06 + 0.34 * uRimBoost + bevelRimBoost * 0.25);
 
     // 4) 고해상도 프로시저럴 수면: 다중 주파수 잔물결 법선 + 커스틱스 + 부드러운 해안선 물거품!
     vec3 waterAdd = vec3(0.0);
