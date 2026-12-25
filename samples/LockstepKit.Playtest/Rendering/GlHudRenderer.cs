@@ -809,22 +809,25 @@ namespace LockstepKit.Playtest.Rendering
 
         private void DrawElevatedPopPanel(RectangleF r, float bgR, float bgG, float bgB, float brR, float brG, float brB, float s)
         {
-            // 아래 전투 바 위로 떨어지는 입체 드롭 섀도우 (겹침·포커스 강조)
-            FillRect(r.X - 4f * s, r.Y + 4f * s, r.Width + 8f * s, r.Height + 7f * s, 0.01f, 0.02f, 0.04f, 0.45f);
-            FillRect(r.X - 1f * s, r.Y + 2f * s, r.Width + 2f * s, r.Height + 4f * s, 0.00f, 0.01f, 0.02f, 0.68f);
+            float rad = 11f * s;
+            // 부드러운 다중 드롭 섀도우 + 입체 하단 립
+            FillRoundedRect(r.X - 4f * s, r.Y + 5f * s, r.Width + 8f * s, r.Height + 6f * s, rad + 3f, 0.01f, 0.02f, 0.05f, 0.42f, 0.01f, 0.02f, 0.05f, 0.28f);
+            FillRoundedRect(r.X - 1.5f, r.Y, r.Width + 3f, r.Height + 4.5f, rad + 1.5f, 0.14f, 0.17f, 0.24f, 0.96f, 0.04f, 0.06f, 0.10f, 0.98f);
 
-            // 불투명도 높은 활성 카드 패널 + 선명한 2px 테두리 + 상단 3px 강조 바
-            FillRect(r.X, r.Y, r.Width, r.Height, bgR, bgG, bgB, 0.96f);
-            FillRect(r.X, r.Y, r.Width, 3f * s, brR, brG, brB, 0.98f);
-            DrawRectOutline(r.X, r.Y, r.Width, r.Height, brR, brG, brB, 0.92f, 1.8f);
+            // 성형 트레이 본체 + 상단 강조 림
+            FillRoundedRect(r.X, r.Y, r.Width, r.Height, rad,
+                Math.Min(1f, bgR + 0.05f), Math.Min(1f, bgG + 0.05f), Math.Min(1f, bgB + 0.05f), 0.96f,
+                bgR * 0.75f, bgG * 0.75f, bgB * 0.80f, 0.98f);
+            DrawRoundedOutline(r.X - 0.5f, r.Y - 0.5f, r.Width + 1f, r.Height + 1f, rad,
+                brR, brG, brB, 0.96f,
+                brR * 0.45f, brG * 0.45f, brB * 0.50f, 0.85f, 2.2f);
             AddHit(r, HudActionKind.BlockOnly, 0);
         }
 
         private void DrawPopEscButton(RectangleF r, GlHudState hud, float s)
         {
             bool hov = r.Contains(hud.MousePos.X, hud.MousePos.Y);
-            FillRect(r.X, r.Y, r.Width, r.Height, hov ? 0.24f : 0.13f, hov ? 0.16f : 0.15f, hov ? 0.20f : 0.20f, 0.92f);
-            DrawRectOutline(r.X, r.Y, r.Width, r.Height, hov ? 0.95f : 0.55f, hov ? 0.55f : 0.62f, hov ? 0.60f : 0.72f, hov ? 0.85f : 0.45f, 1f);
+            DrawButtonBg(r, false, false, hov, hov);
             int f = Math.Max(9, (int)Math.Round(10f * s));
             _text.DrawCentered("ESC", r.X + r.Width * 0.5f, r.Y + r.Height * 0.36f, f, 0.96f, 0.92f, 0.94f, 1f, bold: true, mono: true);
             _text.DrawCentered("닫기", r.X + r.Width * 0.5f, r.Y + r.Height * 0.70f, Math.Max(8, (int)Math.Round(9f * s)), 0.72f, 0.78f, 0.86f, 0.92f);
@@ -1303,8 +1306,9 @@ namespace LockstepKit.Playtest.Rendering
 
         private void DrawRadialShapePad(RectangleF box, PlaytestRtsSystem rts, int me, GlHudState hud, float s)
         {
-            FillRect(box.X, box.Y, box.Width, box.Height, 0.03f, 0.05f, 0.09f, 0.84f);
-            DrawRectOutline(box.X, box.Y, box.Width, box.Height, 0.35f, 0.45f, 0.58f, 0.42f, 1f);
+            FillRoundedRect(box.X, box.Y, box.Width, box.Height, 9f * s, 0.03f, 0.05f, 0.09f, 0.86f, 0.02f, 0.03f, 0.06f, 0.92f);
+            DrawRoundedOutline(box.X + 0.5f, box.Y + 0.5f, box.Width - 1f, box.Height - 1f, 9f * s,
+                0.08f, 0.12f, 0.18f, 0.85f, 0.42f, 0.50f, 0.60f, 0.42f, 1.2f);
 
             int n = _radialSlots.Count;
             int fLbl = Math.Max(10, (int)Math.Round(10.5f * s));
@@ -1458,6 +1462,12 @@ namespace LockstepKit.Playtest.Rendering
                 sl.HandlePos = new PointF(_radialCenter.X + sl.DirX * _radialRadius * sl.Value01, _radialCenter.Y + sl.DirY * _radialRadius * sl.Value01);
                 _radialSlots[i] = sl;
             }
+
+            // 0) 보드게임 다이얼 오목 원형 트레이(Dish)
+            float dishR = Math.Min(box.Width, box.Height) * 0.44f;
+            DrawDisc2D(_radialCenter.X, _radialCenter.Y, dishR, 0.01f, 0.02f, 0.04f, 0.36f);
+            DrawCircleOutline2D(_radialCenter.X, _radialCenter.Y, dishR + 1.5f, 0.02f, 0.03f, 0.06f, 0.72f, 2.4f);
+            DrawCircleOutline2D(_radialCenter.X, _radialCenter.Y, dishR, 0.94f, 0.84f, 0.60f, 0.34f, 1.4f);
 
             // 1) 외곽(100%) & 중간(50%) 가이드 다각형
             GlNative.glLineWidth(1.2f);
@@ -1889,15 +1899,7 @@ namespace LockstepKit.Playtest.Rendering
 
         private void DrawButton(RectangleF r, string key, string title, string sub, bool active, bool toggleOn, bool warn, bool hover, float s)
         {
-            float bgR = 0.12f, bgG = 0.16f, bgB = 0.24f, bgA = 0.88f;
-            float bdR = 0.50f, bdG = 0.60f, bdB = 0.74f, bdA = 0.32f;
-            if (active) { bgR = 0.08f; bgG = 0.45f; bgB = 0.62f; bgA = 0.95f; bdR = 0.28f; bdG = 0.80f; bdB = 1.0f; bdA = 0.95f; }
-            else if (warn) { bgR = 0.52f; bgG = 0.24f; bgB = 0.08f; bgA = 0.90f; bdR = 0.98f; bdG = 0.70f; bdB = 0.22f; bdA = 0.85f; }
-            else if (toggleOn) { bgR = 0.10f; bgG = 0.42f; bgB = 0.24f; bgA = 0.88f; bdR = 0.30f; bdG = 0.88f; bdB = 0.52f; bdA = 0.85f; }
-            else if (hover) { bgR = 0.20f; bgG = 0.26f; bgB = 0.37f; bgA = 0.95f; bdR = 0.48f; bdG = 0.82f; bdB = 0.98f; bdA = 0.72f; }
-
-            FillRect(r.X, r.Y, r.Width, r.Height, bgR, bgG, bgB, bgA);
-            DrawRectOutline(r.X, r.Y, r.Width, r.Height, bdR, bdG, bdB, bdA, active ? 1.5f : 1f);
+            DrawButtonBg(r, active, toggleOn, warn, hover);
 
             float textX = r.X + 7f * s;
             if (!string.IsNullOrEmpty(key))
@@ -1919,11 +1921,7 @@ namespace LockstepKit.Playtest.Rendering
 
         private void DrawCompactSlot(RectangleF r, string key, string label, bool toggleOn, bool hover, float s, bool warn = false)
         {
-            float bgR = toggleOn ? 0.10f : (warn ? 0.50f : (hover ? 0.20f : 0.12f));
-            float bgG = toggleOn ? 0.42f : (warn ? 0.16f : (hover ? 0.26f : 0.16f));
-            float bgB = toggleOn ? 0.24f : (warn ? 0.16f : (hover ? 0.37f : 0.24f));
-            FillRect(r.X, r.Y, r.Width, r.Height, bgR, bgG, bgB, 0.90f);
-            DrawRectOutline(r.X, r.Y, r.Width, r.Height, toggleOn ? 0.30f : 0.50f, toggleOn ? 0.88f : 0.60f, toggleOn ? 0.52f : 0.74f, toggleOn ? 0.85f : 0.34f, 1f);
+            DrawButtonBg(r, false, toggleOn, warn, hover);
 
             int f = Math.Max(10, (int)Math.Round(10.5f * s));
             if (!string.IsNullOrEmpty(key))
@@ -1943,16 +1941,49 @@ namespace LockstepKit.Playtest.Rendering
             float tw = _text.Measure(key, f, bold: true, mono: true).Width;
             float w = Math.Max(16f * s, tw + 6f * s);
             float h = 16f * s;
-            FillRect(x, y, w, h, 0.02f, 0.04f, 0.08f, 0.92f);
-            DrawRectOutline(x, y, w, h, 0.55f, 0.68f, 0.82f, 0.52f, 1f);
-            _text.DrawCentered(key, x + w * 0.5f, y + h * 0.5f, f, 0.72f, 0.92f, 1f, 1f, bold: true, mono: true);
+            float rad = 4.2f * s;
+            FillRoundedRect(x, y + 1f, w, h, rad, 0.01f, 0.02f, 0.04f, 0.95f, 0.01f, 0.02f, 0.04f, 0.95f);
+            FillRoundedRect(x, y, w, h - 1f, rad, 0.08f, 0.12f, 0.19f, 0.95f, 0.03f, 0.05f, 0.09f, 0.96f);
+            DrawRoundedOutline(x + 0.5f, y + 0.5f, w - 1f, h - 2f, rad, 0.78f, 0.82f, 0.86f, 0.58f, 0.25f, 0.34f, 0.45f, 0.45f, 1f);
+            _text.DrawCentered(key, x + w * 0.5f, y + (h - 1f) * 0.5f, f, 0.78f, 0.94f, 1f, 1f, bold: true, mono: true);
             return w;
         }
 
+        /// <summary>미니어쳐 토이-블록 성형 트레이 패널: 부드러운 3중 그림자 + 입체 하단 턱 + 따뜻한 아이보리·황동 베벨 테두리 + 모서리 리벳!</summary>
         private static void DrawGlassPanel(RectangleF r, float bgR, float bgG, float bgB, float bgA, float bdR, float bdG, float bdB, float bdA)
         {
-            FillRect(r.X, r.Y, r.Width, r.Height, bgR, bgG, bgB, bgA);
-            DrawRectOutline(r.X, r.Y, r.Width, r.Height, bdR, bdG, bdB, bdA, 1.2f);
+            float rad = Math.Min(12f, Math.Min(r.Width, r.Height) * 0.36f);
+            // 1) 부드러운 3중 낙하 그림자
+            FillRoundedRect(r.X - 3.5f, r.Y + 5.5f, r.Width + 7f, r.Height + 6f, rad + 3f, 0.01f, 0.02f, 0.04f, 0.26f, 0.01f, 0.02f, 0.04f, 0.18f);
+            FillRoundedRect(r.X - 2f, r.Y + 3.5f, r.Width + 4f, r.Height + 4.5f, rad + 2f, 0.01f, 0.02f, 0.04f, 0.34f, 0.01f, 0.02f, 0.04f, 0.28f);
+            // 2) 두툼한 하단 입체 플라스틱 립
+            FillRoundedRect(r.X - 2f, r.Y - 1f, r.Width + 4f, r.Height + 6f, rad + 2f, 0.16f, 0.20f, 0.27f, 0.94f, 0.05f, 0.07f, 0.11f, 0.98f);
+            // 3) 따뜻한 매트 슬레이트-레진 본체
+            FillRoundedRect(r.X, r.Y, r.Width, r.Height, rad,
+                Math.Min(1f, bgR + 0.07f), Math.Min(1f, bgG + 0.07f), Math.Min(1f, bgB + 0.05f), Math.Min(0.95f, bgA + 0.08f),
+                bgR * 0.72f, bgG * 0.74f, bgB * 0.80f, Math.Min(0.97f, bgA + 0.12f));
+            // 4) 따뜻한 상단 광택 → 하단 슬레이트 음영 베벨 테두리
+            float topR = Math.Min(1f, bdR * 0.45f + 0.52f);
+            float topG = Math.Min(1f, bdG * 0.45f + 0.48f);
+            float topB = Math.Min(1f, bdB * 0.40f + 0.42f);
+            DrawRoundedOutline(r.X - 1f, r.Y - 1f, r.Width + 2f, r.Height + 2f, rad + 1f,
+                topR, topG, topB, Math.Max(0.75f, bdA),
+                0.14f, 0.18f, 0.26f, 0.92f, 2.4f);
+            DrawRoundedOutline(r.X + 0.5f, r.Y + 0.5f, r.Width - 1f, r.Height - 1f, Math.Max(2f, rad - 1f),
+                1.0f, 0.97f, 0.90f, 0.34f,
+                0.05f, 0.08f, 0.12f, 0.18f, 1.0f);
+            // 5) 모서리 미니 황동 리벳 4개
+            if (r.Width >= 50f && r.Height >= 28f)
+            {
+                float ro = 6.5f;
+                float[] rx = { r.X + ro, r.Right - ro, r.X + ro, r.Right - ro };
+                float[] ry = { r.Y + ro, r.Y + ro, r.Bottom - ro, r.Bottom - ro };
+                for (int i = 0; i < 4; i++)
+                {
+                    DrawDisc2D(rx[i], ry[i], 2.0f, 0.92f, 0.78f, 0.46f, 0.65f);
+                    DrawDisc2D(rx[i] - 0.5f, ry[i] - 0.6f, 0.85f, 1.0f, 0.98f, 0.92f, 0.78f);
+                }
+            }
         }
 
         private static void FillRect(float x, float y, float w, float h, float r, float g, float b, float a)

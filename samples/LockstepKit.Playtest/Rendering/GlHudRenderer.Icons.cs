@@ -76,17 +76,81 @@ namespace LockstepKit.Playtest.Rendering
 
         #region 글리프 버튼
 
+        #region 둥근 미니어쳐 토이-블록 프레임 프리미티브 (이미지 0장)
+
+        private static void EmitRoundedPerimeter(float x, float y, float w, float h, float rad, float rTop, float gTop, float bTop, float aTop, float rBot, float gBot, float bBot, float aBot)
+        {
+            float r = Math.Min(rad, Math.Min(w, h) * 0.48f);
+            if (r < 1f) r = 1f;
+            float invH = 1f / Math.Max(1f, h);
+            const int segs = 5;
+            float[] cx = { x + w - r, x + w - r, x + r, x + r };
+            float[] cy = { y + r, y + h - r, y + h - r, y + r };
+            float[] a0 = { -1.5707963f, 0f, 1.5707963f, 3.1415926f };
+            for (int c = 0; c < 4; c++)
+            {
+                for (int i = 0; i <= segs; i++)
+                {
+                    float ang = a0[c] + (1.5707963f * i / segs);
+                    float px = cx[c] + (float)Math.Cos(ang) * r;
+                    float py = cy[c] + (float)Math.Sin(ang) * r;
+                    float t = Clamp((py - y) * invH, 0f, 1f);
+                    GlNative.glColor4f(rTop + (rBot - rTop) * t, gTop + (gBot - gTop) * t, bTop + (bBot - bTop) * t, aTop + (aBot - aTop) * t);
+                    GlNative.glVertex2f(px, py);
+                }
+            }
+        }
+
+        private static void FillRoundedRect(float x, float y, float w, float h, float rad,
+            float rTop, float gTop, float bTop, float aTop,
+            float rBot, float gBot, float bBot, float aBot)
+        {
+            GlNative.glBegin(GlNative.GL_TRIANGLE_FAN);
+            GlNative.glColor4f((rTop + rBot) * 0.5f, (gTop + gBot) * 0.5f, (bTop + bBot) * 0.5f, (aTop + aBot) * 0.5f);
+            GlNative.glVertex2f(x + w * 0.5f, y + h * 0.5f);
+            EmitRoundedPerimeter(x, y, w, h, rad, rTop, gTop, bTop, aTop, rBot, gBot, bBot, aBot);
+            // 마지막 점 닫기
+            float r = Math.Min(rad, Math.Min(w, h) * 0.48f);
+            GlNative.glColor4f(rTop, gTop, bTop, aTop);
+            GlNative.glVertex2f(x + w - r, y);
+            GlNative.glEnd();
+        }
+
+        private static void DrawRoundedOutline(float x, float y, float w, float h, float rad,
+            float rTop, float gTop, float bTop, float aTop,
+            float rBot, float gBot, float bBot, float aBot, float lw)
+        {
+            GlNative.glLineWidth(lw);
+            GlNative.glBegin(GlNative.GL_LINE_LOOP);
+            EmitRoundedPerimeter(x, y, w, h, rad, rTop, gTop, bTop, aTop, rBot, gBot, bBot, aBot);
+            GlNative.glEnd();
+        }
+
         private static void DrawButtonBg(RectangleF r, bool active, bool toggleOn, bool warn, bool hover)
         {
-            float bgR = 0.12f, bgG = 0.16f, bgB = 0.24f, bgA = 0.88f;
-            float bdR = 0.50f, bdG = 0.60f, bdB = 0.74f, bdA = 0.32f;
-            if (active) { bgR = 0.08f; bgG = 0.45f; bgB = 0.62f; bgA = 0.95f; bdR = 0.28f; bdG = 0.80f; bdB = 1.0f; bdA = 0.95f; }
-            else if (warn) { bgR = 0.52f; bgG = 0.24f; bgB = 0.08f; bgA = 0.90f; bdR = 0.98f; bdG = 0.70f; bdB = 0.22f; bdA = 0.85f; }
-            else if (toggleOn) { bgR = 0.10f; bgG = 0.42f; bgB = 0.24f; bgA = 0.88f; bdR = 0.30f; bdG = 0.88f; bdB = 0.52f; bdA = 0.85f; }
-            else if (hover) { bgR = 0.20f; bgG = 0.26f; bgB = 0.37f; bgA = 0.95f; bdR = 0.48f; bdG = 0.82f; bdB = 0.98f; bdA = 0.72f; }
-            FillRect(r.X, r.Y, r.Width, r.Height, bgR, bgG, bgB, bgA);
-            DrawRectOutline(r.X, r.Y, r.Width, r.Height, bdR, bdG, bdB, bdA, active ? 1.5f : 1f);
+            float bgR = 0.14f, bgG = 0.18f, bgB = 0.26f, bgA = 0.92f;
+            float bdR = 0.78f, bdG = 0.76f, bdB = 0.70f, bdA = 0.52f;
+            if (active) { bgR = 0.10f; bgG = 0.48f; bgB = 0.66f; bgA = 0.96f; bdR = 0.38f; bdG = 0.88f; bdB = 1.0f; bdA = 0.96f; }
+            else if (warn) { bgR = 0.54f; bgG = 0.25f; bgB = 0.10f; bgA = 0.94f; bdR = 1.0f; bdG = 0.78f; bdB = 0.30f; bdA = 0.92f; }
+            else if (toggleOn) { bgR = 0.12f; bgG = 0.45f; bgB = 0.26f; bgA = 0.94f; bdR = 0.36f; bdG = 0.92f; bdB = 0.58f; bdA = 0.90f; }
+            else if (hover) { bgR = 0.22f; bgG = 0.28f; bgB = 0.39f; bgA = 0.96f; bdR = 0.92f; bdG = 0.88f; bdB = 0.78f; bdA = 0.85f; }
+
+            float rad = Math.Min(7f, Math.Min(r.Width, r.Height) * 0.24f);
+            // 입체 키캡 하단 턱 (장난감 버튼 두께감!)
+            FillRoundedRect(r.X, r.Y + 1.5f, r.Width, r.Height + 1.5f, rad,
+                bgR * 0.40f, bgG * 0.40f, bgB * 0.45f, 0.92f,
+                0.03f, 0.05f, 0.09f, 0.95f);
+            // 상단 따뜻한 광택 → 하단 깊은 음영 그라데이션 본체
+            FillRoundedRect(r.X, r.Y, r.Width, r.Height - 1.5f, rad,
+                Math.Min(1f, bgR + 0.08f), Math.Min(1f, bgG + 0.08f), Math.Min(1f, bgB + 0.06f), bgA,
+                bgR * 0.72f, bgG * 0.74f, bgB * 0.78f, bgA);
+            // 둥근 베벨 테두리 (상단 밝음 → 하단 어두움)
+            DrawRoundedOutline(r.X + 0.5f, r.Y + 0.5f, r.Width - 1f, r.Height - 2.5f, rad,
+                bdR, bdG, bdB, bdA,
+                bdR * 0.25f, bdG * 0.28f, bdB * 0.35f, bdA * 0.8f, active ? 1.8f : 1.3f);
         }
+
+        #endregion
 
         /// <summary>키캡 + 중앙 벡터 글리프 버튼. 이름·설명은 호버 이름표로만 표시.</summary>
         private void DrawGlyphButton(RectangleF r, string key, HudGlyph glyph, string pill, bool active, bool toggleOn, bool warn, GlHudState hud, float s,
@@ -122,8 +186,7 @@ namespace LockstepKit.Playtest.Rendering
 
         private void DrawCompactSlotBg(RectangleF r, bool hover, float s, string key)
         {
-            FillRect(r.X, r.Y, r.Width, r.Height, hover ? 0.20f : 0.12f, hover ? 0.26f : 0.16f, hover ? 0.37f : 0.24f, 0.90f);
-            DrawRectOutline(r.X, r.Y, r.Width, r.Height, 0.50f, 0.60f, 0.74f, hover ? 0.70f : 0.34f, 1f);
+            DrawButtonBg(r, false, false, false, hover);
             if (!string.IsNullOrEmpty(key))
                 DrawKeycap(r.X + 3f, r.Y + (r.Height - 16f * s * 0.82f) * 0.5f, key, s * 0.82f);
         }
