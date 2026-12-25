@@ -257,6 +257,8 @@ namespace LockstepKit.Playtest
             public bool ToAir;
             public byte HitSurface;  // 0=생체(적색), 1=저그유기체(녹/보라), 2=기계(금속스파크), 3=프로토스쉴드(시안육각), 4=건물(파편)
             public DamageType DmgType;
+            public UnitKind AttackerKind; // 원작 무기별 연출 구분용 (시각 전용 · 결정론 무관)
+            public int AttackerId;        // 유닛 총구/포구 스폰 포인트 조회용 (시각 전용 · 결정론 무관)
         }
 
         public struct WorkEffect

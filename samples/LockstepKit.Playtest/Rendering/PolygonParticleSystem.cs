@@ -63,7 +63,7 @@ namespace LockstepKit.Playtest.Rendering
             public float Seed;
         }
 
-        private const int MaxParticles = 640;
+        private const int MaxParticles = 896;
         private const int MaxScorches = 48;
         private readonly Particle[] _pool = new Particle[MaxParticles];
         private readonly ScorchMark[] _scorches = new ScorchMark[MaxScorches];
@@ -80,6 +80,7 @@ namespace LockstepKit.Playtest.Rendering
 
         private int _lastTick = -1;
         private float _spellEmitAccum;
+        private float _projEmitAccum;
         private readonly Dictionary<int, TrackedUnit> _prevUnits = new Dictionary<int, TrackedUnit>(256);
         private readonly HashSet<int> _aliveScratch = new HashSet<int>();
         private readonly List<int> _deadScratch = new List<int>(16);
@@ -138,6 +139,14 @@ namespace LockstepKit.Playtest.Rendering
                 SpawnFromSpellZones(rts, terrain, camX, camZ, maxVisDist2, fogActive, viewerId);
             }
 
+            // 2.5) 비행 중인 투사체(미사일/발키리 연기 · 야마토 불티 · 스캐럽 잔광 · 드라군 플라즈마 · 산성 방울) 연속 꼬리 파티클!
+            _projEmitAccum += dt;
+            if (_projEmitAccum >= 0.038f && rts.Projectiles.Count > 0)
+            {
+                _projEmitAccum = 0f;
+                SpawnFromProjectiles(rts, terrain, camX, camZ, maxVisDist2, fogActive, viewerId);
+            }
+
             // 3) 물리 적분 + 지면 그을림 자국(Scorch) + 순수 3D 폴리곤 일괄 렌더링
             StepScorches(dt);
             RenderScorches(rts, fogActive, viewerId);
@@ -162,6 +171,18 @@ namespace LockstepKit.Playtest.Rendering
                 float groundY = terrain != null ? terrain.GetVisualHeightM(tx, tz) : 0f;
                 float ty = groundY + (fx.ToAir ? 4.45f : 1.05f);
                 var attackerRace = rts.GetPlayerRace(fx.OwnerId);
+
+                // (A-0) 발사체/총구/탄피 파티클 (유닛별 실제 총구/포구 스폰 포인트 기준!)
+                if (fx.FromXmm != fx.ToXmm || fx.FromYmm != fx.ToYmm)
+                {
+                    UnitMuzzlePoints.GetMuzzleWorldPos(
+                        rts, terrain, fx.AttackerId, fx.AttackerKind,
+                        fx.FromXmm, fx.FromYmm, fx.ToXmm, fx.ToYmm,
+                        fx.FromAir, fx.ToAir, 1f, fx.SpawnTick * 0.05f,
+                        (fx.SpawnTick + i) & 1, false,
+                        out float mx, out float my, out float mz);
+                    SpawnWeaponMuzzleParticles(fx.AttackerKind, mx, my, mz, tx, ty, tz, fx.EffectStyle);
+                }
 
                 // (A) 공격 스타일별 특화 폴리곤
                 switch (fx.EffectStyle)
@@ -221,6 +242,248 @@ namespace LockstepKit.Playtest.Rendering
 
                 // (B) 피격 유닛 표면 타입별 고유 폴리곤 파편!
                 SpawnSurfaceHitParticles(tx, ty, tz, fx.HitSurface, fx.DmgType);
+            }
+        }
+
+        /// <summary>원작 무기별 총구 화염 스파크 · 탄피 배출 · 포연 파티클.</summary>
+        private void SpawnWeaponMuzzleParticles(UnitKind kind, float sx, float sy, float sz, float tx, float ty, float tz, byte effectStyle)
+        {
+            float dx = tx - sx, dz = tz - sz;
+            float len = (float)Math.Sqrt(dx * dx + dz * dz);
+            if (len < 0.05f) return;
+            float nx = dx / len, nz = dz / len;
+            float px = -nz, pz = nx;
+
+            switch (kind)
+            {
+                case UnitKind.Marine:
+                case UnitKind.Ghost:
+                case UnitKind.Goliath:
+                case UnitKind.Vulture:
+                {
+                    // 가우스 라이플 / 기관포: 옆으로 튀어나가는 황동 탄피(지면 바운스!) + 총구 불꽃 스파크
+                    float side = (NextFloat() < 0.5f ? 1f : -1f);
+                    Emit(new Particle
+                    {
+                        Shape = PolyShape.Cube,
+                        X = sx + px * 0.25f * side, Y = sy, Z = sz + pz * 0.25f * side,
+                        Vx = px * side * (1.8f + NextFloat() * 1.4f) - nx * 0.6f,
+                        Vy = 2.4f + NextFloat() * 1.5f,
+                        Vz = pz * side * (1.8f + NextFloat() * 1.4f) - nz * 0.6f,
+                        Gravity = 16.0f, Drag = 0.6f, Bounce = true,
+                        Size = 0.13f, EndSize = 0.10f,
+                        Life = 0.36f + NextFloat() * 0.16f,
+                        RotDeg = NextFloat() * 360f, RotSpeed = (NextFloat() - 0.5f) * 900f,
+                        R = 1.0f, G = 0.86f, B = 0.32f, A = 0.95f,
+                        EndR = 0.72f, EndG = 0.56f, EndB = 0.18f,
+                    });
+                    for (int k = 0; k < 2; k++)
+                    {
+                        Emit(new Particle
+                        {
+                            Shape = PolyShape.Spark,
+                            X = sx + nx * 0.55f, Y = sy, Z = sz + nz * 0.55f,
+                            Vx = nx * (5.5f + NextFloat() * 4.0f) + (NextFloat() - 0.5f) * 2.2f,
+                            Vy = (NextFloat() - 0.3f) * 2.0f,
+                            Vz = nz * (5.5f + NextFloat() * 4.0f) + (NextFloat() - 0.5f) * 2.2f,
+                            Drag = 4.0f,
+                            Size = 0.32f, EndSize = 0.06f,
+                            Life = 0.11f + NextFloat() * 0.06f,
+                            R = 1.0f, G = 0.96f, B = 0.60f, A = 0.98f,
+                            EndR = 1.0f, EndG = 0.52f, EndB = 0.12f,
+                        });
+                    }
+                    break;
+                }
+                case UnitKind.SiegeTank:
+                {
+                    if (effectStyle != 3) break;
+                    // 시즈 포격 포구 화염 + 회색 포연 구름 3개 + 착탄 검은 연기 기둥 2개
+                    for (int k = 0; k < 3; k++)
+                    {
+                        Emit(new Particle
+                        {
+                            Shape = PolyShape.Diamond,
+                            X = sx + nx * 1.0f + (NextFloat() - 0.5f) * 0.4f,
+                            Y = sy + 0.25f,
+                            Z = sz + nz * 1.0f + (NextFloat() - 0.5f) * 0.4f,
+                            Vx = nx * (2.6f + NextFloat() * 2.2f) + px * (NextFloat() - 0.5f) * 2.4f,
+                            Vy = 1.2f + NextFloat() * 1.4f,
+                            Vz = nz * (2.6f + NextFloat() * 2.2f) + pz * (NextFloat() - 0.5f) * 2.4f,
+                            Drag = 2.6f,
+                            Size = 0.42f, EndSize = 1.05f,
+                            Life = 0.34f + NextFloat() * 0.18f,
+                            RotDeg = NextFloat() * 360f, RotSpeed = (NextFloat() - 0.5f) * 220f,
+                            R = 0.85f, G = 0.80f, B = 0.72f, A = 0.65f,
+                            EndR = 0.30f, EndG = 0.30f, EndB = 0.34f,
+                        });
+                    }
+                    for (int k = 0; k < 2; k++)
+                    {
+                        Emit(new Particle
+                        {
+                            Shape = PolyShape.Cube,
+                            X = tx + (NextFloat() - 0.5f) * 1.1f, Y = ty + 0.5f, Z = tz + (NextFloat() - 0.5f) * 1.1f,
+                            Vx = (NextFloat() - 0.5f) * 1.6f, Vy = 3.2f + NextFloat() * 2.2f, Vz = (NextFloat() - 0.5f) * 1.6f,
+                            Drag = 1.5f,
+                            Size = 0.55f, EndSize = 1.45f,
+                            Life = 0.55f + NextFloat() * 0.25f,
+                            RotDeg = NextFloat() * 360f, RotSpeed = (NextFloat() - 0.5f) * 160f,
+                            R = 0.36f, G = 0.32f, B = 0.30f, A = 0.72f,
+                            EndR = 0.14f, EndG = 0.14f, EndB = 0.16f,
+                        });
+                    }
+                    break;
+                }
+                case UnitKind.Hydralisk:
+                {
+                    // 히드라리스크 산성침 착탄 연두 방울 튀김
+                    for (int k = 0; k < 3; k++)
+                    {
+                        RandomDir3D(out float rdx, out float rdy, out float rdz);
+                        Emit(new Particle
+                        {
+                            Shape = PolyShape.Tetra,
+                            X = tx, Y = ty, Z = tz,
+                            Vx = rdx * 3.2f, Vy = Math.Abs(rdy) * 3.2f + 1.5f, Vz = rdz * 3.2f,
+                            Gravity = 11.0f, Drag = 1.4f,
+                            Size = 0.22f, EndSize = 0.06f,
+                            Life = 0.24f + NextFloat() * 0.12f,
+                            RotDeg = NextFloat() * 360f, RotSpeed = 420f,
+                            R = 0.55f, G = 1.0f, B = 0.22f, A = 0.95f,
+                            EndR = 0.18f, EndG = 0.55f, EndB = 0.08f,
+                        });
+                    }
+                    break;
+                }
+                case UnitKind.Zealot:
+                case UnitKind.DarkTemplar:
+                {
+                    // 질럿 사이오닉 검 / 다크템플러 차원검 베기 스파크
+                    bool dt = kind == UnitKind.DarkTemplar;
+                    for (int k = 0; k < 3; k++)
+                    {
+                        float sgn = (k == 0 ? 1f : (k == 1 ? -1f : 0f));
+                        Emit(new Particle
+                        {
+                            Shape = PolyShape.Spark,
+                            X = tx, Y = ty, Z = tz,
+                            Vx = px * sgn * 4.5f + nx * 2.5f, Vy = 1.5f + NextFloat() * 2.2f, Vz = pz * sgn * 4.5f + nz * 2.5f,
+                            Drag = 3.2f,
+                            Size = 0.46f, EndSize = 0.08f,
+                            Life = 0.18f + NextFloat() * 0.08f,
+                            R = dt ? 0.95f : 0.42f, G = dt ? 0.45f : 0.96f, B = 1.0f, A = 0.98f,
+                            EndR = dt ? 0.52f : 0.16f, EndG = dt ? 0.12f : 0.55f, EndB = 1.0f,
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+
+        /// <summary>비행 중인 투사체별 원작 꼬리 파티클 (미사일 연기 · 야마토 불티 · 스캐럽 잔광 · 드라군 플라즈마 · 산성 방울).</summary>
+        private void SpawnFromProjectiles(PlaytestRtsSystem rts, TerrainMap terrain, float camX, float camZ, float maxDist2, bool fogActive, int viewerId)
+        {
+            var projs = rts.Projectiles;
+            for (int i = 0; i < projs.Count; i++)
+            {
+                var p = projs[i];
+                if (fogActive && p.OwnerId != viewerId && !rts.FogOfWar.IsVisibleAtMm(viewerId, p.Xmm, p.Ymm)) continue;
+                float x = p.Xmm / 1000f, z = p.Ymm / 1000f;
+                float cdx = x - camX, cdz = z - camZ;
+                if (cdx * cdx + cdz * cdz > maxDist2) continue;
+                float gy = terrain != null ? terrain.GetVisualHeightM(x, z) : 0f;
+                float y = gy + (p.Kind == ProjectileKind.Scarab
+                    ? 0.28f
+                    : (p.AirOnly ? 4.4f : (p.Kind == ProjectileKind.Yamato || p.Kind == ProjectileKind.GuardianAcid || p.Kind == ProjectileKind.BounceGlaive ? 3.2f : 1.45f)));
+
+                switch (p.Kind)
+                {
+                    case ProjectileKind.Missile:
+                    case ProjectileKind.HaloRocket:
+                        // 미사일 / 발키리 할로 로켓: 뒤로 피어오르는 흰 연기 구름 + 주황 불티
+                        Emit(new Particle
+                        {
+                            Shape = PolyShape.Diamond,
+                            X = x + (NextFloat() - 0.5f) * 0.25f, Y = y + (NextFloat() - 0.5f) * 0.2f, Z = z + (NextFloat() - 0.5f) * 0.25f,
+                            Vx = (NextFloat() - 0.5f) * 0.9f, Vy = 0.6f + NextFloat() * 0.7f, Vz = (NextFloat() - 0.5f) * 0.9f,
+                            Drag = 2.4f,
+                            Size = 0.24f, EndSize = 0.72f,
+                            Life = 0.28f + NextFloat() * 0.14f,
+                            RotDeg = NextFloat() * 360f, RotSpeed = (NextFloat() - 0.5f) * 240f,
+                            R = 0.95f, G = 0.92f, B = 0.88f, A = 0.68f,
+                            EndR = 0.55f, EndG = 0.58f, EndB = 0.64f,
+                        });
+                        break;
+
+                    case ProjectileKind.Yamato:
+                        // 야마토 포: 황금 태양 불티 + 화염 잔광
+                        Emit(new Particle
+                        {
+                            Shape = PolyShape.Diamond,
+                            X = x + (NextFloat() - 0.5f) * 0.45f, Y = y + (NextFloat() - 0.5f) * 0.45f, Z = z + (NextFloat() - 0.5f) * 0.45f,
+                            Vx = (NextFloat() - 0.5f) * 2.2f, Vy = (NextFloat() - 0.5f) * 2.2f, Vz = (NextFloat() - 0.5f) * 2.2f,
+                            Drag = 2.0f,
+                            Size = 0.46f, EndSize = 0.10f,
+                            Life = 0.24f + NextFloat() * 0.12f,
+                            RotDeg = NextFloat() * 360f, RotSpeed = 380f,
+                            R = 1.0f, G = 0.90f, B = 0.35f, A = 0.92f,
+                            EndR = 1.0f, EndG = 0.32f, EndB = 0.06f,
+                        });
+                        break;
+
+                    case ProjectileKind.Scarab:
+                        // 리버 스캐럽: 지면 위 진한 황백색 잔광 비드
+                        Emit(new Particle
+                        {
+                            Shape = PolyShape.Diamond,
+                            X = x, Y = y + 0.05f, Z = z,
+                            Vy = 0.45f, Drag = 3.0f,
+                            Size = 0.38f, EndSize = 0.12f,
+                            Life = 0.32f,
+                            RotDeg = NextFloat() * 360f, RotSpeed = 200f,
+                            R = 1.0f, G = 0.98f, B = 0.65f, A = 0.90f,
+                            EndR = 1.0f, EndG = 0.68f, EndB = 0.18f,
+                        });
+                        break;
+
+                    case ProjectileKind.GuardianAcid:
+                    case ProjectileKind.AcidSpore:
+                    {
+                        bool sp = p.Kind == ProjectileKind.AcidSpore;
+                        Emit(new Particle
+                        {
+                            Shape = PolyShape.Tetra,
+                            X = x + (NextFloat() - 0.5f) * 0.25f, Y = y, Z = z + (NextFloat() - 0.5f) * 0.25f,
+                            Vx = (NextFloat() - 0.5f) * 1.0f, Vy = -0.8f, Vz = (NextFloat() - 0.5f) * 1.0f,
+                            Gravity = 6.5f, Drag = 1.2f,
+                            Size = 0.24f, EndSize = 0.08f,
+                            Life = 0.28f,
+                            RotDeg = NextFloat() * 360f, RotSpeed = 340f,
+                            R = sp ? 0.78f : 0.45f, G = sp ? 0.28f : 1.0f, B = sp ? 1.0f : 0.22f, A = 0.88f,
+                            EndR = sp ? 0.35f : 0.18f, EndG = sp ? 0.10f : 0.52f, EndB = sp ? 0.65f : 0.08f,
+                        });
+                        break;
+                    }
+
+                    default:
+                    {
+                        // 드라군 시안 플라즈마 / 뮤탈 보라 글레이브 잔광 가루
+                        bool gl = p.Kind == ProjectileKind.BounceGlaive;
+                        Emit(new Particle
+                        {
+                            Shape = PolyShape.Spark,
+                            X = x + (NextFloat() - 0.5f) * 0.2f, Y = y, Z = z + (NextFloat() - 0.5f) * 0.2f,
+                            Vx = (NextFloat() - 0.5f) * 1.4f, Vy = (NextFloat() - 0.5f) * 1.2f, Vz = (NextFloat() - 0.5f) * 1.4f,
+                            Drag = 3.0f,
+                            Size = 0.28f, EndSize = 0.06f,
+                            Life = 0.18f,
+                            R = gl ? 0.94f : 0.45f, G = gl ? 0.45f : 0.94f, B = 1.0f, A = 0.86f,
+                            EndR = gl ? 0.48f : 0.14f, EndG = gl ? 0.12f : 0.52f, EndB = 1.0f,
+                        });
+                        break;
+                    }
+                }
             }
         }
 
@@ -697,8 +960,23 @@ namespace LockstepKit.Playtest.Rendering
 
                 if (PlaytestRtsSystem.IsBuilding(info.Kind))
                 {
-                    SpawnExplosion(x, y + 0.5f, z, 4.5f, big: true);
-                    AddScorch(x, gy, z, info.Xmm, info.Ymm, info.Kind == UnitKind.Base ? 5.2f : 3.6f, 30f, 0.88f);
+                    if (info.Race == RaceKind.Zerg)
+                    {
+                        // 저그 건물: 기계 폭발 대신 유기체 대량 파열 (녹·보라 체액 + 링)
+                        SpawnZergOrganicBurst(x, y + 0.4f, z, big: true);
+                        AddScorch(x, gy, z, info.Xmm, info.Ymm, info.Kind == UnitKind.Base ? 4.8f : 3.2f, 26f, 0.72f);
+                    }
+                    else if (info.Race == RaceKind.Protoss)
+                    {
+                        // 프로토스 건물: 시안-황금 워프 붕괴 + 충격파 링
+                        SpawnProtossMechDeath(x, y + 0.5f, z, 4.4f, big: true);
+                        AddScorch(x, gy, z, info.Xmm, info.Ymm, info.Kind == UnitKind.Base ? 5.0f : 3.4f, 28f, 0.80f);
+                    }
+                    else
+                    {
+                        SpawnExplosion(x, y + 0.5f, z, 4.5f, big: true);
+                        AddScorch(x, gy, z, info.Xmm, info.Ymm, info.Kind == UnitKind.Base ? 5.2f : 3.6f, 30f, 0.88f);
+                    }
                     if (IsPointInCameraView(x, y, z, marginNdc: 0.94f, out float centerWeight))
                         TriggerJuice((info.Kind == UnitKind.Base ? 0.55f : 0.30f) * centerWeight,
                                      (info.Kind == UnitKind.Base ? 0.12f : 0f) * centerWeight,
@@ -706,23 +984,142 @@ namespace LockstepKit.Playtest.Rendering
                 }
                 else if (info.Race == RaceKind.Zerg)
                 {
-                    SpawnSurfaceHitParticles(x, y, z, hitSurface: 1, dmgType: DamageType.Explosive);
-                    SpawnSurfaceHitParticles(x, y, z, hitSurface: 1, dmgType: DamageType.Normal);
+                    // 저그 생체: 기계 파편 없이 유기체 체액 파열 (울트라리스크/오버로드/가디언은 대형!)
+                    bool bigZerg = info.Kind == UnitKind.Ultralisk || info.Kind == UnitKind.Guardian ||
+                                   info.Kind == UnitKind.Devourer || info.Kind == UnitKind.Overlord;
+                    SpawnZergOrganicBurst(x, y, z, big: bigZerg);
                 }
-                else if (info.IsFlying || info.Kind == UnitKind.SiegeTank || info.Kind == UnitKind.Goliath ||
-                         info.Kind == UnitKind.Vulture || info.Kind == UnitKind.Reaver || info.Kind == UnitKind.Dragoon)
+                else if (UnitDeathAnimator.IsMechanicalUnit(info.Kind, info.Race))
                 {
-                    SpawnExplosion(x, y, z, 2.3f, big: false);
+                    // 기계 유닛: 3D 부품 분해에 맞춰 테란은 화염+검은연기, 프로토스는 시안-황금 플라즈마 폭발!
+                    bool bigMech = info.Kind == UnitKind.Battlecruiser || info.Kind == UnitKind.Carrier || info.Kind == UnitKind.SiegeTank;
+                    if (info.Race == RaceKind.Protoss)
+                    {
+                        SpawnProtossMechDeath(x, y, z, bigMech ? 3.4f : 2.2f, big: bigMech);
+                    }
+                    else
+                    {
+                        SpawnExplosion(x, y, z, bigMech ? 3.5f : 2.3f, big: bigMech);
+                        if (!info.IsFlying)
+                            AddScorch(x, gy, z, info.Xmm, info.Ymm, bigMech ? 2.4f : 1.5f, 18f, 0.62f);
+                    }
+                }
+                else if (info.Race == RaceKind.Protoss)
+                {
+                    // 프로토스 생체(질럿/하템/다템/아콘): 피 대신 시안/보라 워프아웃 빛기둥!
+                    bool dark = info.Kind == UnitKind.DarkTemplar || info.Kind == UnitKind.DarkArchon;
+                    bool archon = info.Kind == UnitKind.Archon || info.Kind == UnitKind.DarkArchon;
+                    SpawnProtossWarpOut(x, y, z, dark, archon);
                 }
                 else
                 {
-                    SpawnSurfaceHitParticles(x, y, z, hitSurface: 0, dmgType: DamageType.Explosive);
-                    if (info.HadShield)
-                        SpawnSurfaceHitParticles(x, y, z, hitSurface: 3, dmgType: DamageType.Normal);
+                    // 테란 생체(마린/파이어뱃/메딕/고스트): 절제된 생체 피격 + 파이어뱃은 연료통 화염 점화!
+                    SpawnSurfaceHitParticles(x, y, z, hitSurface: 0, dmgType: DamageType.Normal);
+                    if (info.Kind == UnitKind.Firebat)
+                        SpawnMiniExplosion(x, y + 0.25f, z);
                 }
             }
             for (int i = 0; i < _deadScratch.Count; i++)
                 _prevUnits.Remove(_deadScratch[i]);
+        }
+
+        private void SpawnProtossWarpOut(float x, float y, float z, bool dark, bool archon)
+        {
+            float cr = dark ? 0.92f : 0.35f, cg = dark ? 0.32f : 0.94f, cb = 1.0f;
+            Emit(new Particle
+            {
+                Shape = PolyShape.HexRing,
+                X = x, Y = y + 0.12f, Z = z,
+                Size = 0.45f, EndSize = archon ? 3.2f : 1.85f,
+                Life = archon ? 0.48f : 0.38f,
+                RotDeg = NextFloat() * 60f, RotSpeed = 140f,
+                R = cr, G = cg, B = cb, A = 0.96f,
+                EndR = 0.14f, EndG = 0.45f, EndB = 1.0f,
+            });
+            int cnt = archon ? 10 : 6;
+            for (int k = 0; k < cnt; k++)
+            {
+                float ang = (k / (float)cnt) * 6.283f;
+                float rad = archon ? 0.7f : 0.38f;
+                Emit(new Particle
+                {
+                    Shape = PolyShape.Spark,
+                    X = x + (float)Math.Cos(ang) * rad, Y = y, Z = z + (float)Math.Sin(ang) * rad,
+                    Vx = (float)Math.Cos(ang) * (archon ? 3.8f : 0.8f),
+                    Vy = 3.8f + NextFloat() * 3.5f,
+                    Vz = (float)Math.Sin(ang) * (archon ? 3.8f : 0.8f),
+                    Drag = 1.8f,
+                    Size = archon ? 0.56f : 0.40f, EndSize = 0.08f,
+                    Life = 0.42f + NextFloat() * 0.22f,
+                    R = cr, G = cg, B = cb, A = 0.98f,
+                    EndR = 0.85f, EndG = 0.98f, EndB = 1.0f,
+                });
+            }
+        }
+
+        private void SpawnProtossMechDeath(float x, float y, float z, float rad, bool big)
+        {
+            Emit(new Particle
+            {
+                Shape = PolyShape.HexRing,
+                X = x, Y = y + 0.12f, Z = z,
+                Size = 0.5f, EndSize = rad * 1.15f,
+                Life = big ? 0.46f : 0.34f,
+                RotDeg = NextFloat() * 60f, RotSpeed = 120f,
+                R = 0.32f, G = 0.94f, B = 1.0f, A = 0.96f,
+                EndR = 1.0f, EndG = 0.82f, EndB = 0.26f,
+            });
+            int cnt = big ? 10 : 6;
+            for (int k = 0; k < cnt; k++)
+            {
+                RandomDir3D(out float dx, out float dy, out float dz);
+                float spd = (big ? 5.0f : 3.6f) + NextFloat() * 3.5f;
+                bool gold = (k & 1) == 0;
+                Emit(new Particle
+                {
+                    Shape = gold ? PolyShape.Diamond : PolyShape.Spark,
+                    X = x, Y = y + 0.25f, Z = z,
+                    Vx = dx * spd, Vy = Math.Abs(dy) * spd + 2.4f, Vz = dz * spd,
+                    Gravity = 11.0f, Drag = 1.4f, Bounce = gold,
+                    Size = gold ? 0.46f : 0.55f, EndSize = 0.10f,
+                    Life = 0.36f + NextFloat() * 0.22f,
+                    RotDeg = NextFloat() * 360f, RotSpeed = 420f,
+                    R = gold ? 1.0f : 0.38f, G = gold ? 0.88f : 0.95f, B = gold ? 0.32f : 1.0f, A = 0.96f,
+                    EndR = 0.18f, EndG = 0.52f, EndB = 1.0f,
+                });
+            }
+        }
+
+        private void SpawnZergOrganicBurst(float x, float y, float z, bool big)
+        {
+            Emit(new Particle
+            {
+                Shape = PolyShape.ShockRing,
+                X = x, Y = y + 0.10f, Z = z,
+                Size = 0.35f, EndSize = big ? 3.2f : 1.65f,
+                Life = big ? 0.40f : 0.28f,
+                R = 0.48f, G = 0.98f, B = 0.20f, A = 0.82f,
+                EndR = 0.52f, EndG = 0.16f, EndB = 0.68f,
+            });
+            int cnt = big ? 12 : 6;
+            for (int k = 0; k < cnt; k++)
+            {
+                RandomDir3D(out float dx, out float dy, out float dz);
+                float spd = (big ? 4.2f : 2.8f) + NextFloat() * 3.2f;
+                bool green = (k & 1) == 0;
+                Emit(new Particle
+                {
+                    Shape = PolyShape.Tetra,
+                    X = x, Y = y, Z = z,
+                    Vx = dx * spd, Vy = Math.Abs(dy) * spd + (big ? 3.4f : 2.2f), Vz = dz * spd,
+                    Gravity = 13.0f, Drag = 1.1f,
+                    Size = (big ? 0.38f : 0.26f) + NextFloat() * 0.14f, EndSize = 0.08f,
+                    Life = 0.34f + NextFloat() * 0.24f,
+                    RotDeg = NextFloat() * 360f, RotSpeed = (NextFloat() - 0.5f) * 520f,
+                    R = green ? 0.46f : 0.80f, G = green ? 0.98f : 0.24f, B = green ? 0.18f : 0.90f, A = 0.95f,
+                    EndR = green ? 0.16f : 0.34f, EndG = green ? 0.48f : 0.08f, EndB = green ? 0.06f : 0.42f,
+                });
+            }
         }
 
         private void StepParticles(float dt, TerrainMap terrain)

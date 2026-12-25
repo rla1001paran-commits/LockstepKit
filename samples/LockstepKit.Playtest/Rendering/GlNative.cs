@@ -38,6 +38,7 @@ namespace LockstepKit.Playtest.Rendering
         public const uint GL_COLOR_MATERIAL = 0x0B57;
         public const uint GL_NORMALIZE = 0x0BA1;
         public const uint GL_SMOOTH = 0x1D01;
+        public const uint GL_LINE_STRIP = 0x0003;
 
         public const uint GL_AMBIENT = 0x1200;
         public const uint GL_DIFFUSE = 0x1201;

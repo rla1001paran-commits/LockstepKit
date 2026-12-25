@@ -1115,7 +1115,7 @@ namespace LockstepKit.Playtest
                     OwnerId = attacker.OwnerId, SpawnTick = tick, HighGroundBonus = highGround,
                     EffectStyle = (attacker.Kind == UnitKind.SiegeTank || isSuicide) ? (byte)3 : (byte)1,
                     RadiusMm = splashRadius, FromAir = attacker.IsFlying, ToAir = target.IsFlying,
-                    HitSurface = surf, DmgType = dmgType,
+                    HitSurface = surf, DmgType = dmgType, AttackerKind = attacker.Kind, AttackerId = attacker.Id,
                 });
                 if (isSuicide) attacker.Hp = 0;
                 return;
@@ -1130,7 +1130,7 @@ namespace LockstepKit.Playtest
                 OwnerId = attacker.OwnerId, SpawnTick = tick, HighGroundBonus = highGround,
                 EffectStyle = isSuicide ? (byte)3 : (byte)0,
                 RadiusMm = isSuicide ? 2_800 : 0, FromAir = attacker.IsFlying, ToAir = target.IsFlying,
-                HitSurface = hitSurf, DmgType = dmgType,
+                HitSurface = hitSurf, DmgType = dmgType, AttackerKind = attacker.Kind, AttackerId = attacker.Id,
             });
             if (isSuicide) attacker.Hp = 0;
         }
@@ -1282,7 +1282,7 @@ namespace LockstepKit.Playtest
                 FromXmm = attacker.Xmm, FromYmm = attacker.Ymm, ToXmm = endX, ToYmm = endY,
                 OwnerId = attacker.OwnerId, SpawnTick = tick,
                 EffectStyle = attacker.Kind == UnitKind.Lurker ? (byte)4 : (byte)1,
-                HitSurface = lineSurf, DmgType = dmgType,
+                HitSurface = lineSurf, DmgType = dmgType, AttackerKind = attacker.Kind, AttackerId = attacker.Id,
             });
         }
 

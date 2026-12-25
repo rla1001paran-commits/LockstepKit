@@ -20,6 +20,7 @@ namespace LockstepKit.Playtest
         public int ExpectedPlayers = 2;
         public bool HeadlessNet;
         public string CaptureDir = "";
+        public string RecordBattleDir = "";
         public bool IsNetworkMode => !string.IsNullOrEmpty(NetHost);
     }
 
@@ -53,6 +54,11 @@ namespace LockstepKit.Playtest
         private readonly List<GlClickPulse> _pulses = new List<GlClickPulse>(16);
         private bool _initialAutoPolicySent;
         private int _captureStage;
+        private int _recordStage;
+        private int _recordFrame;
+        private int _recordChapterFrame;
+        private int _recordSeekStartTick;
+        private int _recordQuietFrames;
         private bool _fogOfWarEnabled = true;
 
         // 제로 에셋 실시간 프로시저럴 오디오 (BGM + 스테레오 SFX)
@@ -1401,6 +1407,8 @@ namespace LockstepKit.Playtest
 
             if (!string.IsNullOrEmpty(_opt.CaptureDir) && rts != null)
                 StepAutoCapture(rts);
+            else if (!string.IsNullOrEmpty(_opt.RecordBattleDir) && rts != null)
+                StepRecordBattle(rts);
         }
 
         private void SyncHudState(PlaytestRtsSystem rts)
@@ -1490,6 +1498,154 @@ namespace LockstepKit.Playtest
 
             if (right != 0f || forward != 0f)
                 _glView.Pan(right, forward);
+        }
+
+        private void StepRecordBattle(PlaytestRtsSystem rts)
+        {
+            // 전체 경기 12개 하이라이트 챕터 × 300프레임 = 3,600프레임 (20fps = 정확히 3분!)
+            const int targetFrames = 3600;
+            const int chapterFrames = 300;
+            int tick = CurrentTick;
+
+            if (_recordFrame >= targetFrames)
+            {
+                Close();
+                return;
+            }
+
+            if (_recordStage == 0)
+            {
+                // 첫 진입 시 1280×720 HD 해상도 & 전장의 안개 해제
+                if (_recordFrame == 0 && _recordSeekStartTick == 0)
+                {
+                    ClientSize = new Size(1280, 720);
+                    _fogOfWarEnabled = false;
+                    _glView.CamDist = 38f;
+                    _glView.CamPitchDeg = 48f;
+                    _recordSeekStartTick = Math.Max(1, tick);
+                }
+                if (!_opt.IsNetworkMode) _localSession.SpeedMultiplier = 16;
+
+                int minWait = _recordFrame == 0 ? 2200 : 650;
+                int waited = tick - _recordSeekStartTick;
+                int cluster = TryGetHottestCombatCluster(rts, out float cx, out float cz);
+                if ((waited >= minWait && cluster >= 6) || (waited >= minWait + 1600 && cluster >= 2) || waited >= minWait + 3000)
+                {
+                    if (cluster > 0)
+                    {
+                        _glView.CamX = cx;
+                        _glView.CamZ = cz;
+                        _glView.UpdateCameraMatrices();
+                    }
+                    if (!_opt.IsNetworkMode) _localSession.SpeedMultiplier = 1;
+                    _recordChapterFrame = 0;
+                    _recordQuietFrames = 0;
+                    _recordStage = 1;
+                }
+                return;
+            }
+
+            // 고정 관전 카메라: 현재 반경 26m 안의 전투만 데드존(3.5m)+저속 감쇠로 부드럽게 추적!
+            if (TryGetLocalCombatCenter(rts, _glView.CamX, _glView.CamZ, 26f, out float tx, out float tz) > 0)
+            {
+                _recordQuietFrames = 0;
+                float ddx = tx - _glView.CamX, ddz = tz - _glView.CamZ;
+                float dist = (float)Math.Sqrt(ddx * ddx + ddz * ddz);
+                if (dist > 3.5f)
+                {
+                    float step = Math.Min(0.32f, (dist - 3.5f) * 0.03f);
+                    _glView.CamX += (ddx / dist) * step;
+                    _glView.CamZ += (ddz / dist) * step;
+                    _glView.UpdateCameraMatrices();
+                }
+            }
+            else
+            {
+                _recordQuietFrames++;
+                // 현재 보고 있던 교전이 2.5초(50프레임) 이상 완전히 끝났을 때만 다음 교전으로 깔끔하게 컷 전환!
+                if (_recordQuietFrames >= 50 && TryGetHottestCombatCluster(rts, out float nx, out float nz) >= 4)
+                {
+                    _glView.CamX = nx;
+                    _glView.CamZ = nz;
+                    _glView.UpdateCameraMatrices();
+                    _recordQuietFrames = 0;
+                }
+            }
+
+            _glView.RequestScreenshot(System.IO.Path.Combine(_opt.RecordBattleDir, $"frame_{_recordFrame:D5}.jpg"));
+            _recordFrame++;
+            _recordChapterFrame++;
+
+            if (_recordChapterFrame >= chapterFrames && _recordFrame < targetFrames)
+            {
+                // 다음 하이라이트 챕터를 향해 고속 탐색
+                _recordSeekStartTick = tick;
+                _recordQuietFrames = 0;
+                _recordStage = 0;
+            }
+        }
+
+        private static int TryGetLocalCombatCenter(PlaytestRtsSystem rts, float camX, float camZ, float radiusM, out float cx, out float cz)
+        {
+            float r2 = radiusM * radiusM;
+            double sx = 0, sz = 0;
+            int cnt = 0;
+            var fx = rts.RecentEffects;
+            for (int i = 0; i < fx.Count; i++)
+            {
+                if (fx[i].EffectStyle == 2) continue;
+                float x = fx[i].ToXmm / 1000f, z = fx[i].ToYmm / 1000f;
+                float dx = x - camX, dz = z - camZ;
+                if (dx * dx + dz * dz <= r2) { sx += x; sz += z; cnt++; }
+            }
+            var pr = rts.Projectiles;
+            for (int i = 0; i < pr.Count; i++)
+            {
+                float x = pr[i].Xmm / 1000f, z = pr[i].Ymm / 1000f;
+                float dx = x - camX, dz = z - camZ;
+                if (dx * dx + dz * dz <= r2) { sx += x; sz += z; cnt++; }
+            }
+            if (cnt == 0) { cx = camX; cz = camZ; return 0; }
+            cx = (float)(sx / cnt);
+            cz = (float)(sz / cnt);
+            return cnt;
+        }
+
+        private static int TryGetHottestCombatCluster(PlaytestRtsSystem rts, out float cx, out float cz)
+        {
+            var pts = new List<(float x, float z)>(64);
+            var fx = rts.RecentEffects;
+            for (int i = 0; i < fx.Count; i++)
+            {
+                if (fx[i].EffectStyle == 2) continue;
+                pts.Add((fx[i].ToXmm / 1000f, fx[i].ToYmm / 1000f));
+            }
+            var pr = rts.Projectiles;
+            for (int i = 0; i < pr.Count; i++)
+                pts.Add((pr[i].Xmm / 1000f, pr[i].Ymm / 1000f));
+
+            if (pts.Count == 0) { cx = 0; cz = 0; return 0; }
+
+            int bestScore = 0;
+            float bestX = pts[0].x, bestZ = pts[0].z;
+            for (int i = 0; i < pts.Count; i++)
+            {
+                int score = 0;
+                double sx = 0, sz = 0;
+                for (int j = 0; j < pts.Count; j++)
+                {
+                    float dx = pts[j].x - pts[i].x, dz = pts[j].z - pts[i].z;
+                    if (dx * dx + dz * dz <= 20f * 20f) { score++; sx += pts[j].x; sz += pts[j].z; }
+                }
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestX = (float)(sx / score);
+                    bestZ = (float)(sz / score);
+                }
+            }
+            cx = bestX; cz = bestZ;
+            return bestScore;
         }
 
         private void StepAutoCapture(PlaytestRtsSystem rts)
