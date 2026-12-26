@@ -4,6 +4,13 @@ using LockstepKit.Core;
 
 namespace LockstepKit.Playtest
 {
+    public enum MapKind : byte
+    {
+        Hunters8P = 0,     // 더 헌터 (8인 해안 군도)
+        CanyonOutpost = 1, // 캠페인 협곡 전초기지 (신규 시퀀스/대전 맵)
+        CrossArena4P = 2,  // 십자 고지 전장 (4인 대칭)
+    }
+
     public enum TileTerrain : byte
     {
         Ground = 0,
@@ -54,7 +61,9 @@ namespace LockstepKit.Playtest
         private int _heapCount;
         private int _currentStamp;
 
+        private static int _globalRevisionSeq;
         public int Revision { get; private set; }
+        public MapKind CurrentMap { get; private set; } = MapKind.Hunters8P;
         /// <summary>지형 또는 건물 점유가 바뀔 때마다 증가하는 길찾기/플로우필드 무효화 버전.</summary>
         public int NavRevision { get; private set; }
         /// <summary>진단 전용: A* 탐색 호출 횟수 (시뮬레이션 로직에 사용 금지).</summary>
@@ -394,6 +403,146 @@ namespace LockstepKit.Playtest
         /// - 8개 앞마당(Natural) 평지 + 정중앙 얕은 바다 분지·4방 깊은 바다 석호·중앙 전략 고지대
         /// - 지상 유닛은 해안·초크·여울목을 따라 기동, 공중 유닛은 깊은 바다를 가로질러 직선 침투 가능!
         /// </summary>
+        public static string GetMapKoreanName(MapKind kind)
+        {
+            switch (kind)
+            {
+                case MapKind.CanyonOutpost: return "협곡 전초기지 (신규)";
+                case MapKind.CrossArena4P: return "십자 고지 전장";
+                default: return "더 헌터 (8인 FFA)";
+            }
+        }
+
+        public void BuildMap(MapKind kind)
+        {
+            CurrentMap = kind;
+            switch (kind)
+            {
+                case MapKind.CanyonOutpost:
+                    BuildCampaignCanyonMap();
+                    break;
+                case MapKind.CrossArena4P:
+                    BuildCrossArenaMap();
+                    break;
+                default:
+                    BuildHuntersMap();
+                    break;
+            }
+        }
+
+        /// <summary>
+        /// 십자 고지 전장 (4P/8P 대칭 아레나): 4코너 요새 + 중앙 십자 고지 + 4개 호수 분지
+        /// </summary>
+        private void BuildCrossArenaMap()
+        {
+            Array.Clear(_buildingBlocked, 0, _buildingBlocked.Length);
+            CurrentMap = MapKind.CrossArena4P;
+
+            for (int i = 0; i < TotalTiles; i++)
+            {
+                _tiles[i] = TileTerrain.Ground;
+                _heights[i] = 1;
+            }
+
+            // 외곽 암벽 테두리
+            for (int z = 0; z < Height; z++)
+                for (int x = 0; x < Width; x++)
+                    if (x < 8 || x >= Width - 8 || z < 8 || z >= Height - 8)
+                    {
+                        _tiles[z * Width + x] = TileTerrain.Obstacle;
+                        _heights[z * Width + x] = 3;
+                    }
+
+            // 4방 호수 분지
+            FillCircle(74, 74, 20, TileTerrain.ShallowWater, 0);
+            FillCircle(74, 74, 13, TileTerrain.DeepWater, 0);
+            FillCircle(182, 74, 20, TileTerrain.ShallowWater, 0);
+            FillCircle(182, 74, 13, TileTerrain.DeepWater, 0);
+            FillCircle(74, 182, 20, TileTerrain.ShallowWater, 0);
+            FillCircle(74, 182, 13, TileTerrain.DeepWater, 0);
+            FillCircle(182, 182, 20, TileTerrain.ShallowWater, 0);
+            FillCircle(182, 182, 13, TileTerrain.DeepWater, 0);
+
+            // 중앙 십자 고지대 + 4방향 경사로
+            FillCircle(128, 128, 24, TileTerrain.Ground, 2);
+            FillCapsule(128, 102, 128, 94, 5, TileTerrain.Ramp, 1);
+            FillCapsule(128, 154, 128, 162, 5, TileTerrain.Ramp, 1);
+            FillCapsule(102, 128, 94, 128, 5, TileTerrain.Ramp, 1);
+            FillCapsule(154, 128, 162, 128, 5, TileTerrain.Ramp, 1);
+
+            // 4코너 본진 고지대
+            int[,] corners = { { 42, 42 }, { 214, 42 }, { 214, 214 }, { 42, 214 } };
+            for (int c = 0; c < 4; c++)
+            {
+                int cx = corners[c, 0], cy = corners[c, 1];
+                FillCircle(cx, cy, 24, TileTerrain.Ground, 2);
+                int rx = cx < 128 ? cx + 22 : cx - 22;
+                int ry = cy < 128 ? cy + 22 : cy - 22;
+                FillCapsule(cx + (cx < 128 ? 14 : -14), cy + (cy < 128 ? 14 : -14), rx, ry, 5, TileTerrain.Ramp, 1);
+            }
+
+            ComputeRampVisualHeights();
+            BuildSmoothVertexHeights();
+            Revision = System.Threading.Interlocked.Increment(ref _globalRevisionSeq);
+            NavRevision++;
+        }
+
+        /// <summary>
+        /// 신규 캠페인·대전 전용 맵: '협곡 전초기지 (Canyon Outpost)'
+        /// - 북쪽 고지대 테란 요새(128, 52) + 쌍둥이 경사로
+        /// - 중앙 협곡 교전 분지(128, 128) + 동/서 거대 암벽 산맥 + 양측 호수
+        /// - 남서(76, 200) · 남동(180, 200) 양대 침공 고지대 및 경사로
+        /// </summary>
+        public void BuildCampaignCanyonMap()
+        {
+            Array.Clear(_buildingBlocked, 0, _buildingBlocked.Length);
+            CurrentMap = MapKind.CanyonOutpost;
+
+            // 1) 전체 기본 평지(Ground, Lv1) + 외곽 산맥/해안 마감
+            for (int i = 0; i < TotalTiles; i++)
+            {
+                _tiles[i] = TileTerrain.Ground;
+                _heights[i] = 1;
+            }
+            for (int z = 0; z < Height; z++)
+                for (int x = 0; x < Width; x++)
+                    if (x < 10 || x >= Width - 10 || z < 10 || z >= Height - 10)
+                    {
+                        _tiles[z * Width + x] = TileTerrain.Obstacle;
+                        _heights[z * Width + x] = 3;
+                    }
+
+            // 2) 동·서 거대 협곡 암벽 능선 + 협곡 좌우 호수 (중앙 교전로 형성)
+            FillCapsule(28, 96, 74, 128, 18, TileTerrain.Obstacle, 3);
+            FillCapsule(228, 96, 182, 128, 18, TileTerrain.Obstacle, 3);
+            FillCircle(66, 152, 17, TileTerrain.ShallowWater, 0);
+            FillCircle(64, 154, 11, TileTerrain.DeepWater, 0);
+            FillCircle(190, 152, 17, TileTerrain.ShallowWater, 0);
+            FillCircle(192, 154, 11, TileTerrain.DeepWater, 0);
+
+            // 3) 북쪽 고지대 테란 전초기지 (Level 2) + 쌍둥이 경사로
+            FillCircle(128, 54, 38, TileTerrain.Ground, 2);
+            FillRect(102, 86, 114, 98, TileTerrain.Ramp, 1);
+            FillRect(142, 86, 154, 98, TileTerrain.Ramp, 1);
+
+            // 4) 남서 / 남동 침공 고지대 (Level 2) + 협곡 진입 경사로
+            FillCircle(74, 204, 32, TileTerrain.Ground, 2);
+            FillCapsule(96, 182, 108, 170, 7, TileTerrain.Ramp, 1);
+
+            FillCircle(182, 204, 32, TileTerrain.Ground, 2);
+            FillCapsule(160, 182, 148, 170, 7, TileTerrain.Ramp, 1);
+
+            // 5) 중앙 소형 전략 둔덕 (Level 2) + 남북 완만 경사로
+            FillCircle(128, 132, 15, TileTerrain.Ground, 2);
+            FillRect(122, 114, 134, 122, TileTerrain.Ramp, 1);
+            FillRect(122, 142, 134, 150, TileTerrain.Ramp, 1);
+
+            ComputeRampVisualHeights();
+            BuildSmoothVertexHeights();
+            Revision = System.Threading.Interlocked.Increment(ref _globalRevisionSeq);
+            NavRevision++;
+        }
+
         public void BuildHuntersMap()
         {
             Array.Clear(_buildingBlocked, 0, _buildingBlocked.Length);
@@ -493,7 +642,7 @@ namespace LockstepKit.Playtest
 
             ComputeRampVisualHeights();
             BuildSmoothVertexHeights();
-            Revision++;
+            Revision = System.Threading.Interlocked.Increment(ref _globalRevisionSeq);
             NavRevision++;
         }
 
@@ -667,6 +816,7 @@ namespace LockstepKit.Playtest
 
                         bool touchesRamp = false;
                         bool touchesWater = false;
+                        int minH = 99, maxH = -99;
                         for (int dy = -1; dy <= 0; dy++)
                         {
                             int ty = Clamp(vz + dy, 0, Height - 1);
@@ -674,14 +824,18 @@ namespace LockstepKit.Playtest
                             {
                                 int tx = Clamp(vx + dx, 0, Width - 1);
                                 var t = _tiles[ty * Width + tx];
+                                int h = _heights[ty * Width + tx];
+                                if (h < minH) minH = h;
+                                if (h > maxH) maxH = h;
                                 if (t == TileTerrain.Ramp) touchesRamp = true;
                                 else if (t == TileTerrain.ShallowWater || t == TileTerrain.DeepWater) touchesWater = true;
                             }
                         }
+                        bool touchesCliff = (maxH - minH) >= 1 && !touchesWater;
 
                         float blend = pass == 0
-                            ? (touchesRamp ? 0.55f : (touchesWater ? 0.60f : 0f))
-                            : (touchesWater ? 0.55f : 0f);
+                            ? (touchesRamp ? 0.55f : (touchesWater ? 0.60f : (touchesCliff ? 0.48f : 0f)))
+                            : (touchesWater ? 0.55f : (touchesCliff ? 0.32f : 0f));
                         if (blend <= 0f)
                         {
                             temp[vIdx] = center;
@@ -706,6 +860,35 @@ namespace LockstepKit.Playtest
                     }
                 }
                 Array.Copy(temp, _vertexHeights, _vertexHeights.Length);
+            }
+
+            // 3) 이동 가능 평지/고지대 내부 정점에 미세한 유기적 굴곡(±0.14m) 추가 (렌더링 전용 · 시뮬레이션 무영향)
+            for (int vz = 1; vz < VertexHeight - 1; vz++)
+            {
+                for (int vx = 1; vx < VertexWidth - 1; vx++)
+                {
+                    int hRef = _heights[vz * Width + vx];
+                    if (hRef < 1 || hRef > 2) continue;
+                    bool allSameGround = true;
+                    for (int dy = -1; dy <= 0 && allSameGround; dy++)
+                    {
+                        for (int dx = -1; dx <= 0; dx++)
+                        {
+                            int tIdx = (vz + dy) * Width + (vx + dx);
+                            if (_tiles[tIdx] != TileTerrain.Ground || _heights[tIdx] != hRef)
+                            {
+                                allSameGround = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!allSameGround) continue;
+                    float undul = (float)(
+                        Math.Sin(vx * 0.23 + vz * 0.17) * 0.085 +
+                        Math.Cos(vx * 0.13 - vz * 0.27) * 0.060 +
+                        Math.Sin((vx + vz) * 0.41) * 0.028);
+                    _vertexHeights[vz * VertexWidth + vx] += undul;
+                }
             }
         }
 

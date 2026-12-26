@@ -34,6 +34,9 @@ namespace LockstepKit.Protocol.Messages
         DesyncDetected = 44,
         DesyncStateReport = 45,
         RelayBundle = 46,
+        SnapshotRequest = 47,
+        SnapshotChunk = 48,
+        SnapshotAck = 49,
 
         // ========== 디버그/테스트 (200-255) ==========
         Ping = 200,

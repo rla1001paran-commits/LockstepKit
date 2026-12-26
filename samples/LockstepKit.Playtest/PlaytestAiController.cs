@@ -93,6 +93,32 @@ namespace LockstepKit.Playtest
             public int EnemyCloakThreat;
         }
 
+#if DEBUG
+        [ThreadStatic]
+        private static Balancing.AiPersonaProfile _debugPersona;
+
+        internal static void Decide(
+            PlaytestRtsSystem rts,
+            int playerId,
+            int tick,
+            ref int trainIndex,
+            ref int waveCounter,
+            ICommandSink sink,
+            Balancing.AiPersonaKind persona)
+        {
+            var prev = _debugPersona;
+            _debugPersona = Balancing.AiPersonaCatalog.Get(persona);
+            try
+            {
+                Decide(rts, playerId, tick, ref trainIndex, ref waveCounter, sink);
+            }
+            finally
+            {
+                _debugPersona = prev;
+            }
+        }
+#endif
+
         public static void Decide(
             PlaytestRtsSystem rts,
             int playerId,
@@ -188,6 +214,10 @@ namespace LockstepKit.Playtest
                 desiredB = Math.Min(readyBases.Count * 4, Math.Max(1, (workers * 34) / 100));
                 if (resB < 140 && resA >= 200) desiredB = Math.Min(workers - 3, desiredB + 2);
             }
+#if DEBUG
+            if (_debugPersona.Active && workers >= 7 && _debugPersona.GasWorkerDelta != 0)
+                desiredB = Math.Max(0, Math.Min(workers - 3, desiredB + _debugPersona.GasWorkerDelta));
+#endif
 
             for (int i = 0; i < rts.Units.Count; i++)
             {
@@ -275,6 +305,10 @@ namespace LockstepKit.Playtest
             int totalAir = rts.CountUnitsOfKind(playerId, UnitKind.Starport, completedOnly: false);
             int totalTur = rts.CountUnitsOfKind(playerId, UnitKind.Turret, completedOnly: false);
             int targetWorkers = Math.Min(PlaytestRtsSystem.MaxWorkersPerPlayer, Math.Max(9, totalBases * 9));
+#if DEBUG
+            if (_debugPersona.Active && _debugPersona.WorkersPerBaseDelta != 0)
+                targetWorkers = Math.Min(PlaytestRtsSystem.MaxWorkersPerPlayer, Math.Max(7, totalBases * (9 + _debugPersona.WorkersPerBaseDelta)));
+#endif
 
             PlaytestRtsSystem.GetUnitCost(UnitKind.Worker, out int wA, out int wB);
             PlaytestRtsSystem.GetUnitCost(UnitKind.Barracks, out int bksA, out int bksB);
@@ -283,11 +317,23 @@ namespace LockstepKit.Playtest
             PlaytestRtsSystem.GetUnitCost(UnitKind.Turret, out int turA, out int turB);
             PlaytestRtsSystem.GetUnitCost(UnitKind.Base, out int expA, out int expB);
 
+            int natCombatMin = 3, natTickMin = 1350, thirdTickMin = 3800, facTickMin = 1900, airTickMin = 2400;
+#if DEBUG
+            if (_debugPersona.Active)
+            {
+                natCombatMin = _debugPersona.NaturalMinCombat;
+                natTickMin = _debugPersona.NaturalFallbackTick;
+                thirdTickMin = _debugPersona.ThirdFallbackTick;
+                facTickMin = _debugPersona.FactoryTick;
+                airTickMin = _debugPersona.StarportTick;
+            }
+#endif
+
             // 앞마당(2멀티) · 3멀티 · 4멀티 확장 타이밍 판단 (병력 열세 시 3~4멀티 저축 보류하고 병력 증산!)
             bool wantNatural = totalBases < 2 && totalBks >= 1 && workersWithQueue >= 7 &&
-                               (combatCount >= 3 || tick >= 1350) && baseThreat == null;
+                               (combatCount >= natCombatMin || tick >= natTickMin) && baseThreat == null;
             bool wantThird = totalBases == 2 && readyBases.Count >= 2 && totalFac >= 1 && workersWithQueue >= 13 &&
-                             (combatCount >= 6 || tick >= 3800) && !outnumbered && baseThreat == null;
+                             (combatCount >= 6 || tick >= thirdTickMin) && !outnumbered && baseThreat == null;
             bool wantFourth = totalBases == 3 && readyBases.Count >= 3 && tick >= 7200 &&
                               combatCount >= 12 && !outnumbered && baseThreat == null && resA >= expA;
 
@@ -320,12 +366,12 @@ namespace LockstepKit.Playtest
             {
                 sink.Train(UnitKind.Worker); resA -= wA; builtMacro = true;
             }
-            else if (!savingForExpansion && totalBks >= 1 && totalFac == 0 && (totalBases >= 2 || tick >= 1900) && resA >= facA && resB >= facB)
+            else if (!savingForExpansion && totalBks >= 1 && totalFac == 0 && (totalBases >= 2 || tick >= facTickMin) && resA >= facA && resB >= facB)
             {
                 if (TryFindBuildSpot(rts, primaryBase, UnitKind.Factory, out int fx, out int fy))
                 { sink.Build(Array.Empty<int>(), UnitKind.Factory, fx, fy); resA -= facA; resB -= facB; builtMacro = true; }
             }
-            else if (!savingForExpansion && totalFac >= 1 && totalAir == 0 && (tick >= 2400 || intel.EnemyAir >= 1) && resA >= airA && resB >= airB)
+            else if (!savingForExpansion && totalFac >= 1 && totalAir == 0 && (tick >= airTickMin || intel.EnemyAir >= 1) && resA >= airA && resB >= airB)
             {
                 if (TryFindBuildSpot(rts, primaryBase, UnitKind.Starport, out int sx, out int sy))
                 { sink.Build(Array.Empty<int>(), UnitKind.Starport, sx, sy); resA -= airA; resB -= airB; builtMacro = true; }
@@ -377,12 +423,12 @@ namespace LockstepKit.Playtest
             int reserveTechA = 0, reserveTechB = 0;
             if (!savingForExpansion && baseThreat == null && !outnumbered && combatCount >= 4 && workers >= 6)
             {
-                if (totalBks >= 1 && totalFac == 0 && (totalBases >= 2 || tick >= 1900) &&
+                if (totalBks >= 1 && totalFac == 0 && (totalBases >= 2 || tick >= facTickMin) &&
                     rts.HasRemainingResource(ResourceType.TypeA) && rts.HasRemainingResource(ResourceType.TypeB))
                 {
                     reserveTechA = facA; reserveTechB = facB;
                 }
-                else if (totalFac >= 1 && totalAir == 0 && (tick >= 2400 || intel.EnemyAir >= 1) &&
+                else if (totalFac >= 1 && totalAir == 0 && (tick >= airTickMin || intel.EnemyAir >= 1) &&
                          rts.HasRemainingResource(ResourceType.TypeA) && rts.HasRemainingResource(ResourceType.TypeB))
                 {
                     reserveTechA = airA; reserveTechB = airB;
@@ -446,15 +492,15 @@ namespace LockstepKit.Playtest
 
                 var enemyBase = rts.FindNearestEnemyBase(playerId, primaryBase.Xmm, primaryBase.Ymm);
 
-                // 3-2) 극후반 인구 상한/대규모 병력 교착 해소: 전군 일제 총공격(All-In) 직공!
+                // 3-2) 극후반 인구 상한/대규모 병력 교착 해소: 1기씩 각개격파 금지, 최소 8~12기 이상 모아 일제 총공격(All-In)!
                 if (nearPopCap && enemyBase != null)
                 {
-                    if ((tick + wavePhase) % 480 == 0 && allRallySquad.Count >= 6)
+                    if ((tick + wavePhase) % 480 == 0 && allRallySquad.Count >= 12)
                     {
                         sink.AttackMove(allRallySquad.ToArray(), enemyBase.Xmm, enemyBase.Ymm);
                         return;
                     }
-                    if (idleSquad.Count >= 1)
+                    if (idleSquad.Count >= 8)
                     {
                         sink.AttackMove(idleSquad.ToArray(), enemyBase.Xmm, enemyBase.Ymm);
                         return;
@@ -473,13 +519,17 @@ namespace LockstepKit.Playtest
                     if (nearEnemy != null) { sink.AttackMove(idleSquad.ToArray(), nearEnemy.Xmm, nearEnemy.Ymm); return; }
                 }
 
-                // 상대 병력 수 반영 + 스타 Fastest 템포 출격 규모
-                int minWave = tick < 2400 ? 4 : (tick < 4800 ? 7 : 9);
-                if (twoPlayersLeft) minWave = Math.Min(minWave, 6);
-                if (intel.EnemyCombatTotal >= 12 && combatCount < intel.EnemyCombatTotal - 3 && !nearPopCap)
-                    minWave = Math.Max(minWave, 10); // 열세일 때는 소규모 각개격파 방지, 모아서 반격!
+                // 대규모 병력 집결 후 일제 공격이동 (초반 10기 → 중반 14기 → 후반 18기)
+                int minWave = tick < 2400 ? 10 : (tick < 4800 ? 14 : 18);
+#if DEBUG
+                if (_debugPersona.Active && _debugPersona.WaveSizeDelta != 0)
+                    minWave = Math.Max(5, minWave + _debugPersona.WaveSizeDelta);
+#endif
+                if (twoPlayersLeft) minWave = Math.Min(minWave, 12);
+                if (intel.EnemyCombatTotal >= 14 && combatCount < intel.EnemyCombatTotal - 3 && !nearPopCap)
+                    minWave = Math.Max(minWave, 16); // 열세일 때는 소규모 각개격파 방지, 모아서 반격!
 
-                if (idleSquad.Count >= minWave || (idleSquad.Count >= 3 && tick >= 1800 && (tick + wavePhase) % 300 == 0))
+                if (idleSquad.Count >= minWave || (idleSquad.Count >= 10 && tick >= 2400 && (tick + wavePhase) % 600 == 0))
                 {
                     int route = (twoPlayersLeft || nearPopCap) ? 1 : ((waveCounter + playerId) % 3);
                     waveCounter++;
@@ -496,6 +546,28 @@ namespace LockstepKit.Playtest
                         else { targetX = 128_000; targetY = 128_000; }
                     }
                     sink.AttackMove(idleSquad.ToArray(), targetX, targetY);
+                }
+                else if (idleSquad.Count >= 4 && (tick + wavePhase) % 120 == 0)
+                {
+                    // 출격 전 본진→중앙 방향 전방 집결지(14m 앞)에 병력을 한 데 모아 대형 형성
+                    long dx = 128_000L - primaryBase.Xmm;
+                    long dy = 128_000L - primaryBase.Ymm;
+                    long dist = LockstepKit.Core.DeterministicMath.Length(dx, dy);
+                    if (dist > 14_000)
+                    {
+                        int rallyX = primaryBase.Xmm + (int)((dx * 14_000L) / dist);
+                        int rallyY = primaryBase.Ymm + (int)((dy * 14_000L) / dist);
+                        var stray = new List<int>(idleSquad.Count);
+                        for (int i = 0; i < rts.Units.Count; i++)
+                        {
+                            var u = rts.Units[i];
+                            if (u.OwnerId != playerId || u.Hp <= 0 || !PlaytestRtsSystem.IsCombatUnit(u.Kind) || u.Order != UnitOrder.Idle) continue;
+                            if (!IsNearPoint(u.Xmm, u.Ymm, rallyX, rallyY, 12_000))
+                                stray.Add(u.Id);
+                        }
+                        if (stray.Count > 0)
+                            sink.AttackMove(stray.ToArray(), rallyX, rallyY);
+                    }
                 }
             }
         }
@@ -659,6 +731,20 @@ namespace LockstepKit.Playtest
                     cand == UnitKind.Arbiter || cand == UnitKind.Valkyrie || cand == UnitKind.Scout))
                     score += 28;
 
+#if DEBUG
+                if (_debugPersona.Active)
+                {
+                    if (sp.ProducerBuilding == UnitKind.Barracks && _debugPersona.Tier1Bonus != 0)
+                        score += _debugPersona.Tier1Bonus;
+                    if (sp.ProducerBuilding == UnitKind.Factory && _debugPersona.FactoryBonus != 0)
+                        score += _debugPersona.FactoryBonus;
+                    if (sp.IsFlying && canGround && _debugPersona.AirBonus != 0)
+                        score += _debugPersona.AirBonus;
+                    if (_debugPersona.CasterBonus != 0 && sp.MaxEnergy > 0 && existing < 2)
+                        score += _debugPersona.CasterBonus;
+                }
+#endif
+
                 scores[attempt] = score;
                 if (score > idealScore)
                 {
@@ -731,7 +817,7 @@ namespace LockstepKit.Playtest
             for (int i = 0; i < rts.Units.Count; i++)
             {
                 var u = rts.Units[i];
-                if (u.Hp <= 0 || !PlaytestRtsSystem.IsEnemy(playerId, u.OwnerId) || !PlaytestRtsSystem.IsCombatUnit(u.Kind))
+                if (u.Hp <= 0 || !rts.IsEnemy(playerId, u.OwnerId) || !PlaytestRtsSystem.IsCombatUnit(u.Kind))
                     continue;
 
                 bool countIt = (u.OwnerId == intel.RivalPlayerId);
@@ -793,7 +879,7 @@ namespace LockstepKit.Playtest
                 for (int i = 0; i < rts.Units.Count; i++)
                 {
                     var e = rts.Units[i];
-                    if (e.Hp <= 0 || !PlaytestRtsSystem.IsEnemy(playerId, e.OwnerId)) continue;
+                    if (e.Hp <= 0 || !rts.IsEnemy(playerId, e.OwnerId)) continue;
                     long dx = e.Xmm - b.Xmm, dy = e.Ymm - b.Ymm;
                     if (dx * dx + dy * dy > r2) continue;
                     if (!e.IsFlying) return e; // 지상 위협 최우선
@@ -861,7 +947,7 @@ namespace LockstepKit.Playtest
                     if (u.Hp <= 0) continue;
                     long udx = u.Xmm - s.Xmm, udy = u.Ymm - s.Ymm;
                     if (u.Kind == UnitKind.Base && udx * udx + udy * udy <= 18_000L * 18_000L) { occupied = true; break; }
-                    if (PlaytestRtsSystem.IsEnemy(playerId, u.OwnerId) && udx * udx + udy * udy <= 22_000L * 22_000L) { occupied = true; break; }
+                    if (rts.IsEnemy(playerId, u.OwnerId) && udx * udx + udy * udy <= 22_000L * 22_000L) { occupied = true; break; }
                 }
                 if (occupied) continue;
 

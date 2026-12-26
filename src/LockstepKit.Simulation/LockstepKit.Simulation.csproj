@@ -13,17 +13,4 @@
     <ProjectReference Include="..\LockstepKit.Core\LockstepKit.Core.csproj" />
   </ItemGroup>
 
-  <ItemGroup>
-    <Reference Include="MessagePack">
-      <HintPath>$(LibsDir)MessagePack.3.1.4\lib\netstandard2.1\MessagePack.dll</HintPath>
-    </Reference>
-    <Reference Include="MessagePack.Annotations">
-      <HintPath>$(LibsDir)MessagePack.Annotations.3.1.4\lib\netstandard2.0\MessagePack.Annotations.dll</HintPath>
-    </Reference>
-    <Reference Include="Microsoft.NET.StringTools">
-      <HintPath>$(LibsDir)Microsoft.NET.StringTools.17.11.4\lib\netstandard2.0\Microsoft.NET.StringTools.dll</HintPath>
-    </Reference>
-    <Analyzer Include="$(LibsDir)MessagePackAnalyzer.3.1.4\analyzers\roslyn4.3\cs\MessagePack.SourceGenerator.dll" />
-  </ItemGroup>
-
 </Project>

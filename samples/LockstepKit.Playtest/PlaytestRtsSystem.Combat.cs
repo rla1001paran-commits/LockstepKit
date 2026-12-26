@@ -68,7 +68,16 @@ namespace LockstepKit.Playtest
                 {
                     u.PlagueTicksLeft--;
                     if (u.PlagueTicksLeft % 10 == 0 && u.Hp > 1 && u.StasisTicksLeft <= 0)
+                    {
+#if DEBUG
+                        int prevHp = u.Hp;
+#endif
                         u.Hp = Math.Max(1, u.Hp - 10);
+#if DEBUG
+                        if (DebugTelemetry != null && prevHp > u.Hp && u.DebugPlagueOwnerId > 0)
+                            DebugTelemetry.RecordCombatImpact(u.DebugPlagueOwnerId, UnitKind.Defiler, u, prevHp - u.Hp, killed: false);
+#endif
+                    }
                 }
 
                 // 신규 상태이상 타이머 (매트릭스 · 이레디에이트 · 락다운/마엘스트롬 · 스테이시스 · 인스네어 · 애시드스포어 · 소환수 수명)
@@ -99,7 +108,12 @@ namespace LockstepKit.Playtest
                             if (!isBio) continue;
                             long bdx = b.Xmm - u.Xmm, bdy = b.Ymm - u.Ymm;
                             if (bdx * bdx + bdy * bdy <= ir2)
+                            {
+#if DEBUG
+                                SetDebugDamageContext(u.DebugIrradiateOwnerId, UnitKind.ScienceVessel);
+#endif
                                 ApplyStarCraftDamage(b, 12, DamageType.Spell);
+                            }
                         }
                     }
                 }
@@ -247,6 +261,9 @@ namespace LockstepKit.Playtest
             long detR = mine.RadiusMm + target.RadiusMm + 1_100;
             if (dx * dx + dy * dy <= detR * detR)
             {
+#if DEBUG
+                SetDebugDamageContext(mine.OwnerId, UnitKind.Vulture);
+#endif
                 ApplyRadialSplashDamage(mine.OwnerId, mine.Xmm, mine.Ymm, StarCraftSpecs.SpiderMineSplashMm,
                     StarCraftSpecs.SpiderMineDamage, DamageType.Explosive, groundOnly: true, airOnly: false, tick, effectStyle: 3);
                 mine.Hp = 0;
@@ -355,7 +372,14 @@ namespace LockstepKit.Playtest
             {
                 TurnTowards(medic, hdx, hdy);
                 medic.Energy -= 5;
+#if DEBUG
+                int prevAllyHp = best.Hp;
+#endif
                 best.Hp = Math.Min(best.MaxHp, best.Hp + 3);
+#if DEBUG
+                if (DebugTelemetry != null && best.Hp > prevAllyHp)
+                    DebugTelemetry.RecordSupportImpact(medic.OwnerId, UnitKind.Medic, best, best.Hp - prevAllyHp);
+#endif
                 if (tick % 3 == 0)
                 {
                     _recentEffects.Add(new AttackEffect
@@ -460,6 +484,9 @@ namespace LockstepKit.Playtest
                         {
                             e.PlagueTicksLeft = StarCraftSpecs.PlagueDurationTicks;
                             e.RevealTicksLeft = Math.Max(e.RevealTicksLeft, StarCraftSpecs.PlagueDurationTicks);
+#if DEBUG
+                            e.DebugPlagueOwnerId = u.OwnerId;
+#endif
                         }
                     }
                     return true;
@@ -579,6 +606,10 @@ namespace LockstepKit.Playtest
                             long dx = e.Xmm - empTgt.Xmm, dy = e.Ymm - empTgt.Ymm;
                             if (dx * dx + dy * dy <= er2)
                             {
+#if DEBUG
+                                if (DebugTelemetry != null && e.Shield > 0)
+                                    DebugTelemetry.RecordCombatImpact(u.OwnerId, UnitKind.ScienceVessel, e, e.Shield, killed: false);
+#endif
                                 e.Shield = 0; e.Energy = 0; e.ShieldRegenDelayTicks = 140;
                                 e.IsCloaked = false;
                                 e.RevealTicksLeft = Math.Max(e.RevealTicksLeft, StarCraftSpecs.EmpRevealDurationTicks);
@@ -612,6 +643,9 @@ namespace LockstepKit.Playtest
                         TurnTowards(u, bioTgt.Xmm - u.Xmm, bioTgt.Ymm - u.Ymm);
                         bioTgt.IrradiateTicksLeft = StarCraftSpecs.IrradiateDurationTicks;
                         bioTgt.RevealTicksLeft = Math.Max(bioTgt.RevealTicksLeft, StarCraftSpecs.IrradiateDurationTicks);
+#if DEBUG
+                        bioTgt.DebugIrradiateOwnerId = u.OwnerId;
+#endif
                         _recentEffects.Add(new AttackEffect
                         {
                             FromXmm = u.Xmm, FromYmm = u.Ymm, ToXmm = bioTgt.Xmm, ToYmm = bioTgt.Ymm,
@@ -639,6 +673,9 @@ namespace LockstepKit.Playtest
                         u.Energy -= StarCraftSpecs.MatrixEnergyCost;
                         ally.MatrixHp = StarCraftSpecs.MatrixShieldHp;
                         ally.MatrixTicksLeft = StarCraftSpecs.MatrixDurationTicks;
+#if DEBUG
+                        ally.DebugMatrixOwnerId = u.OwnerId;
+#endif
                         _recentEffects.Add(new AttackEffect
                         {
                             FromXmm = u.Xmm, FromYmm = u.Ymm, ToXmm = ally.Xmm, ToYmm = ally.Ymm,
@@ -671,6 +708,9 @@ namespace LockstepKit.Playtest
                         u.Shield = 0; // 스타 원작 마인드 컨트롤 쉴드 0 소모!
                         u.ShieldRegenDelayTicks = 140;
                         TurnTowards(u, mcTgt.Xmm - u.Xmm, mcTgt.Ymm - u.Ymm);
+#if DEBUG
+                        DebugTelemetry?.RecordUnitStolen(u.OwnerId, UnitKind.DarkArchon, mcTgt);
+#endif
                         mcTgt.OwnerId = u.OwnerId;
                         mcTgt.Order = UnitOrder.Idle;
                         mcTgt.TargetUnitId = -1;
@@ -701,6 +741,9 @@ namespace LockstepKit.Playtest
                         TurnTowards(u, fbTgt.Xmm - u.Xmm, fbTgt.Ymm - u.Ymm);
                         int dmg = Math.Max(10, fbTgt.Energy / 10);
                         fbTgt.Energy = 0;
+#if DEBUG
+                        SetDebugDamageContext(u.OwnerId, UnitKind.DarkArchon);
+#endif
                         ApplyStarCraftDamage(fbTgt, dmg, DamageType.Spell);
                         _recentEffects.Add(new AttackEffect
                         {
@@ -833,6 +876,10 @@ namespace LockstepKit.Playtest
                         u.Energy -= StarCraftSpecs.BroodlingEnergyCost;
                         TurnTowards(u, brTgt.Xmm - u.Xmm, brTgt.Ymm - u.Ymm);
                         int bx = brTgt.Xmm, by = brTgt.Ymm;
+#if DEBUG
+                        if (DebugTelemetry != null && brTgt.Hp > 0)
+                            DebugTelemetry.RecordCombatImpact(u.OwnerId, UnitKind.Queen, brTgt, brTgt.Hp + brTgt.Shield, killed: true);
+#endif
                         brTgt.Hp = 0; // 즉사!
                         for (int b = 0; b < 2; b++)
                         {
@@ -1044,9 +1091,14 @@ namespace LockstepKit.Playtest
             }
             else if (attacker.Kind == UnitKind.SiegeTank && attacker.IsSieged)
             {
+#if DEBUG
+                baseDmg = StarCraftSpecs.GetEffectiveSiegeDamage() + wLv * StarCraftSpecs.SiegeDamagePerUpgrade;
+                cd = StarCraftSpecs.GetEffectiveSiegeCooldownTicks();
+#else
                 baseDmg = StarCraftSpecs.SiegeDamage + wLv * StarCraftSpecs.SiegeDamagePerUpgrade;
-                dmgType = DamageType.Explosive;
                 cd = StarCraftSpecs.SiegeCooldownTicks;
+#endif
+                dmgType = DamageType.Explosive;
                 splash = SplashKind.Radial;
                 splashRadius = StarCraftSpecs.SiegeSplashRadiusMm;
             }
@@ -1080,6 +1132,10 @@ namespace LockstepKit.Playtest
             bool highGround = !attacker.IsFlying && !target.IsFlying && attacker.HeightLevel > target.HeightLevel;
             if (highGround) baseDmg = baseDmg * 120 / 100;
             else if (!attacker.IsFlying && !target.IsFlying && attacker.HeightLevel < target.HeightLevel) baseDmg = Math.Max(1, baseDmg * 80 / 100);
+
+#if DEBUG
+            SetDebugDamageContext(attacker.OwnerId, attacker.Kind);
+#endif
 
             // 1) 투사체 발사 유닛 (드라군·리버 스캐럽·뮤탈 쓰리쿠션·가디언·발키리·디바우러·대공 미사일)
             if (usesProj)
@@ -1151,6 +1207,20 @@ namespace LockstepKit.Playtest
             return 0; // 테란·프로토스 생체 (적색/생체 파편)
         }
 
+#if DEBUG
+        private int _debugDmgOwnerId;
+        private UnitKind _debugDmgSourceKind;
+
+        private void SetDebugDamageContext(int ownerId, UnitKind sourceKind)
+        {
+            _debugDmgOwnerId = ownerId;
+            if (sourceKind == UnitKind.Interceptor) _debugDmgSourceKind = UnitKind.Carrier;
+            else if (sourceKind == UnitKind.SpiderMine) _debugDmgSourceKind = UnitKind.Vulture;
+            else if (sourceKind == UnitKind.Broodling) _debugDmgSourceKind = UnitKind.Queen;
+            else _debugDmgSourceKind = sourceKind;
+        }
+#endif
+
         /// <summary>
         /// 스타크래프트 브루드워 정통 피해 공식 (100% 정수 결정론):
         /// 1) 쉴드가 있으면 공격타입 무관 100% 피해 - 쉴드방어(ArmorLv) → 잔여 피해는 HP로 이월
@@ -1169,10 +1239,17 @@ namespace LockstepKit.Playtest
                 int abs = Math.Min(target.MatrixHp, rawDamage);
                 target.MatrixHp -= abs;
                 rawDamage -= abs;
+#if DEBUG
+                if (DebugTelemetry != null && abs > 0 && target.DebugMatrixOwnerId > 0)
+                    DebugTelemetry.RecordSupportImpact(target.DebugMatrixOwnerId, UnitKind.ScienceVessel, target, abs);
+#endif
                 if (target.MatrixHp <= 0) target.MatrixTicksLeft = 0;
                 if (rawDamage <= 0) return;
             }
 
+#if DEBUG
+            int beforeEhp = target.Hp + target.Shield;
+#endif
             if (dmgType == DamageType.Spell)
             {
                 int rem = rawDamage;
@@ -1184,6 +1261,14 @@ namespace LockstepKit.Playtest
                     rem -= absorb;
                 }
                 if (rem > 0) target.Hp = Math.Max(0, target.Hp - rem);
+#if DEBUG
+                if (DebugTelemetry != null)
+                {
+                    int dealtSpell = beforeEhp - (target.Hp + target.Shield);
+                    if (dealtSpell > 0)
+                        DebugTelemetry.RecordCombatImpact(_debugDmgOwnerId, _debugDmgSourceKind, target, dealtSpell, killed: target.Hp <= 0);
+                }
+#endif
                 return;
             }
 
@@ -1198,11 +1283,30 @@ namespace LockstepKit.Playtest
                 if (target.Shield >= shieldDmg)
                 {
                     target.Shield -= shieldDmg;
+#if DEBUG
+                    if (DebugTelemetry != null)
+                    {
+                        int dealtSh = beforeEhp - (target.Hp + target.Shield);
+                        if (dealtSh > 0)
+                            DebugTelemetry.RecordCombatImpact(_debugDmgOwnerId, _debugDmgSourceKind, target, dealtSh, killed: false);
+                    }
+#endif
                     return;
                 }
                 remainingRaw = Math.Max(0, remainingRaw - target.Shield);
                 target.Shield = 0;
-                if (remainingRaw <= 0) return;
+                if (remainingRaw <= 0)
+                {
+#if DEBUG
+                    if (DebugTelemetry != null)
+                    {
+                        int dealtShOnly = beforeEhp - (target.Hp + target.Shield);
+                        if (dealtShOnly > 0)
+                            DebugTelemetry.RecordCombatImpact(_debugDmgOwnerId, _debugDmgSourceKind, target, dealtShOnly, killed: false);
+                    }
+#endif
+                    return;
+                }
             }
 
             // 2) HP 방어력 차감 + 크기 × 공격타입 상성 배율
@@ -1222,6 +1326,14 @@ namespace LockstepKit.Playtest
             int multPct = StarCraftSpecs.GetDamageTypeMultiplierPct(dmgType, size);
             int finalDmg = Math.Max(1, afterArmor * multPct / 100);
             target.Hp = Math.Max(0, target.Hp - finalDmg);
+#if DEBUG
+            if (DebugTelemetry != null)
+            {
+                int dealtTotal = beforeEhp - (target.Hp + target.Shield);
+                if (dealtTotal > 0)
+                    DebugTelemetry.RecordCombatImpact(_debugDmgOwnerId, _debugDmgSourceKind, target, dealtTotal, killed: target.Hp <= 0);
+            }
+#endif
         }
 
         private void ApplyRadialSplashDamage(int ownerId, int cx, int cy, int radiusMm, int baseDmg, DamageType dmgType, bool groundOnly, bool airOnly, int tick, byte effectStyle)
@@ -1307,6 +1419,9 @@ namespace LockstepKit.Playtest
                 Kind = kind,
                 BouncesLeft = bounces,
                 LifeTicks = 80,
+#if DEBUG
+                DebugSourceKind = src.Kind,
+#endif
             });
         }
 
@@ -1337,6 +1452,9 @@ namespace LockstepKit.Playtest
                     p.Ymm = p.TargetYmm;
 
                     // 착탄 처리!
+#if DEBUG
+                    SetDebugDamageContext(p.OwnerId, p.DebugSourceKind);
+#endif
                     if (p.SplashRadiusMm > 0)
                     {
                         ApplyRadialSplashDamage(p.OwnerId, p.Xmm, p.Ymm, p.SplashRadiusMm, p.Damage, p.DmgType, p.GroundOnly, p.AirOnly, tick, effectStyle: 3);
@@ -1428,6 +1546,9 @@ namespace LockstepKit.Playtest
                 {
                     if (sz.Kind == SpellZoneKind.NuclearStrike)
                     {
+#if DEBUG
+                        SetDebugDamageContext(sz.OwnerId, UnitKind.Ghost);
+#endif
                         ApplyRadialSplashDamage(sz.OwnerId, sz.Xmm, sz.Ymm, sz.RadiusMm, sz.DamagePerPulse, DamageType.Explosive,
                             groundOnly: false, airOnly: false, tick, effectStyle: 3);
                     }
@@ -1439,6 +1560,9 @@ namespace LockstepKit.Playtest
                 {
                     if (sz.PulseCooldown > 0) { sz.PulseCooldown--; continue; }
                     sz.PulseCooldown = StarCraftSpecs.StormPulseInterval;
+#if DEBUG
+                    SetDebugDamageContext(sz.OwnerId, UnitKind.HighTemplar);
+#endif
                     long r2 = (long)sz.RadiusMm * sz.RadiusMm;
                     for (int uIdx = 0; uIdx < _units.Count; uIdx++)
                     {

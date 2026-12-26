@@ -14,6 +14,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LockstepKit.DedicatedServer
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LockstepKit.RoomAllocator", "Server\LockstepKit.RoomAllocator\LockstepKit.RoomAllocator.csproj", "{22222222-2222-2222-2222-222222222202}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LockstepKit.RelayServer", "Server\LockstepKit.RelayServer\LockstepKit.RelayServer.csproj", "{22222222-2222-2222-2222-222222222203}"
+EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LockstepKit.AllocTest", "Server\Tests\LockstepKit.AllocTest\LockstepKit.AllocTest.csproj", "{33333333-3333-3333-3333-333333333301}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LockstepKit.GuardTest", "Server\Tests\LockstepKit.GuardTest\LockstepKit.GuardTest.csproj", "{33333333-3333-3333-3333-333333333302}"
@@ -54,6 +56,10 @@ Global
 		{22222222-2222-2222-2222-222222222202}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{22222222-2222-2222-2222-222222222202}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{22222222-2222-2222-2222-222222222202}.Release|Any CPU.Build.0 = Release|Any CPU
+		{22222222-2222-2222-2222-222222222203}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{22222222-2222-2222-2222-222222222203}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{22222222-2222-2222-2222-222222222203}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{22222222-2222-2222-2222-222222222203}.Release|Any CPU.Build.0 = Release|Any CPU
 		{33333333-3333-3333-3333-333333333301}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
 		{33333333-3333-3333-3333-333333333301}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{33333333-3333-3333-3333-333333333301}.Release|Any CPU.ActiveCfg = Release|Any CPU

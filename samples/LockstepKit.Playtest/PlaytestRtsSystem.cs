@@ -78,6 +78,12 @@ namespace LockstepKit.Playtest
         /// <summary>활성 플레이어 수 (2, 4, 또는 8 = 헌터 8인 FFA).</summary>
         public int ActivePlayerCount { get; set; } = 8;
 
+        /// <summary>선택된 맵 종류 (헌터 8P / 협곡 전초기지 / 십자 고지 전장).</summary>
+        public MapKind SelectedMap { get; set; } = MapKind.Hunters8P;
+
+        /// <summary>플레이어별 팀 설정 (0=개인전 FFA, 1=1팀, 2=2팀).</summary>
+        public int[] ConfiguredTeams { get; } = new int[MaxPlayers + 1];
+
         /// <summary>플레이어별 종족 설정 (인덱스 1..8). ResetForSimulation 전에 설정 가능.</summary>
         public RaceKind[] ConfiguredRaces { get; } =
         {
@@ -91,6 +97,19 @@ namespace LockstepKit.Playtest
         /// 로컬 8인 FFA에서 P1/P2는 락스텝 2클라로 구동하고 P3..P8은 내장 결정론 AI로 돌려 2클라 해시 100% 일치 + 고성능 보장!
         /// </summary>
         public int SimAiPlayerMask { get; set; } = 0;
+        /// <summary>타이틀 디오라마·컷신 등 기지 없이 유닛 연출만 구동할 때 승패 판정을 비활성화합니다.</summary>
+        public bool DisableVictoryCheck { get; set; }
+
+#if DEBUG
+        internal Balancing.MatchTelemetryCollector DebugTelemetry { get; set; }
+#endif
+
+        /// <summary>타이틀 3D 디오라마 전용: 기본 스폰된 기지·자원을 비우고 영웅 유닛만 배치할 때 사용합니다.</summary>
+        public void ClearEntitiesForShowcase()
+        {
+            _units.Clear();
+            _resourceNodes.Clear();
+        }
 
         public readonly struct ExpansionSite
         {
@@ -126,6 +145,9 @@ namespace LockstepKit.Playtest
             public int Ymm;
             public int PrevXmm;
             public int PrevYmm;
+            public int VelXmm;
+            public int VelYmm;
+            public bool ThrustedThisTick;
             public int RadiusMm;
             public int Hp;
             public int MaxHp;
@@ -169,6 +191,11 @@ namespace LockstepKit.Playtest
             public bool IsArbiterCloaked;  // 아비터 주변 은폐 오라 적용 여부 (매 틱 갱신)
             public int RevealTicksLeft;    // EMP·인스네어·플레이그·이레디에이트 강제 노출 틱
             public byte DetectedByMask;    // bit(pid-1): 해당 플레이어 디텍터에 탐지됨 (매 틱 갱신)
+#if DEBUG
+            public int DebugPlagueOwnerId;
+            public int DebugIrradiateOwnerId;
+            public int DebugMatrixOwnerId;
+#endif
 
             public UnitOrder Order;
             public int TargetXmm;
@@ -231,6 +258,9 @@ namespace LockstepKit.Playtest
             public int HitId1 = -1;
             public int HitId2 = -1;
             public int LifeTicks;
+#if DEBUG
+            public UnitKind DebugSourceKind;
+#endif
         }
 
         public sealed class SpellZoneState
@@ -267,6 +297,7 @@ namespace LockstepKit.Playtest
             public bool IsBuild;
             public bool IsRich;
             public ResourceType ResourceType;
+            public RaceKind Race;
             public int SpawnTick;
         }
 
@@ -425,8 +456,20 @@ namespace LockstepKit.Playtest
             return UnitKind.Base;
         }
 
-        public static int GetTeamId(int playerId) => playerId;
-        public static bool IsEnemy(int pA, int pB) => pA != pB;
+        public int GetTeamId(int playerId)
+            => (playerId >= 1 && playerId <= MaxPlayers && ConfiguredTeams[playerId] > 0) ? ConfiguredTeams[playerId] : -playerId;
+
+        public bool IsEnemy(int pA, int pB)
+        {
+            if (pA == pB) return false;
+            if (pA >= 1 && pA <= MaxPlayers && pB >= 1 && pB <= MaxPlayers)
+            {
+                int tA = ConfiguredTeams[pA];
+                int tB = ConfiguredTeams[pB];
+                if (tA > 0 && tA == tB) return false;
+            }
+            return true;
+        }
 
         /// <summary>유닛이 현재 은폐 상태인지 판정 (영구은폐·액티브클로킹·러커버로우·마인매설·아비터필드, 강제노출 시 해제).</summary>
         public bool IsUnitCloaked(UnitState u)
@@ -710,7 +753,7 @@ namespace LockstepKit.Playtest
 
         public void ResetForSimulation()
         {
-            Terrain.BuildHuntersMap();
+            Terrain.BuildMap(SelectedMap);
             Terrain.ResetDiagnostics();
             FlowFields.Clear(resetStats: true);
             _units.Clear();
@@ -736,8 +779,6 @@ namespace LockstepKit.Playtest
             _trainSpawnCursor = 0;
             _winnerPlayerId = 0;
 
-            SpawnHuntersResourceNodes();
-
             int players = Clamp(ActivePlayerCount, 2, MaxPlayers);
             for (int p = 1; p <= players; p++)
             {
@@ -745,19 +786,46 @@ namespace LockstepKit.Playtest
                 _resourceB[p] = StartResourceB;
             }
 
-            // 2인 = 대각/맞은편(12시 vs 6시), 4인 = 십자(12·3·6·9시), 8인 = 헌터 8방 풀배치!
-            int[] slotIndices;
-            if (players <= 2) slotIndices = new[] { 0, 4 };
-            else if (players <= 4) slotIndices = new[] { 0, 2, 4, 6 };
-            else slotIndices = new[] { 0, 1, 2, 3, 4, 5, 6, 7 };
-
-            for (int i = 0; i < players; i++)
+            if (SelectedMap == MapKind.CanyonOutpost)
             {
-                int pid = i + 1;
-                var hb = TerrainMap.HuntersBases[slotIndices[i % slotIndices.Length]];
-                int bx = hb.MainX * TerrainMap.TileSizeMm;
-                int by = hb.MainY * TerrainMap.TileSizeMm;
-                SpawnStartingForce(pid, bx, by, hb.OutDirX, hb.OutDirY);
+                // 신규 캠페인·협곡 전초기지 전용 자원 및 스타팅 배치
+                AddHuntersCluster(128_000, 50_000, 0, -1, isMain: true, isRich: false);
+                AddHuntersCluster(74_000, 204_000, -1, 1, isMain: true, isRich: false);
+                AddHuntersCluster(182_000, 204_000, 1, 1, isMain: true, isRich: false);
+                AddHuntersCluster(128_000, 132_000, 0, 1, isMain: false, isRich: true);
+
+                int[,] canyonStarts =
+                {
+                    { 128_000, 50_000,  0, -1 },
+                    {  74_000, 204_000, -1,  1 },
+                    { 182_000, 204_000,  1,  1 },
+                    {  42_000, 52_000,  -1, -1 },
+                    { 214_000, 52_000,   1, -1 },
+                    {  42_000, 210_000, -1,  1 },
+                    { 214_000, 210_000,  1,  1 },
+                    { 128_000, 214_000,  0,  1 },
+                };
+                for (int i = 0; i < players; i++)
+                    SpawnStartingForce(i + 1, canyonStarts[i, 0], canyonStarts[i, 1], canyonStarts[i, 2], canyonStarts[i, 3]);
+            }
+            else
+            {
+                SpawnHuntersResourceNodes();
+
+                // 2인 = 대각/맞은편(12시 vs 6시), 4인 = 십자(12·3·6·9시), 8인 = 헌터 8방 풀배치!
+                int[] slotIndices;
+                if (players <= 2) slotIndices = new[] { 0, 4 };
+                else if (players <= 4) slotIndices = new[] { 0, 2, 4, 6 };
+                else slotIndices = new[] { 0, 1, 2, 3, 4, 5, 6, 7 };
+
+                for (int i = 0; i < players; i++)
+                {
+                    int pid = i + 1;
+                    var hb = TerrainMap.HuntersBases[slotIndices[i % slotIndices.Length]];
+                    int bx = hb.MainX * TerrainMap.TileSizeMm;
+                    int by = hb.MainY * TerrainMap.TileSizeMm;
+                    SpawnStartingForce(pid, bx, by, hb.OutDirX, hb.OutDirY);
+                }
             }
 
             FogOfWar.Reset(Terrain);
@@ -1646,6 +1714,9 @@ namespace LockstepKit.Playtest
                     }
                 }
                 var spawned = SpawnUnit(spawner.OwnerId, kind, sx, sy);
+#if DEBUG
+                DebugTelemetry?.RecordUnitProduced(spawner.OwnerId, kind);
+#endif
 
                 if (kind == UnitKind.Worker)
                 {
@@ -2390,6 +2461,9 @@ namespace LockstepKit.Playtest
             // 3) 유닛·건물·서브엔티티 행동
             int activeCount = _units.Count;
             for (int i = 0; i < activeCount; i++)
+                _units[i].ThrustedThisTick = false;
+
+            for (int i = 0; i < activeCount; i++)
             {
                 var u = _units[i];
                 if (u.Hp <= 0 || u.IsUnderConstruction) continue;
@@ -2516,6 +2590,15 @@ namespace LockstepKit.Playtest
                 }
             }
 
+            // 3.2) 감가속·관성 활주 (이동/추진하지 않은 고속 기계·공중 유닛의 부드러운 제동)
+            for (int i = 0; i < _units.Count; i++)
+            {
+                var u = _units[i];
+                if (u.Hp <= 0 || u.ThrustedThisTick || (u.VelXmm == 0 && u.VelYmm == 0)) continue;
+                if (u.StasisTicksLeft > 0 || u.LockdownTicksLeft > 0) { u.VelXmm = 0; u.VelYmm = 0; continue; }
+                ApplyInertiaCoast(u);
+            }
+
             // 3.5) 투사체 & 광역 마법 장판(스톰/플레이그) 업데이트
             UpdateProjectiles(tick);
             UpdateSpellZones(tick);
@@ -2543,24 +2626,21 @@ namespace LockstepKit.Playtest
                 }
             }
 
-            int aliveOwnerMask = 0;
-            int aliveOwnerCount = 0;
-            int lastAliveOwner = -1;
-            for (int i = 0; i < _units.Count; i++)
+            if (!DisableVictoryCheck)
             {
-                var u = _units[i];
-                if (u.Kind != UnitKind.Base || u.Hp <= 0) continue;
-                int bit = 1 << u.OwnerId;
-                if ((aliveOwnerMask & bit) == 0)
+                int firstAliveOwner = -1;
+                bool multipleHostileSides = false;
+                for (int i = 0; i < _units.Count; i++)
                 {
-                    aliveOwnerMask |= bit;
-                    aliveOwnerCount++;
-                    lastAliveOwner = u.OwnerId;
+                    var u = _units[i];
+                    if (u.Kind != UnitKind.Base || u.Hp <= 0) continue;
+                    if (firstAliveOwner < 0) firstAliveOwner = u.OwnerId;
+                    else if (IsEnemy(firstAliveOwner, u.OwnerId)) { multipleHostileSides = true; break; }
                 }
-            }
 
-            if (aliveOwnerCount == 1) _winnerPlayerId = lastAliveOwner;
-            else if (aliveOwnerCount == 0) _winnerPlayerId = -1;
+                if (firstAliveOwner < 0) _winnerPlayerId = -1;
+                else if (!multipleHostileSides) _winnerPlayerId = firstAliveOwner;
+            }
 
             // 6) 전장의 안개 (Fog of War) 5Hz 결정론 갱신 (128x128 2m 그리드 · 고지대 시야 규칙)
             if (tick % 4 == 0)
@@ -2590,23 +2670,124 @@ namespace LockstepKit.Playtest
             else ChaseWithPathfinding(u, targetXmm, targetYmm, tick);
         }
 
+        /// <summary>
+        /// 고속 기계 병기(벌처·전투기) 및 공중 유닛용 100% 정수 결정론 가감속·관성·회전 반경 프로파일.
+        /// (accelPct: 가속 응답%, decelPct: 제동 감쇠%, turnBlendPct: 급선회 관성 블렌드%)
+        /// </summary>
+        private static bool GetInertiaProfile(UnitKind kind, bool isFlying, out int accelPct, out int decelPct, out int turnBlendPct)
+        {
+            switch (kind)
+            {
+                case UnitKind.Vulture:
+                    accelPct = 30; decelPct = 24; turnBlendPct = 28; return true; // 고속 호버바이크 드리프트
+                case UnitKind.SiegeTank:
+                    accelPct = 22; decelPct = 34; turnBlendPct = 26; return true; // 중전차 묵직한 가속·궤도 제동
+                case UnitKind.Reaver:
+                    accelPct = 20; decelPct = 36; turnBlendPct = 24; return true; // 거대 중장갑 캐터필러 무게감
+                case UnitKind.Ultralisk:
+                    accelPct = 24; decelPct = 30; turnBlendPct = 28; return true; // 거대 괴수 돌진 관성
+                case UnitKind.Goliath:
+                    accelPct = 32; decelPct = 36; turnBlendPct = 34; return true; // 이족 보행 기계 무게감
+                case UnitKind.Wraith:
+                case UnitKind.Valkyrie:
+                case UnitKind.Corsair:
+                case UnitKind.Scout:
+                    accelPct = 28; decelPct = 22; turnBlendPct = 24; return true; // 고속 공중 전투기 회전 반경
+                case UnitKind.Interceptor:
+                    accelPct = 38; decelPct = 28; turnBlendPct = 32; return true; // 초고속 선회 드론
+                case UnitKind.Battlecruiser:
+                case UnitKind.Carrier:
+                case UnitKind.Arbiter:
+                case UnitKind.ScienceVessel:
+                    accelPct = 14; decelPct = 12; turnBlendPct = 15; return true; // 대형 함선 웅장하고 묵직한 관성
+                case UnitKind.Mutalisk:
+                case UnitKind.Queen:
+                case UnitKind.Scourge:
+                    accelPct = 34; decelPct = 26; turnBlendPct = 34; return true; // 민첩한 공중 유기체 관성
+                default:
+                    if (isFlying)
+                    {
+                        accelPct = 20; decelPct = 18; turnBlendPct = 20; return true; // 가디언·디바우러·옵저버·오버로드
+                    }
+                    accelPct = 100; decelPct = 100; turnBlendPct = 100;
+                    return false;
+            }
+        }
+
+        private void ApplyInertiaCoast(UnitState u)
+        {
+            if (!GetInertiaProfile(u.Kind, u.IsFlying, out _, out int decelPct, out _))
+            {
+                u.VelXmm = 0; u.VelYmm = 0;
+                return;
+            }
+            int keep = 100 - decelPct;
+            u.VelXmm = u.VelXmm * keep / 100;
+            u.VelYmm = u.VelYmm * keep / 100;
+            if (Math.Abs(u.VelXmm) < 14 && Math.Abs(u.VelYmm) < 14)
+            {
+                u.VelXmm = 0; u.VelYmm = 0;
+                return;
+            }
+            if (u.IsFlying)
+            {
+                u.Xmm = Clamp(u.Xmm + u.VelXmm, 2_000, MapWidthMm - 2_000);
+                u.Ymm = Clamp(u.Ymm + u.VelYmm, 2_000, MapHeightMm - 2_000);
+            }
+            else if (!TryCommitStep(u, u.Xmm + u.VelXmm, u.Ymm + u.VelYmm))
+            {
+                u.VelXmm = 0; u.VelYmm = 0;
+            }
+        }
+
         private bool MoveFlyingStep(UnitState u, int tx, int ty)
         {
             int spd = GetEffectiveSpeedPerTick(u);
             if (spd <= 0) return true;
+            u.ThrustedThisTick = true;
+
             long dx = tx - u.Xmm, dy = ty - u.Ymm;
-            TurnTowards(u, dx, dy);
             long d2 = dx * dx + dy * dy;
-            if (d2 <= (long)spd * spd)
+            int arriveR = Math.Max(spd, 650);
+            if (d2 <= (long)arriveR * arriveR)
             {
-                u.Xmm = Clamp(tx, 2_000, MapWidthMm - 2_000);
-                u.Ymm = Clamp(ty, 2_000, MapHeightMm - 2_000);
+                // 도착 시 부드러운 관성 감속(ThrustedThisTick=false로 코스팅 위임)
+                u.ThrustedThisTick = false;
                 return true;
             }
+
             int d = IntSqrt(d2);
             if (d <= 0) return true;
-            u.Xmm = Clamp(u.Xmm + (int)(dx * spd / d), 2_000, MapWidthMm - 2_000);
-            u.Ymm = Clamp(u.Ymm + (int)(dy * spd / d), 2_000, MapHeightMm - 2_000);
+
+            GetInertiaProfile(u.Kind, true, out int accelPct, out _, out int turnBlendPct);
+
+            // 도착점 근접 시 감속 (제동 거리 = 최고속도 × 3틱)
+            int brakeDist = spd * 3;
+            int desiredSpd = d < brakeDist ? Math.Max(spd / 3, spd * d / brakeDist) : spd;
+            int desVx = (int)(dx * desiredSpd / d);
+            int desVy = (int)(dy * desiredSpd / d);
+
+            // 급선회(현재 속도와 목표 방향의 내적이 작음)일수록 회전 반경이 살아나도록 turnBlendPct 적용
+            long dot = (long)u.VelXmm * desVx + (long)u.VelYmm * desVy;
+            int blend = dot < (long)spd * spd / 2 ? turnBlendPct : accelPct;
+            int nvx = u.VelXmm + (desVx - u.VelXmm) * blend / 100;
+            int nvy = u.VelYmm + (desVy - u.VelYmm) * blend / 100;
+
+            long nv2 = (long)nvx * nvx + (long)nvy * nvy;
+            if (nv2 > (long)spd * spd)
+            {
+                int nvLen = IntSqrt(nv2);
+                nvx = (int)((long)nvx * spd / nvLen);
+                nvy = (int)((long)nvy * spd / nvLen);
+            }
+
+            u.VelXmm = nvx;
+            u.VelYmm = nvy;
+            if (nv2 > 400) TurnTowards(u, nvx, nvy);
+            else TurnTowards(u, dx, dy);
+
+            u.Xmm = Clamp(u.Xmm + nvx, 2_000, MapWidthMm - 2_000);
+            u.Ymm = Clamp(u.Ymm + nvy, 2_000, MapHeightMm - 2_000);
             return false;
         }
 
@@ -2706,7 +2887,8 @@ namespace LockstepKit.Playtest
                     _recentWorkEffects.Add(new WorkEffect
                     {
                         FromXmm = u.Xmm, FromYmm = u.Ymm, ToXmm = node.Xmm, ToYmm = node.Ymm,
-                        IsBuild = false, IsRich = node.IsRich, ResourceType = node.Type, SpawnTick = tick,
+                        IsBuild = false, IsRich = node.IsRich, ResourceType = node.Type,
+                        Race = GetPlayerRace(u.OwnerId), SpawnTick = tick,
                     });
                 }
 
@@ -2803,7 +2985,8 @@ namespace LockstepKit.Playtest
                     _recentWorkEffects.Add(new WorkEffect
                     {
                         FromXmm = u.Xmm, FromYmm = u.Ymm, ToXmm = bldg.Xmm, ToYmm = bldg.Ymm,
-                        IsBuild = true, IsRich = false, ResourceType = ResourceType.TypeA, SpawnTick = tick,
+                        IsBuild = true, IsRich = false, ResourceType = ResourceType.TypeA,
+                        Race = GetPlayerRace(u.OwnerId), SpawnTick = tick,
                     });
                 }
 
@@ -3071,7 +3254,33 @@ namespace LockstepKit.Playtest
             int vx = (int)(dx * step / dist);
             int vy = (int)(dy * step / dist);
 
+            // 지상 고속 호버 기계(벌처) 가감속·관성 드리프트 적용 (충돌 시 즉시 감쇠해 벽 끼임 방지)
+            bool hasGroundInertia = GetInertiaProfile(u.Kind, false, out int gAccelPct, out _, out int gTurnPct);
+            if (hasGroundInertia)
+            {
+                u.ThrustedThisTick = true;
+                long gDot = (long)u.VelXmm * vx + (long)u.VelYmm * vy;
+                int gBlend = gDot < (long)step * step / 2 ? gTurnPct : gAccelPct;
+                int nvx = u.VelXmm + (vx - u.VelXmm) * gBlend / 100;
+                int nvy = u.VelYmm + (vy - u.VelYmm) * gBlend / 100;
+                long nv2 = (long)nvx * nvx + (long)nvy * nvy;
+                if (nv2 > (long)step * step)
+                {
+                    int nvLen = IntSqrt(nv2);
+                    nvx = (int)((long)nvx * step / nvLen);
+                    nvy = (int)((long)nvy * step / nvLen);
+                }
+                vx = nvx;
+                vy = nvy;
+                if (nv2 > 400) TurnTowards(u, vx, vy);
+            }
+
             bool moved = TryCommitStep(u, u.Xmm + vx, u.Ymm + vy);
+            if (hasGroundInertia)
+            {
+                if (moved) { u.VelXmm = vx; u.VelYmm = vy; }
+                else { u.VelXmm /= 2; u.VelYmm /= 2; }
+            }
             if (!moved)
             {
                 bool cw = ((u.Id + (tick / 50)) & 1) == 0;
@@ -3310,6 +3519,7 @@ namespace LockstepKit.Playtest
                 hash ^= unchecked((uint)(u.OwnerId * 17 + (int)u.Kind * 31) * SimulationConst.HashPrime2);
                 hash ^= unchecked((uint)u.Xmm * SimulationConst.HashPrime3);
                 hash ^= unchecked((uint)u.Ymm * SimulationConst.HashPrime1);
+                hash ^= unchecked((uint)(u.VelXmm * 13 + u.VelYmm * 29) * SimulationConst.HashPrime2);
                 hash ^= unchecked((uint)(u.Hp * 7 + u.Shield * 13 + u.Energy * 3 + u.PlagueTicksLeft * 11 + u.MatrixHp * 17 + u.IrradiateTicksLeft * 19 + u.LockdownTicksLeft * 23 + u.StasisTicksLeft * 29 + u.EnsnareTicksLeft * 31 + u.AcidSpores * 37 + u.LifeTicksLeft * 41 + u.RevealTicksLeft * 43 + u.DetectedByMask * 47) * SimulationConst.HashPrime2);
                 hash ^= unchecked((uint)(u.CooldownLeft * 5 + u.FacingDeg * 19 + (u.IsSieged ? 1 : 0) + (u.IsBurrowed ? 2 : 0) + (u.IsCloaked ? 4 : 0) + (u.IsArbiterCloaked ? 8 : 0) + u.MorphTicksLeft * 23 + u.StimTicksLeft * 29 + u.MinesLeft * 37 + u.ParentUnitId * 41) * SimulationConst.HashPrime3);
                 hash ^= unchecked((uint)(u.CarryAmount * 53 + (int)u.CarryType * 7 + (int)u.DesiredResourceType * 11 + (u.IsWaitingForResource ? 29 : 0) + u.GatherWorkTicks * 17 + u.BuildProgress * 19 + (u.IsUnderConstruction ? 1 : 0)) * SimulationConst.HashPrime3);
@@ -3340,6 +3550,8 @@ namespace LockstepKit.Playtest
         public void WriteSnapshot(SnapshotWriter w)
         {
             w.Int(nameof(ActivePlayerCount), ActivePlayerCount);
+            w.Int(nameof(SelectedMap), (int)SelectedMap);
+            for (int tp = 1; tp <= MaxPlayers; tp++) w.Int("Team", ConfiguredTeams[tp]);
             w.Int(nameof(SimAiPlayerMask), SimAiPlayerMask);
             w.Int(nameof(GatherSpeedPercent), GatherSpeedPercent);
             w.Int(nameof(ProductionSpeedPercent), ProductionSpeedPercent);
@@ -3400,7 +3612,7 @@ namespace LockstepKit.Playtest
             {
                 var u = _units[i];
                 w.Int("Id", u.Id); w.Int("Owner", u.OwnerId); w.Int("Kind", (int)u.Kind);
-                w.Int("X", u.Xmm); w.Int("Y", u.Ymm);
+                w.Int("X", u.Xmm); w.Int("Y", u.Ymm); w.Int("VX", u.VelXmm); w.Int("VY", u.VelYmm);
                 w.Int("Hp", u.Hp); w.Int("Sh", u.Shield); w.Int("ShD", u.ShieldRegenDelayTicks);
                 w.Int("En", u.Energy); w.Int("Cd", u.CooldownLeft); w.Int("Facing", u.FacingDeg);
                 w.Bool("Siege", u.IsSieged); w.Bool("Burr", u.IsBurrowed); w.Int("Mrph", u.MorphTicksLeft);
@@ -3457,6 +3669,13 @@ namespace LockstepKit.Playtest
         public void ReadSnapshot(SnapshotReader r)
         {
             ActivePlayerCount = r.Int();
+            var savedMap = (MapKind)r.Int();
+            if (savedMap != SelectedMap || Terrain.CurrentMap != savedMap)
+            {
+                SelectedMap = savedMap;
+                Terrain.BuildMap(savedMap);
+            }
+            for (int tp = 1; tp <= MaxPlayers; tp++) ConfiguredTeams[tp] = r.Int();
             SimAiPlayerMask = r.Int();
             GatherSpeedPercent = r.Int();
             ProductionSpeedPercent = r.Int();
@@ -3514,9 +3733,10 @@ namespace LockstepKit.Playtest
             {
                 int id = r.Int(), owner = r.Int();
                 var kind = (UnitKind)r.Int();
-                int x = r.Int(), y = r.Int();
+                int x = r.Int(), y = r.Int(), vx = r.Int(), vy = r.Int();
                 var u = SpawnUnit(owner, kind, x, y, underConstruction: false, ejectOverlapping: false);
                 u.Id = id;
+                u.VelXmm = vx; u.VelYmm = vy;
                 u.Hp = r.Int();
                 if (u.Hp <= 0 && IsBuilding(u.Kind)) Terrain.SetBuildingBlocked(u.Xmm, u.Ymm, u.RadiusMm, false);
                 u.Shield = r.Int(); u.ShieldRegenDelayTicks = r.Int();

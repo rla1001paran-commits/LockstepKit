@@ -408,6 +408,9 @@ namespace LockstepKit.Playtest
 
         // ── 모든 유닛 정적 스펙 테이블 (Zero-GC 인덱스 조회) ──
         private static readonly UnitSpec[] _specs = BuildSpecs();
+#if DEBUG
+        private static readonly UnitSpec[] _defaultSpecs = BuildSpecs();
+#endif
 
         private static UnitSpec[] BuildSpecs()
         {
@@ -835,6 +838,68 @@ namespace LockstepKit.Playtest
                 return ref _specs[idx];
             return ref _specs[(int)UnitKind.Marine];
         }
+
+#if DEBUG
+        internal static int SpecArrayLength => _specs.Length;
+
+        internal static ref readonly UnitSpec GetDefaultSpec(UnitKind kind)
+        {
+            int idx = (int)kind;
+            if (idx >= 0 && idx < _defaultSpecs.Length && _defaultSpecs[idx].Kind == kind)
+                return ref _defaultSpecs[idx];
+            return ref _defaultSpecs[(int)UnitKind.Marine];
+        }
+
+        internal static void ResetSpecsToDefault()
+        {
+            Array.Copy(_defaultSpecs, _specs, _defaultSpecs.Length);
+        }
+
+        internal static void SetSpecOverride(UnitKind kind, in UnitSpec spec)
+        {
+            int idx = (int)kind;
+            if (idx >= 0 && idx < _specs.Length && _defaultSpecs[idx].Kind == kind)
+                _specs[idx] = spec;
+        }
+
+        internal static int GetEffectiveSiegeDamage()
+        {
+            int cur = _specs[(int)UnitKind.SiegeTank].GroundDamage;
+            int def = _defaultSpecs[(int)UnitKind.SiegeTank].GroundDamage;
+            if (cur == def || def <= 0) return SiegeDamage;
+            return Math.Max(10, (SiegeDamage * cur + def / 2) / def);
+        }
+
+        internal static int GetEffectiveSiegeCooldownTicks()
+        {
+            int cur = _specs[(int)UnitKind.SiegeTank].GroundCooldownTicks;
+            int def = _defaultSpecs[(int)UnitKind.SiegeTank].GroundCooldownTicks;
+            if (cur == def || def <= 0) return SiegeCooldownTicks;
+            return Math.Max(10, (SiegeCooldownTicks * cur + def / 2) / def);
+        }
+
+        internal static uint ComputeSpecsFingerprint()
+        {
+            uint h = 2166136261u;
+            for (int i = 0; i < _specs.Length; i++)
+            {
+                ref readonly var s = ref _specs[i];
+                if ((int)s.Kind != i || i < 10) continue;
+                h = (h ^ (uint)s.CostA) * 16777619u;
+                h = (h ^ (uint)s.CostB) * 16777619u;
+                h = (h ^ (uint)s.TrainTicks) * 16777619u;
+                h = (h ^ (uint)s.MaxHp) * 16777619u;
+                h = (h ^ (uint)s.MaxShield) * 16777619u;
+                h = (h ^ (uint)s.Armor) * 16777619u;
+                h = (h ^ (uint)s.SpeedPerTickMm) * 16777619u;
+                h = (h ^ (uint)s.GroundDamage) * 16777619u;
+                h = (h ^ (uint)s.GroundCooldownTicks) * 16777619u;
+                h = (h ^ (uint)s.AirDamage) * 16777619u;
+                h = (h ^ (uint)s.AirCooldownTicks) * 16777619u;
+            }
+            return h;
+        }
+#endif
 
         public static bool IsSubEntity(UnitKind kind)
             => kind == UnitKind.SpiderMine || kind == UnitKind.Interceptor || kind == UnitKind.Broodling;

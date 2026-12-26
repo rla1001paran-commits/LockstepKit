@@ -1,17 +1,14 @@
-using MessagePack;
-
 namespace LockstepKit.Protocol.Messages
 {
     #region 세션 관리 메시지
 
-    [MessagePackObject]
     public struct JoinRequestMessage
     {
-        [Key(0)] public string PlayerName;
-        [Key(1)] public string Version;
-        [Key(2)] public string Password;
-        [Key(3)] public int ProtocolVersion;
-        [Key(4)] public string JoinToken;
+        public string PlayerName;
+        public string Version;
+        public string Password;
+        public int ProtocolVersion;
+        public string JoinToken;
     }
 
     public enum JoinRejectCode
@@ -23,52 +20,48 @@ namespace LockstepKit.Protocol.Messages
         AuthFailed = 4,
     }
 
-    [MessagePackObject]
     public struct JoinResponseMessage
     {
-        [Key(0)] public bool Accepted;
-        [Key(1)] public int PlayerId;
-        [Key(2)] public string RejectReason;
-        [Key(3)] public int RejectCode;
-        [Key(4)] public bool IsDedicatedServer;
+        public bool Accepted;
+        public int PlayerId;
+        public string RejectReason;
+        public int RejectCode;
+        public bool IsDedicatedServer;
     }
 
-    [MessagePackObject]
     public struct PlayerInfo
     {
-        [Key(0)] public int PlayerId;
-        [Key(1)] public string PlayerName;
-        [Key(2)] public bool IsReady;
-        [Key(3)] public bool IsHost;
-        [Key(4)] public int TeamId;
-        [Key(5)] public int Faction;
-        [Key(6)] public bool IsObserver;
-        [Key(7)] public bool IsNonPlayer;
-        [Key(8)] public int AiDifficulty;
-        [Key(9)] public int ColorIndex;
+        public int PlayerId;
+        public string PlayerName;
+        public bool IsReady;
+        public bool IsHost;
+        public int TeamId;
+        public int Faction;
+        public bool IsObserver;
+        public bool IsNonPlayer;
+        public int AiDifficulty;
+        public int ColorIndex;
         /// <summary>슬롯 그룹 자리 번호 + 1 (0 = 자리 없음).</summary>
-        [Key(10)] public int SeatSlot;
+        public int SeatSlot;
         /// <summary>시작 위치 선택 번호 + 1 (0 = 무작위).</summary>
-        [Key(11)] public int SpawnPick;
+        public int SpawnPick;
     }
 
-    [MessagePackObject]
     public struct PlayerListMessage
     {
-        [Key(0)] public PlayerInfo[] Players;
-        [Key(1)] public int GameSpeed;
-        [Key(2)] public string StageId;
+        public PlayerInfo[] Players;
+        public int GameSpeed;
+        public string StageId;
     }
 
-    [MessagePackObject]
     public struct RoomSettingsRequestMessage
     {
-        [Key(0)] public string StageId;
-        [Key(1)] public int GameSpeed;
-        [Key(2)] public int MapSlotCount;
-        [Key(3)] public int ColorCount;
-        [Key(4)] public int[] SeatControls;
-        [Key(5)] public int[] SeatTeams;
+        public string StageId;
+        public int GameSpeed;
+        public int MapSlotCount;
+        public int ColorCount;
+        public int[] SeatControls;
+        public int[] SeatTeams;
     }
 
     public enum LobbySlotEditOp
@@ -82,43 +75,38 @@ namespace LockstepKit.Protocol.Messages
         SetAISpawnPick = 6,
     }
 
-    [MessagePackObject]
     public struct LobbySlotEditRequestMessage
     {
-        [Key(0)] public int Op;
-        [Key(1)] public int TargetPlayerId;
-        [Key(2)] public int Value;
-        [Key(3)] public string Name;
+        public int Op;
+        public int TargetPlayerId;
+        public int Value;
+        public string Name;
     }
 
-    [MessagePackObject]
     public struct AISlotRequestMessage
     {
-        [Key(0)] public int Faction;
-        [Key(1)] public int TeamId;
-        [Key(2)] public int Difficulty;
-        [Key(3)] public string PlayerName;
-        [Key(4)] public int SeatSlot;
+        public int Faction;
+        public int TeamId;
+        public int Difficulty;
+        public string PlayerName;
+        public int SeatSlot;
     }
 
-    [MessagePackObject]
     public struct PlayerLeftMessage
     {
-        [Key(0)] public int PlayerId;
-        [Key(1)] public bool WasObserver;
+        public int PlayerId;
+        public bool WasObserver;
     }
 
-    [MessagePackObject]
     public struct PlayerReadyMessage
     {
-        [Key(0)] public int PlayerId;
-        [Key(1)] public bool IsReady;
+        public int PlayerId;
+        public bool IsReady;
     }
 
-    [MessagePackObject]
     public struct PlayerUpdateMessage
     {
-        [Key(0)] public PlayerInfo Player;
+        public PlayerInfo Player;
     }
 
     public enum ChatScope : byte
@@ -129,13 +117,12 @@ namespace LockstepKit.Protocol.Messages
         System = 3,
     }
 
-    [MessagePackObject]
     public struct ChatMessage
     {
-        [Key(0)] public int PlayerId;
-        [Key(1)] public string Message;
-        [Key(2)] public byte Scope;
-        [Key(3)] public int TargetPlayerId;
+        public int PlayerId;
+        public string Message;
+        public byte Scope;
+        public int TargetPlayerId;
     }
 
     #endregion
@@ -146,114 +133,140 @@ namespace LockstepKit.Protocol.Messages
     /// 게임 시작 메시지 (호스트/서버 권위).
     /// 게임별 커스텀 밸런스·규칙 설정은 <see cref="GameSettingsData"/>에 직렬화해 실어 전 클라·리플레이에 동일 적용합니다.
     /// </summary>
-    [MessagePackObject]
     public struct GameStartMessage
     {
-        [Key(0)] public uint RandomSeed;
-        [Key(1)] public int StartTick;
-        [Key(2)] public int TickRate;
-        [Key(3)] public int InputDelay;
-        [Key(4)] public string MapName;
-        [Key(5)] public int SpeedMultiplier;
+        public uint RandomSeed;
+        public int StartTick;
+        public int TickRate;
+        public int InputDelay;
+        public string MapName;
+        public int SpeedMultiplier;
         /// <summary>게임별 호스트 권위 설정 직렬화 바이트 (선택 — 게임 측에서 정의).</summary>
-        [Key(6)] public byte[] GameSettingsData;
+        public byte[] GameSettingsData;
 
         // ── 참가자 명부 (호스트 권위 — 관전자 제외, PlayerId 오름차순 병렬 배열) ──
-        [Key(10)] public int[] RosterPlayerIds;
-        [Key(11)] public int[] RosterFactions;
-        [Key(12)] public int[] RosterIsAI;
-        [Key(13)] public int[] RosterAiDifficulty;
-        [Key(14)] public int[] RosterTeamIds;
-        [Key(15)] public int[] RosterSlotIndex;
-        [Key(16)] public int[] RosterColorIndices;
-        [Key(17)] public int[] RosterSeatIndex;
+        public int[] RosterPlayerIds;
+        public int[] RosterFactions;
+        public int[] RosterIsAI;
+        public int[] RosterAiDifficulty;
+        public int[] RosterTeamIds;
+        public int[] RosterSlotIndex;
+        public int[] RosterColorIndices;
+        public int[] RosterSeatIndex;
     }
 
-    [MessagePackObject]
     public struct StartGameRequestMessage
     {
-        [Key(0)] public GameStartMessage Start;
+        public GameStartMessage Start;
     }
 
-    [MessagePackObject]
     public struct SceneReadyMessage
     {
-        [Key(0)] public int PlayerId;
+        public int PlayerId;
     }
 
-    [MessagePackObject]
     public struct GameSettingsMessage
     {
-        [Key(0)] public string MapName;
-        [Key(1)] public int MaxPlayers;
-        [Key(2)] public int GameSpeed;
+        public string MapName;
+        public int MaxPlayers;
+        public int GameSpeed;
     }
 
     #endregion
 
     #region Lockstep 동기화 메시지
 
-    [MessagePackObject]
     public struct TickInputMessage
     {
-        [Key(0)] public int Tick;
-        [Key(1)] public int PlayerId;
-        [Key(2)] public byte[] CommandData;
+        public int Tick;
+        public int PlayerId;
+        public byte[] CommandData;
     }
 
-    [MessagePackObject]
     public struct TickInputAckMessage
     {
-        [Key(0)] public int Tick;
-        [Key(1)] public int PlayerId;
+        public int Tick;
+        public int PlayerId;
     }
 
-    [MessagePackObject]
     public struct TickSyncMessage
     {
-        [Key(0)] public int CurrentTick;
-        [Key(1)] public long ServerTime;
+        public int CurrentTick;
+        public long ServerTime;
     }
 
-    [MessagePackObject]
     public struct StateHashMessage
     {
-        [Key(0)] public int Tick;
-        [Key(1)] public int PlayerId;
-        [Key(2)] public uint Hash;
+        public int Tick;
+        public int PlayerId;
+        public uint Hash;
     }
 
-    [MessagePackObject]
     public struct DesyncDetectedMessage
     {
-        [Key(0)] public int Tick;
-        [Key(1)] public int[] MismatchedPlayers;
+        public int Tick;
+        public int[] MismatchedPlayers;
     }
 
-    [MessagePackObject]
     public struct DesyncStateReportMessage
     {
-        [Key(0)] public int Tick;
-        [Key(1)] public int PlayerId;
-        [Key(2)] public uint FinalHash;
-        [Key(3)] public string DetailedState;
+        public int Tick;
+        public int PlayerId;
+        public uint FinalHash;
+        public string DetailedState;
     }
 
     #endregion
 
     #region 핑/퐁 메시지
 
-    [MessagePackObject]
     public struct PingMessage
     {
-        [Key(0)] public long Timestamp;
+        public long Timestamp;
     }
 
-    [MessagePackObject]
     public struct PongMessage
     {
-        [Key(0)] public long OriginalTimestamp;
-        [Key(1)] public long ServerTimestamp;
+        public long OriginalTimestamp;
+        public long ServerTimestamp;
+    }
+
+    #endregion
+
+    #region 스냅샷 동기화 (재접속 · 중도 관전 · 단계적 Desync 복구)
+
+    public enum SnapshotRequestReason : byte
+    {
+        Reconnect = 0,
+        LateJoinObserver = 1,
+        DesyncRecovery = 2,
+    }
+
+    public struct SnapshotRequestMessage
+    {
+        public int TargetPlayerId;
+        public byte Reason;
+        public int RequestedTick;
+    }
+
+    public struct SnapshotChunkMessage
+    {
+        public int TransferId;
+        public int TargetPlayerId;
+        public int SnapshotTick;
+        public int ChunkIndex;
+        public int TotalChunks;
+        public int TotalBytes;
+        public bool IsCompressed;
+        public byte[] Data;
+    }
+
+    public struct SnapshotAckMessage
+    {
+        public int TransferId;
+        public int TargetPlayerId;
+        public int RestoredTick;
+        public bool Success;
     }
 
     #endregion

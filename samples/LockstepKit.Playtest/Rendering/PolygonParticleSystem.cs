@@ -47,6 +47,7 @@ namespace LockstepKit.Playtest.Rendering
             public RaceKind Race;
             public bool IsFlying;
             public bool HadShield;
+            public bool WasUnderConstruction;
             public int Xmm;
             public int Ymm;
         }
@@ -84,6 +85,34 @@ namespace LockstepKit.Playtest.Rendering
         private readonly Dictionary<int, TrackedUnit> _prevUnits = new Dictionary<int, TrackedUnit>(256);
         private readonly HashSet<int> _aliveScratch = new HashSet<int>();
         private readonly List<int> _deadScratch = new List<int>(16);
+
+        public struct PendingShockwave
+        {
+            public float Wx, Wy, Wz;
+            public float MaxUvRadius, Strength, Duration;
+        }
+        private readonly PendingShockwave[] _pendingWaves = new PendingShockwave[6];
+        private int _pendingWaveCount;
+
+        public int ConsumeShockwaves(PendingShockwave[] dest)
+        {
+            int n = Math.Min(_pendingWaveCount, dest.Length);
+            for (int i = 0; i < n; i++) dest[i] = _pendingWaves[i];
+            _pendingWaveCount = 0;
+            return n;
+        }
+
+        private void EmitShockwave(float wx, float wy, float wz, float maxUvRadius, float strength, float duration)
+        {
+            if (_pendingWaveCount >= _pendingWaves.Length) return;
+            _pendingWaves[_pendingWaveCount++] = new PendingShockwave
+            {
+                Wx = wx, Wy = wy, Wz = wz,
+                MaxUvRadius = maxUvRadius,
+                Strength = strength,
+                Duration = duration,
+            };
+        }
 
         public bool ConsumeJuice(out float shake, out float flash)
         {
@@ -203,15 +232,18 @@ namespace LockstepKit.Playtest.Rendering
                         float rad = fx.RadiusMm > 0 ? Math.Max(1.6f, fx.RadiusMm / 1000f) : 2.4f;
                         if (rad >= 9.0f)
                         {
-                            // 핵 미사일 대폭발: 버섯구름 + 이중 충격파 + 분화구, 화면 내부(약간 여유 1.12)일 때만 쉐이크/섬광!
+                            // 핵 미사일 대폭발: 버섯구름 + 이중 충격파 + 분화구 + 초대형 공간 왜곡!
                             SpawnNuclearExplosion(tx, groundY, tz, rad);
                             AddScorch(tx, groundY, tz, fx.ToXmm, fx.ToYmm, Math.Min(9.5f, rad * 0.85f), 42f, 1.0f);
+                            EmitShockwave(tx, groundY + 1.0f, tz, 0.62f, 0.048f, 0.85f);
                             if (IsPointInCameraView(tx, groundY + 1.0f, tz, marginNdc: 1.12f, out float centerWeight))
                                 TriggerJuice(1.35f * centerWeight, 0.55f * centerWeight, bypassCooldown: true);
                         }
                         else
                         {
                             SpawnExplosion(tx, ty, tz, rad, big: rad >= 3.2f);
+                            if (rad >= 2.6f)
+                                EmitShockwave(tx, ty, tz, Math.Min(0.32f, 0.14f + rad * 0.032f), rad >= 4.2f ? 0.028f : 0.020f, rad >= 4.2f ? 0.46f : 0.34f);
                             if (!fx.ToAir)
                                 AddScorch(tx, groundY, tz, fx.ToXmm, fx.ToYmm, Math.Max(1.6f, rad * 0.72f), 22f, rad >= 4.0f ? 0.85f : 0.58f);
                             // 카메라 화면 안에 실제로 보이는 폭발에만 절제된 쉐이크! (일반 포격은 섬광 없음 + 쿨다운 적용)
@@ -864,23 +896,146 @@ namespace LockstepKit.Playtest.Rendering
                 if (cdx * cdx + cdz * cdz > maxDist2) continue;
 
                 float ty = (terrain != null ? terrain.GetVisualHeightM(tx, tz) : 0f) + (w.IsBuild ? 1.25f : 0.95f);
-                RandomDir3D(out float dx, out float dy, out float dz);
-                float spd = 2.4f + NextFloat() * 2.4f;
-                Emit(new Particle
+                if (w.IsBuild)
                 {
-                    Shape = w.IsBuild ? PolyShape.Spark : PolyShape.Diamond,
-                    X = tx, Y = ty, Z = tz,
-                    Vx = dx * spd, Vy = Math.Abs(dy) * spd + 1.8f, Vz = dz * spd,
-                    Gravity = 11.0f, Drag = 1.5f,
-                    Size = 0.22f, EndSize = 0.05f,
-                    Life = 0.22f + NextFloat() * 0.12f,
-                    RotDeg = NextFloat() * 360f, RotSpeed = 320f,
-                    R = w.IsBuild ? 1.0f : (w.ResourceType == ResourceType.TypeB ? 0.24f : (w.IsRich ? 1.0f : 0.32f)),
-                    G = w.IsBuild ? 0.80f : (w.ResourceType == ResourceType.TypeB ? 0.98f : (w.IsRich ? 0.88f : 0.92f)),
-                    B = w.IsBuild ? 0.22f : (w.ResourceType == ResourceType.TypeB ? 0.48f : (w.IsRich ? 0.24f : 1.0f)),
-                    A = 0.92f,
-                    EndR = 1f, EndG = 1f, EndB = 1f,
-                });
+                    if (w.Race == RaceKind.Protoss)
+                    {
+                        // 프로토스 소환: 위로 떠오르는 시안 에너지 결정 + 육각 워프 파동
+                        RandomDir3D(out float dx, out float dy, out float dz);
+                        Emit(new Particle
+                        {
+                            Shape = PolyShape.Diamond,
+                            X = tx + dx * 0.9f, Y = ty - 0.5f, Z = tz + dz * 0.9f,
+                            Vx = dx * 0.6f, Vy = 2.6f + NextFloat() * 1.8f, Vz = dz * 0.6f,
+                            Gravity = -1.2f, Drag = 1.2f,
+                            Size = 0.26f, EndSize = 0.06f,
+                            Life = 0.36f + NextFloat() * 0.16f,
+                            RotDeg = NextFloat() * 360f, RotSpeed = 260f,
+                            R = 0.32f, G = 0.96f, B = 1.0f, A = 0.94f,
+                            EndR = 0.96f, EndG = 0.92f, EndB = 0.45f,
+                        });
+                        if ((NextFloat()) < 0.25f)
+                        {
+                            Emit(new Particle
+                            {
+                                Shape = PolyShape.HexRing,
+                                X = tx, Y = ty + 0.1f, Z = tz,
+                                Vx = 0f, Vy = 1.8f, Vz = 0f,
+                                Gravity = 0f, Drag = 0.8f,
+                                Size = 0.8f, EndSize = 2.2f,
+                                Life = 0.34f,
+                                R = 0.30f, G = 0.95f, B = 1.0f, A = 0.72f,
+                                EndR = 0.18f, EndG = 0.62f, EndB = 1.0f,
+                            });
+                        }
+                    }
+                    else if (w.Race == RaceKind.Zerg)
+                    {
+                        // 저그 변태: 튀어오르는 보라-연두 생체 점액 방울 & 포자
+                        RandomDir3D(out float dx, out float dy, out float dz);
+                        float spd = 1.6f + NextFloat() * 1.8f;
+                        bool green = NextFloat() < 0.35f;
+                        Emit(new Particle
+                        {
+                            Shape = green ? PolyShape.Cube : PolyShape.Tetra,
+                            X = tx + dx * 0.7f, Y = ty - 0.2f, Z = tz + dz * 0.7f,
+                            Vx = dx * spd, Vy = Math.Abs(dy) * spd + 1.6f, Vz = dz * spd,
+                            Gravity = 9.5f, Drag = 1.4f,
+                            Size = 0.25f, EndSize = 0.08f,
+                            Life = 0.32f + NextFloat() * 0.16f,
+                            RotDeg = NextFloat() * 360f, RotSpeed = 240f,
+                            R = green ? 0.52f : 0.78f, G = green ? 0.96f : 0.24f, B = green ? 0.24f : 0.68f, A = 0.90f,
+                            EndR = 0.36f, EndG = 0.14f, EndB = 0.32f,
+                        });
+                    }
+                    else
+                    {
+                        // 테란 건설: 사방으로 튀는 뜨거운 주황-백열 용접 불꽃
+                        for (int sp = 0; sp < 2; sp++)
+                        {
+                            RandomDir3D(out float dx, out float dy, out float dz);
+                            float spd = 2.6f + NextFloat() * 2.8f;
+                            Emit(new Particle
+                            {
+                                Shape = PolyShape.Spark,
+                                X = tx, Y = ty, Z = tz,
+                                Vx = dx * spd, Vy = Math.Abs(dy) * spd + 2.0f, Vz = dz * spd,
+                                Gravity = 12.5f, Drag = 1.3f,
+                                Size = 0.24f, EndSize = 0.05f,
+                                Life = 0.22f + NextFloat() * 0.14f,
+                                RotDeg = NextFloat() * 360f, RotSpeed = 360f,
+                                R = 1.0f, G = 0.78f, B = 0.20f, A = 0.96f,
+                                EndR = 1.0f, EndG = 0.98f, EndB = 0.80f,
+                                Bounce = true,
+                            });
+                        }
+                    }
+                    continue;
+                }
+
+                // 진영별 채집 파티클 차별화: 테란(용접 스파크+광물파편) · 프로토스(부유 시안 워프결정+소형 육각링) · 저그(연두/보라 산성방울)
+                RandomDir3D(out float rdx, out float rdy, out float rdz);
+                float rspd = 2.2f + NextFloat() * 2.2f;
+                if (w.Race == RaceKind.Protoss)
+                {
+                    Emit(new Particle
+                    {
+                        Shape = PolyShape.Diamond,
+                        X = tx, Y = ty, Z = tz,
+                        Vx = rdx * 0.9f, Vy = 2.0f + NextFloat() * 1.4f, Vz = rdz * 0.9f,
+                        Gravity = -0.8f, Drag = 1.4f,
+                        Size = 0.22f, EndSize = 0.05f,
+                        Life = 0.30f + NextFloat() * 0.14f,
+                        RotDeg = NextFloat() * 360f, RotSpeed = 280f,
+                        R = 0.34f, G = 0.96f, B = 1.0f, A = 0.94f,
+                        EndR = 0.98f, EndG = 0.90f, EndB = 0.42f,
+                    });
+                    if (NextFloat() < 0.22f)
+                    {
+                        Emit(new Particle
+                        {
+                            Shape = PolyShape.HexRing,
+                            X = tx, Y = ty, Z = tz,
+                            Gravity = 0f, Drag = 0.9f,
+                            Size = 0.42f, EndSize = 1.05f,
+                            Life = 0.26f,
+                            R = 0.32f, G = 0.95f, B = 1.0f, A = 0.65f,
+                            EndR = 0.20f, EndG = 0.65f, EndB = 1.0f,
+                        });
+                    }
+                }
+                else if (w.Race == RaceKind.Zerg)
+                {
+                    bool acid = NextFloat() < 0.55f;
+                    Emit(new Particle
+                    {
+                        Shape = PolyShape.Tetra,
+                        X = tx, Y = ty, Z = tz,
+                        Vx = rdx * rspd * 0.85f, Vy = Math.Abs(rdy) * rspd + 1.5f, Vz = rdz * rspd * 0.85f,
+                        Gravity = 10.0f, Drag = 1.4f,
+                        Size = 0.22f, EndSize = 0.06f,
+                        Life = 0.26f + NextFloat() * 0.14f,
+                        RotDeg = NextFloat() * 360f, RotSpeed = 260f,
+                        R = acid ? 0.52f : 0.78f, G = acid ? 0.98f : 0.26f, B = acid ? 0.24f : 0.70f, A = 0.92f,
+                        EndR = 0.34f, EndG = 0.16f, EndB = 0.32f,
+                    });
+                }
+                else
+                {
+                    // 테란 SCV: 뜨거운 주황 절단 불꽃 스파크
+                    Emit(new Particle
+                    {
+                        Shape = PolyShape.Spark,
+                        X = tx, Y = ty, Z = tz,
+                        Vx = rdx * rspd, Vy = Math.Abs(rdy) * rspd + 1.8f, Vz = rdz * rspd,
+                        Gravity = 12.0f, Drag = 1.4f,
+                        Size = 0.22f, EndSize = 0.05f,
+                        Life = 0.20f + NextFloat() * 0.12f,
+                        RotDeg = NextFloat() * 360f, RotSpeed = 340f,
+                        R = 1.0f, G = 0.76f, B = 0.20f, A = 0.96f,
+                        EndR = 1.0f, EndG = 0.96f, EndB = 0.75f,
+                    });
+                }
             }
         }
 
@@ -921,6 +1076,93 @@ namespace LockstepKit.Playtest.Rendering
             }
         }
 
+        private void SpawnConstructionCompleteBurst(RaceKind race, float x, float y, float z, float radius)
+        {
+            if (race == RaceKind.Protoss)
+            {
+                // 프로토스 소환 완료: 시안-황금 워프 플래시 링 + 상승 에너지 결정
+                Emit(new Particle
+                {
+                    Shape = PolyShape.HexRing,
+                    X = x, Y = y, Z = z,
+                    Gravity = 0f, Drag = 0.6f,
+                    Size = radius * 0.9f, EndSize = radius * 2.5f,
+                    Life = 0.45f,
+                    R = 0.42f, G = 0.98f, B = 1.0f, A = 0.95f,
+                    EndR = 0.98f, EndG = 0.88f, EndB = 0.38f,
+                });
+                for (int i = 0; i < 10; i++)
+                {
+                    RandomDir3D(out float dx, out float dy, out float dz);
+                    Emit(new Particle
+                    {
+                        Shape = PolyShape.Diamond,
+                        X = x + dx * radius * 0.6f, Y = y - 0.4f, Z = z + dz * radius * 0.6f,
+                        Vx = dx * 2.4f, Vy = 3.2f + NextFloat() * 2.6f, Vz = dz * 2.4f,
+                        Gravity = -1.0f, Drag = 1.4f,
+                        Size = 0.34f, EndSize = 0.06f,
+                        Life = 0.45f + NextFloat() * 0.2f,
+                        RotDeg = NextFloat() * 360f, RotSpeed = 300f,
+                        R = 0.36f, G = 0.96f, B = 1.0f, A = 0.96f,
+                        EndR = 1.0f, EndG = 0.92f, EndB = 0.45f,
+                    });
+                }
+            }
+            else if (race == RaceKind.Zerg)
+            {
+                // 저그 변태 부화 완료: 고치 파열 체액 + 유기체 충격 링
+                Emit(new Particle
+                {
+                    Shape = PolyShape.ShockRing,
+                    X = x, Y = y - 0.6f, Z = z,
+                    Gravity = 0f, Drag = 0.8f,
+                    Size = radius * 0.8f, EndSize = radius * 2.2f,
+                    Life = 0.40f,
+                    R = 0.86f, G = 0.28f, B = 0.72f, A = 0.88f,
+                    EndR = 0.45f, EndG = 0.95f, EndB = 0.28f,
+                });
+                for (int i = 0; i < 12; i++)
+                {
+                    RandomDir3D(out float dx, out float dy, out float dz);
+                    float spd = 2.8f + NextFloat() * 3.0f;
+                    bool green = (i % 3) == 0;
+                    Emit(new Particle
+                    {
+                        Shape = PolyShape.Tetra,
+                        X = x + dx * radius * 0.4f, Y = y, Z = z + dz * radius * 0.4f,
+                        Vx = dx * spd, Vy = Math.Abs(dy) * spd + 2.4f, Vz = dz * spd,
+                        Gravity = 11.5f, Drag = 1.2f,
+                        Size = 0.36f, EndSize = 0.12f,
+                        Life = 0.45f + NextFloat() * 0.22f,
+                        RotDeg = NextFloat() * 360f, RotSpeed = 320f,
+                        R = green ? 0.50f : 0.80f, G = green ? 0.96f : 0.24f, B = green ? 0.26f : 0.66f, A = 0.94f,
+                        EndR = 0.38f, EndG = 0.14f, EndB = 0.30f,
+                        Bounce = true,
+                    });
+                }
+            }
+            else
+            {
+                // 테란 완공: 스팀 배출 + 완공 불꽃
+                for (int i = 0; i < 8; i++)
+                {
+                    RandomDir3D(out float dx, out float dy, out float dz);
+                    Emit(new Particle
+                    {
+                        Shape = i < 4 ? PolyShape.Spark : PolyShape.Cube,
+                        X = x + dx * radius * 0.6f, Y = y, Z = z + dz * radius * 0.6f,
+                        Vx = dx * 2.6f, Vy = 2.2f + NextFloat() * 2.0f, Vz = dz * 2.6f,
+                        Gravity = i < 4 ? 10.0f : -0.8f, Drag = 1.6f,
+                        Size = i < 4 ? 0.26f : 0.42f, EndSize = i < 4 ? 0.06f : 0.72f,
+                        Life = 0.38f + NextFloat() * 0.18f,
+                        RotDeg = NextFloat() * 360f, RotSpeed = 240f,
+                        R = i < 4 ? 1.0f : 0.82f, G = i < 4 ? 0.80f : 0.85f, B = i < 4 ? 0.24f : 0.88f, A = i < 4 ? 0.95f : 0.58f,
+                        EndR = 0.92f, EndG = 0.94f, EndB = 0.96f,
+                    });
+                }
+            }
+        }
+
         private void SpawnFromUnitDeaths(PlaytestRtsSystem rts, TerrainMap terrain, float camX, float camZ, float maxDist2, bool fogActive, int viewerId)
         {
             _aliveScratch.Clear();
@@ -929,12 +1171,27 @@ namespace LockstepKit.Playtest.Rendering
                 var u = rts.Units[i];
                 if (u.Hp <= 0) continue;
                 _aliveScratch.Add(u.Id);
+                var race = rts.GetPlayerRace(u.OwnerId);
+                if (_lastTick >= 0 && _prevUnits.TryGetValue(u.Id, out var prev) && prev.WasUnderConstruction && !u.IsUnderConstruction && PlaytestRtsSystem.IsBuilding(u.Kind))
+                {
+                    if (!fogActive || rts.FogOfWar.IsVisibleAtMm(viewerId, u.Xmm, u.Ymm))
+                    {
+                        float bx = u.Xmm / 1000f, bz = u.Ymm / 1000f;
+                        float cdx = bx - camX, cdz = bz - camZ;
+                        if (cdx * cdx + cdz * cdz <= maxDist2)
+                        {
+                            float gy = terrain != null ? terrain.GetVisualHeightM(bx, bz) : 0f;
+                            SpawnConstructionCompleteBurst(race, bx, gy + 1.1f, bz, u.RadiusMm / 1000f);
+                        }
+                    }
+                }
                 _prevUnits[u.Id] = new TrackedUnit
                 {
                     Kind = u.Kind,
-                    Race = rts.GetPlayerRace(u.OwnerId),
+                    Race = race,
                     IsFlying = u.IsFlying,
                     HadShield = u.MaxShield > 0,
+                    WasUnderConstruction = u.IsUnderConstruction,
                     Xmm = u.Xmm,
                     Ymm = u.Ymm,
                 };
@@ -977,6 +1234,7 @@ namespace LockstepKit.Playtest.Rendering
                         SpawnExplosion(x, y + 0.5f, z, 4.5f, big: true);
                         AddScorch(x, gy, z, info.Xmm, info.Ymm, info.Kind == UnitKind.Base ? 5.2f : 3.6f, 30f, 0.88f);
                     }
+                    EmitShockwave(x, y + 0.5f, z, info.Kind == UnitKind.Base ? 0.46f : 0.30f, info.Kind == UnitKind.Base ? 0.036f : 0.025f, info.Kind == UnitKind.Base ? 0.66f : 0.48f);
                     if (IsPointInCameraView(x, y, z, marginNdc: 0.94f, out float centerWeight))
                         TriggerJuice((info.Kind == UnitKind.Base ? 0.55f : 0.30f) * centerWeight,
                                      (info.Kind == UnitKind.Base ? 0.12f : 0f) * centerWeight,
@@ -1003,6 +1261,8 @@ namespace LockstepKit.Playtest.Rendering
                         if (!info.IsFlying)
                             AddScorch(x, gy, z, info.Xmm, info.Ymm, bigMech ? 2.4f : 1.5f, 18f, 0.62f);
                     }
+                    if (bigMech)
+                        EmitShockwave(x, y, z, 0.28f, 0.024f, 0.44f);
                 }
                 else if (info.Race == RaceKind.Protoss)
                 {

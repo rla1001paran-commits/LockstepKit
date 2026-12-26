@@ -12,6 +12,11 @@ namespace LockstepKit.Playtest
         {
             KitLog.SuppressDefaultConsole = true;
 
+#if DEBUG
+            if (args != null && (Array.IndexOf(args, "--sim-balance") >= 0 || Array.IndexOf(args, "--auto-balance") >= 0))
+                return Balancing.BalanceCliRunner.Run(args);
+#endif
+
             if (args != null && Array.IndexOf(args, "--selftest") >= 0)
                 return RunSelfTest();
 
@@ -20,6 +25,9 @@ namespace LockstepKit.Playtest
 
             if (args != null && Array.IndexOf(args, "--late-diag") >= 0)
                 return RunLateGameDiagnostic();
+
+            if (args != null && Array.IndexOf(args, "--replay-strip-bench") >= 0)
+                return RunReplayStripBenchmark();
 
             int benchIdx = args != null ? Array.IndexOf(args, "--aivsai-bench") : -1;
             if (benchIdx >= 0)
@@ -57,9 +65,22 @@ namespace LockstepKit.Playtest
                     else if (args[i] == "--players" && i + 1 < args.Length && int.TryParse(args[++i], out int pl) && pl >= 2) opt.ExpectedPlayers = pl;
                     else if (args[i] == "--headless-net") opt.HeadlessNet = true;
                     else if (args[i] == "--capture" && i + 1 < args.Length) opt.CaptureDir = args[++i];
+#if DEBUG
+                    else if (args[i] == "--balance-patch" && i + 1 < args.Length)
+                        Balancing.BalancePatch.LoadAndApplyFromFile(args[++i]);
+#endif
+                    else if (args[i] == "--record-frontend" && i + 1 < args.Length) opt.RecordFrontendDir = args[++i];
+                    else if (args[i] == "--record-title" && i + 1 < args.Length) opt.RecordTitleDir = args[++i];
                     else if (args[i] == "--record-battle" && i + 1 < args.Length)
                     {
                         opt.RecordBattleDir = args[++i];
+                        opt.StartAiVsAi = true;
+                        opt.InitialSpeed = 8;
+                    }
+                    else if (args[i] == "--record-march" && i + 1 < args.Length)
+                    {
+                        opt.RecordBattleDir = args[++i];
+                        opt.RecordMarchFocus = true;
                         opt.StartAiVsAi = true;
                         opt.InitialSpeed = 8;
                     }
@@ -84,7 +105,7 @@ namespace LockstepKit.Playtest
                 double lastSec = 0;
                 int finishGraceFrames = 0;
 
-                while (sw.Elapsed.TotalSeconds < 60.0)
+                while (sw.Elapsed.TotalSeconds < 120.0)
                 {
                     double now = sw.Elapsed.TotalSeconds;
                     float dt = (float)Math.Min(0.05, Math.Max(0.001, now - lastSec));
@@ -100,8 +121,33 @@ namespace LockstepKit.Playtest
                     System.Threading.Thread.Sleep(5);
                 }
 
-                Console.WriteLine($"[{opt.PlayerName}] 종료: tick={session.LastExecutedTick} winner=P{session.ActiveSystem.WinnerPlayerId} hash=0x{session.LocalHash:X8} checks={session.VerifiedHashChecks} desync={session.DesyncCount} serverDesync={session.ServerReportedDesync}");
-                return (session.GameStarted && session.DesyncCount == 0 && !session.ServerReportedDesync && session.LastExecutedTick > 50) ? 0 : 1;
+                int liveTick = session.LastExecutedTick;
+                int liveWinner = session.ActiveSystem.WinnerPlayerId;
+                uint liveHash = session.LocalHash;
+                int liveChecks = session.VerifiedHashChecks;
+                int liveDesync = session.DesyncCount;
+                bool srvDesync = session.ServerReportedDesync;
+                Console.WriteLine($"[{opt.PlayerName}] LIVE: tick={liveTick} winner=P{liveWinner} hash=0x{liveHash:X8} checks={liveChecks} desync={liveDesync} serverDesync={srvDesync}");
+
+                bool liveOk = session.GameStarted && liveDesync == 0 && !srvDesync && liveTick > 50;
+                bool repOk = false;
+                int repTick = 0, repFinal = 0, repWinner = 0, repMatches = 0, repMismatches = 0;
+                uint repHash = 0;
+                if (liveOk && session.StartReplayFromCurrentMatch())
+                {
+                    session.SpeedMultiplier = 32;
+                    repFinal = session.ReplayFinalTick;
+                    for (int guard = 0; guard < 10000 && session.CurrentTick < repFinal; guard++)
+                        session.Update(0.05f);
+                    repTick = session.CurrentTick;
+                    repWinner = session.ActiveSystem.WinnerPlayerId;
+                    repHash = session.ReplayHash;
+                    repMatches = session.ReplayHashMatches;
+                    repMismatches = session.ReplayHashMismatches;
+                    repOk = repTick >= repFinal && repMismatches == 0 && repMatches > 0 && repHash == liveHash && repWinner == liveWinner;
+                }
+                Console.WriteLine($"[{opt.PlayerName}] REPLAY: ok={repOk} tick={repTick}/{repFinal} winner=P{repWinner} hash=0x{repHash:X8} hashEq={(repHash == liveHash)} matches={repMatches} mismatches={repMismatches}");
+                return (liveOk && repOk) ? 0 : 1;
             }
         }
 
@@ -227,6 +273,203 @@ namespace LockstepKit.Playtest
             Console.WriteLine("----------------------------------------------------------------------");
             Console.WriteLine($"합계: {matchCount}판 완료 (P1 {p1Wins}승 / P2 {p2Wins}승 / 무 {draws}) | 총 검증 틱: {totalTicksAll} | 총 Desync: {totalDesyncsAll} | 리플레이 불일치: {totalReplayMismatches} (일치 {totalReplayMatches})");
             return (totalDesyncsAll == 0 && totalReplayMismatches == 0) ? 0 : 1;
+        }
+
+        private static int RunReplayStripBenchmark()
+        {
+            Console.OutputEncoding = System.Text.Encoding.UTF8;
+            Console.WriteLine("=====================================================================================================");
+            Console.WriteLine(" PlaytestRtsSystem (256x256 The Hunters 풀 RTS) 리플레이 꼬리 제거 · 재생성 · 구간이동 실측 벤치마크");
+            Console.WriteLine("=====================================================================================================");
+
+            string tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "playtest_replay_bench_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            System.IO.Directory.CreateDirectory(tempDir);
+
+            try
+            {
+                // 실제 AI vs AI 풀 RTS 매치를 3000틱(2.5분), 6000틱(5분) 목표로 실행 (승패 종료 시 그 시점까지)
+                int[] targetTicksList = new[] { 3000, 6000 };
+                const int intervalTicks = 600; // 30초 간격 스냅샷
+                int totalDesyncs = 0;
+
+                Console.WriteLine($"{"매치",-16} | {"실제틱(시간)",13} | {"유닛수",6} | {"원본(KB)",9} | {"제거후(KB)",10} | {"절감률",7} | {"본문로드",8} | {"시뮬재생성",10} | {"압축",6} | {"총재생성",9} | {"SeekDesync",10}");
+                Console.WriteLine(new string('-', 122));
+
+                for (int idx = 0; idx < targetTicksList.Length; idx++)
+                {
+                    int targetTicks = targetTicksList[idx];
+                    using (var session = new PlaytestSession())
+                    {
+                        session.P1AiEnabled = true;
+                        session.P2AiEnabled = true;
+
+                        for (int step = 0; step < targetTicks; step++)
+                        {
+                            session.Update(0.05f);
+                            if (session.ActiveSystem.WinnerPlayerId != 0 && session.VerifiedTicks >= session.CurrentTick)
+                                break;
+                        }
+
+                        int actualTicks = session.VerifiedTicks;
+                        int unitCount = session.ActiveSystem.Units.Count;
+                        uint expectedFinalHash = session.P1Hash;
+
+                        byte[] bodyBytes = session.ExportCurrentReplayBytes();
+                        if (bodyBytes == null || bodyBytes.Length == 0)
+                        {
+                            Console.WriteLine($"[FAIL] Match #{idx + 1}: ExportCurrentReplayBytes empty");
+                            return 1;
+                        }
+
+                        string fullPath = System.IO.Path.Combine(tempDir, $"hunters_{idx}_full.lkrep");
+                        string strippedPath = System.IO.Path.Combine(tempDir, $"hunters_{idx}_stripped.lkrep");
+                        System.IO.File.WriteAllBytes(fullPath, bodyBytes);
+
+                        // 실제 PlaytestRtsSystem으로 원본 꼬리 생성
+                        LockstepKit.Simulation.SimulationWorld wOrig = null;
+                        PlaytestRtsSystem sysOrig = null;
+                        LockstepKit.Simulation.Commands.CommandExecutorCore execOrig = null;
+                        var pids = new System.Collections.Generic.List<int>(8);
+
+                        var origWithTail = LockstepKit.Replay.ReplaySnapshotFile.RebuildForReplay(
+                            fullPath,
+                            intervalTicks,
+                            initWorld: data =>
+                            {
+                                wOrig = new LockstepKit.Simulation.SimulationWorld();
+                                sysOrig = new PlaytestRtsSystem(wOrig.Random);
+                                PlaytestSession.ApplyStartConfigToSystem(sysOrig, data.Start);
+                                wOrig.RegisterSystem(sysOrig);
+                                wOrig.Reset(data.Start.RandomSeed);
+                                execOrig = new LockstepKit.Simulation.Commands.CommandExecutorCore();
+                                PlaytestSession.RegisterHandlers(execOrig, sysOrig);
+                            },
+                            stepTick: (t, player) =>
+                            {
+                                var inputs = player.GetHumanInputsForTick(t);
+                                pids.Clear();
+                                foreach (int pid in inputs.Keys) pids.Add(pid);
+                                pids.Sort();
+                                for (int i = 0; i < pids.Count; i++)
+                                    execOrig.ExecuteCommands(t, pids[i], inputs[pids[i]]);
+                                wOrig.UpdateTick(t);
+                            },
+                            writeSnapshot: sw => wOrig.WriteSnapshot(sw),
+                            appendToReplay: true);
+
+                        if (!origWithTail.Ok)
+                        {
+                            Console.WriteLine($"[FAIL] Match #{idx + 1} orig tail build failed: {origWithTail.Error}");
+                            return 1;
+                        }
+
+                        long fullBytes = new System.IO.FileInfo(fullPath).Length;
+                        long saved = LockstepKit.Replay.ReplaySnapshotFile.StripSnapshotBlockToFile(fullPath, strippedPath);
+                        long strippedBytes = new System.IO.FileInfo(strippedPath).Length;
+
+                        // 꼬리 제거된 리플레이에서 실제 풀 RTS 고속 재생성 계측
+                        LockstepKit.Simulation.SimulationWorld wRb = null;
+                        PlaytestRtsSystem sysRb = null;
+                        LockstepKit.Simulation.Commands.CommandExecutorCore execRb = null;
+
+                        var rb = LockstepKit.Replay.ReplaySnapshotFile.RebuildForReplay(
+                            strippedPath,
+                            intervalTicks,
+                            initWorld: data =>
+                            {
+                                wRb = new LockstepKit.Simulation.SimulationWorld();
+                                sysRb = new PlaytestRtsSystem(wRb.Random);
+                                PlaytestSession.ApplyStartConfigToSystem(sysRb, data.Start);
+                                wRb.RegisterSystem(sysRb);
+                                wRb.Reset(data.Start.RandomSeed);
+                                execRb = new LockstepKit.Simulation.Commands.CommandExecutorCore();
+                                PlaytestSession.RegisterHandlers(execRb, sysRb);
+                            },
+                            stepTick: (t, player) =>
+                            {
+                                var inputs = player.GetHumanInputsForTick(t);
+                                pids.Clear();
+                                foreach (int pid in inputs.Keys) pids.Add(pid);
+                                pids.Sort();
+                                for (int i = 0; i < pids.Count; i++)
+                                    execRb.ExecuteCommands(t, pids[i], inputs[pids[i]]);
+                                wRb.UpdateTick(t);
+                            },
+                            writeSnapshot: sw => wRb.WriteSnapshot(sw),
+                            appendToReplay: false);
+
+                        if (!rb.Ok)
+                        {
+                            Console.WriteLine($"[FAIL] Match #{idx + 1} rebuild failed: {rb.Error}");
+                            return 1;
+                        }
+
+                        // 재생성된 .lksnap으로 50% 시점 점프(Seek) 후 끝까지 재생 → 해시 일치 확인
+                        int seekDesync = 0;
+                        var reader = LockstepKit.Replay.ReplaySnapshotFile.Reader.OpenForReplay(strippedPath, out string openErr);
+                        if (reader == null)
+                        {
+                            Console.WriteLine($"[FAIL] OpenForReplay: {openErr}");
+                            return 1;
+                        }
+                        var repData = LockstepKit.Replay.ReplaySerializer.Deserialize(System.IO.File.ReadAllBytes(strippedPath));
+                        var seekPlayer = new LockstepKit.Replay.ReplayPlayerCore();
+                        seekPlayer.Load(repData);
+
+                        int seekTarget = actualTicks / 2;
+                        int snapIdx = reader.IndexFor(seekTarget);
+                        if (snapIdx >= 0)
+                        {
+                            byte[] snapBuf = reader.Build(snapIdx, out int snapLen, out string buildErr);
+                            if (snapBuf == null)
+                            {
+                                Console.WriteLine($"[FAIL] Build snapshot: {buildErr}");
+                                return 1;
+                            }
+                            var wSeek = new LockstepKit.Simulation.SimulationWorld();
+                            var sysSeek = new PlaytestRtsSystem(wSeek.Random);
+                            PlaytestSession.ApplyStartConfigToSystem(sysSeek, repData.Start);
+                            wSeek.RegisterSystem(sysSeek);
+                            wSeek.Reset(repData.Start.RandomSeed);
+                            wSeek.ReadSnapshot(new LockstepKit.Core.Snapshot.SnapshotReader(snapBuf, snapLen));
+                            var execSeek = new LockstepKit.Simulation.Commands.CommandExecutorCore();
+                            PlaytestSession.RegisterHandlers(execSeek, sysSeek);
+
+                            int resumeTick = reader.Entries[snapIdx].Tick + 1;
+                            for (int t = resumeTick; t <= repData.FinalTick; t++)
+                            {
+                                var inputs = seekPlayer.GetHumanInputsForTick(t);
+                                pids.Clear();
+                                foreach (int pid in inputs.Keys) pids.Add(pid);
+                                pids.Sort();
+                                for (int i = 0; i < pids.Count; i++)
+                                    execSeek.ExecuteCommands(t, pids[i], inputs[pids[i]]);
+                                wSeek.UpdateTick(t);
+                            }
+
+                            uint seekHash = wSeek.ComputeStateHash();
+                            uint fullRbHash = wRb.ComputeStateHash();
+                            if (seekHash != fullRbHash) seekDesync++;
+                        }
+
+                        totalDesyncs += seekDesync;
+                        double savedPct = fullBytes > 0 ? (1.0 - (double)strippedBytes / fullBytes) * 100.0 : 0.0;
+                        string label = $"Hunters #{idx + 1}";
+                        string tickCol = $"{actualTicks}t ({actualTicks / 20.0:F0}s)";
+                        Console.WriteLine(
+                            $"{label,-16} | {tickCol,13} | {unitCount,6} | {fullBytes / 1024.0,9:F1} | {strippedBytes / 1024.0,10:F1} | {savedPct,6:F1}% | " +
+                            $"{rb.DeserializeMs,6}ms | {rb.SimElapsedMs,8}ms | {rb.SnapshotWriteMs,4}ms | {rb.TotalElapsedMs,7}ms | {seekDesync,10}");
+                    }
+                }
+
+                Console.WriteLine(new string('-', 122));
+                Console.WriteLine($"풀 RTS 구간이동(Seek) 누적 Desync: {totalDesyncs}");
+                return totalDesyncs == 0 ? 0 : 1;
+            }
+            finally
+            {
+                try { if (System.IO.Directory.Exists(tempDir)) System.IO.Directory.Delete(tempDir, true); } catch { }
+            }
         }
 
         private static int RunFfaStuckDiagnostic()

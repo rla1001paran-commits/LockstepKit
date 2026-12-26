@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
 using System.Linq;
-using MessagePack;
+using LockstepKit.Core.Serialization;
 using LockstepKit.Protocol.Messages;
 using LockstepKit.Simulation.Deterministic;
 
@@ -438,22 +440,36 @@ namespace LockstepKit.Replay
     }
 
     /// <summary>
-    /// 리플레이 파일 직렬화 (커맨드와 동일한 MessagePack + LZ4 설정).
+    /// 리플레이 파일 직렬화 (외부 의존성 없는 2-블록 바이너리 + Deflate).
+    /// 컨테이너 = ["LKRP"(4B)] [formatByte=1] [int32 headerLen] [headerBlock] [int32 bodyLen] [bodyBlock]
+    /// 헤더와 본문(커맨드·해시 스트림)을 분리 압축하므로 <see cref="DeserializeHeader"/> 는 본문 압축을 풀지 않고 즉시 헤더만 읽습니다.
     /// </summary>
     public static class ReplaySerializer
     {
-        private static readonly MessagePackSerializerOptions _options =
-            MessagePackSerializerOptions.Standard
-                .WithCompression(MessagePackCompression.Lz4BlockArray);
+        private static readonly byte[] Magic = { (byte)'L', (byte)'K', (byte)'R', (byte)'P' };
+        private const byte ContainerVersion = 1;
 
         public static byte[] Serialize(ReplayData data)
         {
             if (data == null) return Array.Empty<byte>();
-            return MessagePackSerializer.Serialize(data, _options);
+
+            byte[] headerBlock = BinaryCodec.Pack(bw => WriteHeader(bw, data), CompressionLevel.Optimal, 512);
+            byte[] bodyBlock = BinaryCodec.Pack(bw => WriteBody(bw, data), CompressionLevel.Optimal, 4096);
+
+            int total = 4 + 1 + 4 + headerBlock.Length + 4 + bodyBlock.Length;
+            var result = new byte[total];
+            int pos = 0;
+            Buffer.BlockCopy(Magic, 0, result, pos, 4); pos += 4;
+            result[pos++] = ContainerVersion;
+            WriteInt32LE(result, pos, headerBlock.Length); pos += 4;
+            Buffer.BlockCopy(headerBlock, 0, result, pos, headerBlock.Length); pos += headerBlock.Length;
+            WriteInt32LE(result, pos, bodyBlock.Length); pos += 4;
+            Buffer.BlockCopy(bodyBlock, 0, result, pos, bodyBlock.Length);
+            return result;
         }
 
         /// <summary>
-        /// 헤더만 역직렬화 (커맨드·해시 스트림은 Skip). 목록 정렬·필터용 — 실패 시 null.
+        /// 헤더만 역직렬화 (본문 커맨드·해시 스트림은 압축 해제조차 생략). 목록 정렬·필터용 — 실패 시 null.
         /// <see cref="ReplayHeader"/> 주석 참조.
         /// </summary>
         public static ReplayHeader DeserializeHeader(byte[] bytes)
@@ -462,8 +478,10 @@ namespace LockstepKit.Replay
 
             try
             {
-                // 끝에 붙은 구간 정보(ReplaySnapshotFile)는 빼고 본문만
-                return MessagePackSerializer.Deserialize<ReplayHeader>(new ReadOnlyMemory<byte>(bytes, 0, ReplaySnapshotFile.ReplayLength(bytes)), _options);
+                int replayLen = ReplaySnapshotFile.ReplayLength(bytes);
+                if (!TryReadBlockSpans(bytes, replayLen, out int hdrOff, out int hdrLen, out _, out _))
+                    return null;
+                return BinaryCodec.Unpack(bytes, hdrOff, hdrLen, ReadHeader);
             }
             catch (Exception)
             {
@@ -478,13 +496,397 @@ namespace LockstepKit.Replay
 
             try
             {
-                // 끝에 붙은 구간 정보(ReplaySnapshotFile)는 빼고 본문만
-                return MessagePackSerializer.Deserialize<ReplayData>(new ReadOnlyMemory<byte>(bytes, 0, ReplaySnapshotFile.ReplayLength(bytes)), _options);
+                int replayLen = ReplaySnapshotFile.ReplayLength(bytes);
+                if (!TryReadBlockSpans(bytes, replayLen, out int hdrOff, out int hdrLen, out int bodyOff, out int bodyLen))
+                    return null;
+
+                ReplayHeader h = BinaryCodec.Unpack(bytes, hdrOff, hdrLen, ReadHeader);
+                var data = new ReplayData
+                {
+                    FormatVersion = h.FormatVersion,
+                    BuildId = h.BuildId,
+                    DataFingerprint = h.DataFingerprint,
+                    StageId = h.StageId,
+                    RecordedAtUnixSec = h.RecordedAtUnixSec,
+                    Start = h.Start,
+                    FinalTick = h.FinalTick,
+                    Invalidated = h.Invalidated,
+                    InvalidatedReason = h.InvalidatedReason,
+                    InputDriverPlayerIds = h.InputDriverPlayerIds,
+                    NamePlayerIds = h.NamePlayerIds,
+                    PlayerNames = h.PlayerNames,
+                    RecorderCode = h.RecorderCode,
+                    PlayerCodes = h.PlayerCodes,
+                    ReplayVersion = h.ReplayVersion,
+                    SimCodeHash = h.SimCodeHash,
+                    DataSnapshotFormat = h.DataSnapshotFormat,
+                    GameEnded = h.GameEnded,
+                };
+
+                BinaryCodec.Unpack(bytes, bodyOff, bodyLen, br =>
+                {
+                    ReadBodyInto(br, data);
+                    return true;
+                });
+
+                return data;
             }
             catch (Exception)
             {
                 return null;
             }
+        }
+
+        private static bool TryReadBlockSpans(byte[] bytes, int replayLen, out int hdrOff, out int hdrLen, out int bodyOff, out int bodyLen)
+        {
+            hdrOff = hdrLen = bodyOff = bodyLen = 0;
+            if (replayLen < 13 || replayLen > bytes.Length) return false;
+            if (bytes[0] != Magic[0] || bytes[1] != Magic[1] || bytes[2] != Magic[2] || bytes[3] != Magic[3]) return false;
+            if (bytes[4] != ContainerVersion) return false;
+
+            hdrLen = ReadInt32LE(bytes, 5);
+            hdrOff = 9;
+            if (hdrLen <= 0 || hdrOff + hdrLen + 4 > replayLen) return false;
+
+            bodyLen = ReadInt32LE(bytes, hdrOff + hdrLen);
+            bodyOff = hdrOff + hdrLen + 4;
+            if (bodyLen <= 0 || bodyOff + bodyLen > replayLen) return false;
+            return true;
+        }
+
+        private static void WriteInt32LE(byte[] buf, int off, int val)
+        {
+            buf[off] = (byte)(val & 0xFF);
+            buf[off + 1] = (byte)((val >> 8) & 0xFF);
+            buf[off + 2] = (byte)((val >> 16) & 0xFF);
+            buf[off + 3] = (byte)((val >> 24) & 0xFF);
+        }
+
+        private static int ReadInt32LE(byte[] buf, int off)
+        {
+            return buf[off]
+                 | (buf[off + 1] << 8)
+                 | (buf[off + 2] << 16)
+                 | (buf[off + 3] << 24);
+        }
+
+        private static void WriteHeader(BinaryWriter bw, ReplayData d)
+        {
+            bw.Write(d.FormatVersion);
+            BinaryCodec.WriteString(bw, d.BuildId);
+            BinaryCodec.WriteString(bw, d.DataFingerprint);
+            BinaryCodec.WriteString(bw, d.StageId);
+            bw.Write(d.RecordedAtUnixSec);
+            MessageSerializer.WriteGameStartMessage(bw, d.Start);
+            bw.Write(d.FinalTick);
+            bw.Write(d.Invalidated);
+            BinaryCodec.WriteString(bw, d.InvalidatedReason);
+            BinaryCodec.WriteIntArray(bw, d.InputDriverPlayerIds);
+            BinaryCodec.WriteIntArray(bw, d.NamePlayerIds);
+            BinaryCodec.WriteStringArray(bw, d.PlayerNames);
+            BinaryCodec.WriteString(bw, d.RecorderCode);
+            BinaryCodec.WriteStringArray(bw, d.PlayerCodes);
+            bw.Write(d.ReplayVersion);
+            BinaryCodec.WriteString(bw, d.SimCodeHash);
+            bw.Write(d.DataSnapshotFormat);
+            bw.Write(d.GameEnded);
+        }
+
+        private static ReplayHeader ReadHeader(BinaryReader br) => new ReplayHeader
+        {
+            FormatVersion = br.ReadInt32(),
+            BuildId = BinaryCodec.ReadString(br),
+            DataFingerprint = BinaryCodec.ReadString(br),
+            StageId = BinaryCodec.ReadString(br),
+            RecordedAtUnixSec = br.ReadInt64(),
+            Start = MessageSerializer.ReadGameStartMessage(br),
+            FinalTick = br.ReadInt32(),
+            Invalidated = br.ReadBoolean(),
+            InvalidatedReason = BinaryCodec.ReadString(br),
+            InputDriverPlayerIds = BinaryCodec.ReadIntArray(br),
+            NamePlayerIds = BinaryCodec.ReadIntArray(br),
+            PlayerNames = BinaryCodec.ReadStringArray(br),
+            RecorderCode = BinaryCodec.ReadString(br),
+            PlayerCodes = BinaryCodec.ReadStringArray(br),
+            ReplayVersion = br.ReadInt32(),
+            SimCodeHash = BinaryCodec.ReadString(br),
+            DataSnapshotFormat = br.ReadInt32(),
+            GameEnded = br.ReadBoolean(),
+        };
+
+        private static void WriteBody(BinaryWriter bw, ReplayData d)
+        {
+            WriteTickDataArray(bw, d.HumanInputs);
+            WriteTickDataArray(bw, d.AIInputs);
+            WriteHashCheckpoints(bw, d.Hashes);
+            BinaryCodec.WriteString(bw, d.TraceFileName);
+            BinaryCodec.WriteBytes(bw, d.DataSnapshot);
+        }
+
+        private static void ReadBodyInto(BinaryReader br, ReplayData d)
+        {
+            d.HumanInputs = ReadTickDataArray(br);
+            d.AIInputs = ReadTickDataArray(br);
+            d.Hashes = ReadHashCheckpoints(br);
+            d.TraceFileName = BinaryCodec.ReadString(br);
+            d.DataSnapshot = BinaryCodec.ReadBytes(br);
+        }
+
+        private static void WriteTickDataArray(BinaryWriter bw, ReplayTickData[] arr)
+        {
+            if (arr == null) { bw.Write(-1); return; }
+            bw.Write(arr.Length);
+            for (int i = 0; i < arr.Length; i++)
+            {
+                var td = arr[i];
+                if (td == null) { bw.Write(false); continue; }
+                bw.Write(true);
+                bw.Write(td.Tick);
+                if (td.Inputs == null)
+                {
+                    bw.Write(-1);
+                }
+                else
+                {
+                    bw.Write(td.Inputs.Length);
+                    for (int j = 0; j < td.Inputs.Length; j++)
+                    {
+                        var inp = td.Inputs[j];
+                        if (inp == null) { bw.Write(false); continue; }
+                        bw.Write(true);
+                        bw.Write(inp.PlayerId);
+                        BinaryCodec.WriteBytes(bw, inp.CommandData);
+                    }
+                }
+            }
+        }
+
+        private static ReplayTickData[] ReadTickDataArray(BinaryReader br)
+        {
+            int len = BinaryCodec.ReadArrayLength(br, 1);
+            if (len < 0) return null;
+            if (len == 0) return Array.Empty<ReplayTickData>();
+            var arr = new ReplayTickData[len];
+            for (int i = 0; i < len; i++)
+            {
+                if (!br.ReadBoolean()) continue;
+                int tick = br.ReadInt32();
+                int inLen = BinaryCodec.ReadArrayLength(br, 1);
+                ReplayPlayerInput[] inputs = null;
+                if (inLen == 0)
+                {
+                    inputs = Array.Empty<ReplayPlayerInput>();
+                }
+                else if (inLen > 0)
+                {
+                    inputs = new ReplayPlayerInput[inLen];
+                    for (int j = 0; j < inLen; j++)
+                    {
+                        if (!br.ReadBoolean()) continue;
+                        inputs[j] = new ReplayPlayerInput
+                        {
+                            PlayerId = br.ReadInt32(),
+                            CommandData = BinaryCodec.ReadBytes(br),
+                        };
+                    }
+                }
+                arr[i] = new ReplayTickData { Tick = tick, Inputs = inputs };
+            }
+            return arr;
+        }
+
+        private static void WriteHashCheckpoints(BinaryWriter bw, ReplayHashCheckpoint[] arr)
+        {
+            if (arr == null) { bw.Write(-1); return; }
+            bw.Write(arr.Length);
+            for (int i = 0; i < arr.Length; i++)
+            {
+                var cp = arr[i];
+                if (cp == null) { bw.Write(false); continue; }
+                bw.Write(true);
+                bw.Write(cp.Tick);
+                bw.Write(cp.StateHash);
+                WriteProbe(bw, cp.Probe);
+            }
+        }
+
+        private static ReplayHashCheckpoint[] ReadHashCheckpoints(BinaryReader br)
+        {
+            int len = BinaryCodec.ReadArrayLength(br, 1);
+            if (len < 0) return null;
+            if (len == 0) return Array.Empty<ReplayHashCheckpoint>();
+            var arr = new ReplayHashCheckpoint[len];
+            for (int i = 0; i < len; i++)
+            {
+                if (!br.ReadBoolean()) continue;
+                arr[i] = new ReplayHashCheckpoint
+                {
+                    Tick = br.ReadInt32(),
+                    StateHash = br.ReadUInt32(),
+                    Probe = ReadProbe(br),
+                };
+            }
+            return arr;
+        }
+
+        private static void WriteProbe(BinaryWriter bw, ReplayProbe p)
+        {
+            if (p == null) { bw.Write(false); return; }
+            bw.Write(true);
+            bw.Write(p.RandomState);
+            bw.Write(p.HeroHash);
+            bw.Write(p.EnvHash);
+            bw.Write(p.UnitCount);
+            bw.Write(p.BuildingCount);
+            bw.Write(p.NodeCount);
+            bw.Write(p.AliveUnitCount);
+            bw.Write(p.UnitHpSum);
+            bw.Write(p.UnitPosMMSum);
+            bw.Write(p.BuildingHpSum);
+            bw.Write(p.BuildingTaskTickSum);
+            bw.Write(p.NodeAmountSum);
+            BinaryCodec.WriteIntArray(bw, p.Food);
+            BinaryCodec.WriteIntArray(bw, p.Wood);
+            bw.Write(p.UnitCarrySum);
+            bw.Write(p.UnitMoveStateSum);
+            bw.Write(p.UnitTargetGridSum);
+            bw.Write(p.UnitAttackTargetSum);
+            bw.Write(p.UnitLastAttackTickSum);
+            bw.Write(p.NodeWorkerCountSum);
+            bw.Write(p.NodeDepletedCount);
+            bw.Write(p.BuildingQueueSum);
+            BinaryCodec.WriteIntArray(bw, p.UnitIds);
+            BinaryCodec.WriteUIntArray(bw, p.UnitHashes);
+            BinaryCodec.WriteIntArray(bw, p.BuildingIds);
+            BinaryCodec.WriteUIntArray(bw, p.BuildingHashes);
+            bw.Write(p.UnitLastSearchTickSum);
+            WriteUnitDetails(bw, p.UnitDetails);
+            bw.Write(p.NodeInaccessibleCount);
+            bw.Write(p.NodeInaccessibleSum);
+        }
+
+        private static ReplayProbe ReadProbe(BinaryReader br)
+        {
+            if (!br.ReadBoolean()) return null;
+            return new ReplayProbe
+            {
+                RandomState = br.ReadUInt32(),
+                HeroHash = br.ReadInt32(),
+                EnvHash = br.ReadUInt32(),
+                UnitCount = br.ReadInt32(),
+                BuildingCount = br.ReadInt32(),
+                NodeCount = br.ReadInt32(),
+                AliveUnitCount = br.ReadInt32(),
+                UnitHpSum = br.ReadInt64(),
+                UnitPosMMSum = br.ReadInt64(),
+                BuildingHpSum = br.ReadInt64(),
+                BuildingTaskTickSum = br.ReadInt64(),
+                NodeAmountSum = br.ReadInt64(),
+                Food = BinaryCodec.ReadIntArray(br),
+                Wood = BinaryCodec.ReadIntArray(br),
+                UnitCarrySum = br.ReadInt64(),
+                UnitMoveStateSum = br.ReadInt64(),
+                UnitTargetGridSum = br.ReadInt64(),
+                UnitAttackTargetSum = br.ReadInt64(),
+                UnitLastAttackTickSum = br.ReadInt64(),
+                NodeWorkerCountSum = br.ReadInt64(),
+                NodeDepletedCount = br.ReadInt32(),
+                BuildingQueueSum = br.ReadInt64(),
+                UnitIds = BinaryCodec.ReadIntArray(br),
+                UnitHashes = BinaryCodec.ReadUIntArray(br),
+                BuildingIds = BinaryCodec.ReadIntArray(br),
+                BuildingHashes = BinaryCodec.ReadUIntArray(br),
+                UnitLastSearchTickSum = br.ReadInt64(),
+                UnitDetails = ReadUnitDetails(br),
+                NodeInaccessibleCount = br.ReadInt32(),
+                NodeInaccessibleSum = br.ReadInt64(),
+            };
+        }
+
+        private static void WriteUnitDetails(BinaryWriter bw, ReplayUnitDetail[] arr)
+        {
+            if (arr == null) { bw.Write(-1); return; }
+            bw.Write(arr.Length);
+            for (int i = 0; i < arr.Length; i++)
+            {
+                var u = arr[i];
+                if (u == null) { bw.Write(false); continue; }
+                bw.Write(true);
+                bw.Write(u.Id);
+                bw.Write(u.GridX);
+                bw.Write(u.GridY);
+                bw.Write(u.Hp);
+                bw.Write(u.Flags);
+                bw.Write(u.MoveState);
+                bw.Write(u.PathIndex);
+                bw.Write(u.TargetGridX);
+                bw.Write(u.TargetGridY);
+                bw.Write(u.PosMMX);
+                bw.Write(u.PosMMZ);
+                bw.Write(u.AttackTargetId);
+                bw.Write(u.LastAttackTick);
+                bw.Write(u.LastSearchTick);
+                bw.Write(u.GatherState);
+                bw.Write(u.CarryFood);
+                bw.Write(u.CarryWood);
+                bw.Write(u.GatherNodeId);
+                bw.Write(u.EncourageAtk);
+                bw.Write(u.EncourageDef);
+                bw.Write(u.SimGridX);
+                bw.Write(u.SimGridY);
+                bw.Write(u.OccupiedX);
+                bw.Write(u.OccupiedY);
+                bw.Write(u.WaitStartTick);
+                bw.Write(u.WaitTileX);
+                bw.Write(u.WaitTileY);
+                bw.Write(u.GridSetCount);
+                bw.Write(u.GridSetSource);
+            }
+        }
+
+        private static ReplayUnitDetail[] ReadUnitDetails(BinaryReader br)
+        {
+            int len = BinaryCodec.ReadArrayLength(br, 1);
+            if (len < 0) return null;
+            if (len == 0) return Array.Empty<ReplayUnitDetail>();
+            var arr = new ReplayUnitDetail[len];
+            for (int i = 0; i < len; i++)
+            {
+                if (!br.ReadBoolean()) continue;
+                arr[i] = new ReplayUnitDetail
+                {
+                    Id = br.ReadInt32(),
+                    GridX = br.ReadInt32(),
+                    GridY = br.ReadInt32(),
+                    Hp = br.ReadInt32(),
+                    Flags = br.ReadInt32(),
+                    MoveState = br.ReadInt32(),
+                    PathIndex = br.ReadInt32(),
+                    TargetGridX = br.ReadInt32(),
+                    TargetGridY = br.ReadInt32(),
+                    PosMMX = br.ReadInt32(),
+                    PosMMZ = br.ReadInt32(),
+                    AttackTargetId = br.ReadInt32(),
+                    LastAttackTick = br.ReadInt32(),
+                    LastSearchTick = br.ReadInt32(),
+                    GatherState = br.ReadInt32(),
+                    CarryFood = br.ReadInt32(),
+                    CarryWood = br.ReadInt32(),
+                    GatherNodeId = br.ReadInt32(),
+                    EncourageAtk = br.ReadInt32(),
+                    EncourageDef = br.ReadInt32(),
+                    SimGridX = br.ReadInt32(),
+                    SimGridY = br.ReadInt32(),
+                    OccupiedX = br.ReadInt32(),
+                    OccupiedY = br.ReadInt32(),
+                    WaitStartTick = br.ReadInt32(),
+                    WaitTileX = br.ReadInt32(),
+                    WaitTileY = br.ReadInt32(),
+                    GridSetCount = br.ReadInt32(),
+                    GridSetSource = br.ReadInt32(),
+                };
+            }
+            return arr;
         }
     }
 }

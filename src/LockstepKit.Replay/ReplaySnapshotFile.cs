@@ -1,17 +1,19 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Text;
 using System.Threading;
+using LockstepKit.Core.Snapshot;
 
 namespace LockstepKit.Replay
 {
     /// <summary>
     /// 리플레이 구간 정보 (H3-REPLAY 녹화기 연결) — <b>리플레이 파일 끝에 덧붙인다</b> (11-17 사용자 결정: 41분 판 합계 3.9MB → 통째로 공유 데이터).
     ///
-    /// 파일 = [리플레이 본문(MessagePack+LZ4)] [구간 정보 블록] [long 블록 시작 위치] ["LKSNAPFT"]
+    /// 파일 = [리플레이 본문(경량 바이너리+Deflate)] [구간 정보 블록] [long 블록 시작 위치] ["LKSNAPFT"]
     ///   · 리플레이 본문·형식·버전은 그대로다 — 읽는 쪽(<see cref="ReplaySerializer"/>)이 꼬리를 잘라 본문만 읽는다 (<see cref="ReplayLength"/>)
     ///   · 파일이 하나라 공유 폴더 복사·드라이브 업로드·삭제·보관 정리가 따로 손댈 것 없이 구간 정보까지 같이 다룬다
     ///   · 꼬리가 없는 예전 리플레이는 그대로 읽힌다 (구간 이동만 없다). 시험 중 만든 별도 파일(.sywsnap)도 읽는다
@@ -80,6 +82,220 @@ namespace LockstepKit.Replay
 
         /// <summary>리플레이 경로 → 구간 정보 경로.</summary>
         public static string PathFor(string replayPath) => string.IsNullOrEmpty(replayPath) ? null : Path.ChangeExtension(replayPath, EXTENSION);
+
+        /// <summary>리플레이 바이트 배열에 구간 정보 스냅샷 꼬리가 붙어 있는지 여부.</summary>
+        public static bool HasSnapshotBlock(byte[] file) => FindBlock(file) > 0;
+
+        /// <summary>리플레이 파일에 구간 정보 스냅샷 꼬리가 붙어 있는지 여부.</summary>
+        public static bool HasSnapshotBlock(string replayPath)
+        {
+            if (string.IsNullOrEmpty(replayPath) || !File.Exists(replayPath)) return false;
+            return HasSnapshotBlock(File.ReadAllBytes(replayPath));
+        }
+
+        /// <summary>
+        /// 리플레이 바이트에서 스냅샷 꼬리(<c>LKSNAPFT</c>)를 제거한 본문 전용 바이트를 반환합니다.
+        /// 꼬리가 없으면 원본 배열을 그대로 반환합니다.
+        /// </summary>
+        public static byte[] StripSnapshotBlock(byte[] file)
+        {
+            if (file == null || file.Length == 0) return Array.Empty<byte>();
+            long off = FindBlock(file);
+            if (off <= 0) return file;
+            var stripped = new byte[off];
+            Buffer.BlockCopy(file, 0, stripped, 0, (int)off);
+            return stripped;
+        }
+
+        /// <summary>
+        /// 리플레이 파일에서 스냅샷 꼬리를 제거해 <paramref name="dstReplayPath"/>에 저장합니다.
+        /// 원본과 대상 경로가 같으면 제자리에서 덮어씁니다. 반환값은 절약된 바이트 수(꼬리가 없었으면 0).
+        /// </summary>
+        public static long StripSnapshotBlockToFile(string srcReplayPath, string dstReplayPath)
+        {
+            if (string.IsNullOrEmpty(srcReplayPath) || !File.Exists(srcReplayPath))
+                throw new FileNotFoundException("리플레이 파일을 찾을 수 없습니다.", srcReplayPath);
+            if (string.IsNullOrEmpty(dstReplayPath))
+                throw new ArgumentException("대상 경로가 비어 있습니다.", nameof(dstReplayPath));
+
+            byte[] original = File.ReadAllBytes(srcReplayPath);
+            long off = FindBlock(original);
+            string dstDir = Path.GetDirectoryName(Path.GetFullPath(dstReplayPath));
+            if (!string.IsNullOrEmpty(dstDir)) Directory.CreateDirectory(dstDir);
+
+            if (off <= 0)
+            {
+                if (!string.Equals(Path.GetFullPath(srcReplayPath), Path.GetFullPath(dstReplayPath), StringComparison.OrdinalIgnoreCase))
+                    File.WriteAllBytes(dstReplayPath, original);
+                return 0;
+            }
+
+            long saved = original.Length - off;
+            using (var fs = new FileStream(dstReplayPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(original, 0, (int)off);
+            }
+            return saved;
+        }
+
+        /// <summary>꼬리 제거 리플레이의 구간 스냅샷 재생성 결과 및 소요 시간 계측치.</summary>
+        public struct RebuildResult
+        {
+            public bool Ok;
+            public string Error;
+            public int TotalTicks;
+            public int SnapshotCount;
+            public long ReplayBodyBytes;
+            public long SnapshotBytes;
+            public long DeserializeMs;
+            public long SimElapsedMs;
+            public long SnapshotWriteMs;
+            public long TotalElapsedMs;
+            public string OutputPath;
+        }
+
+        /// <summary>
+        /// 스냅샷 꼬리가 없는 리플레이 파일을 고속 리시뮬레이션하여 구간 이동용 스냅샷을 재생성합니다.
+        /// <para>
+        /// - <paramref name="appendToReplay"/>가 <c>false</c>(기본)이면 별도 캐시 파일(<see cref="PathFor"/>, <c>.lksnap</c>)로 저장하여
+        ///   공유용 리플레이 본문 크기를 작게 유지합니다. (<see cref="Reader.OpenForReplay"/>가 자동으로 <c>.lksnap</c>을 읽습니다.)<br/>
+        /// - <paramref name="appendToReplay"/>가 <c>true</c>이면 리플레이 파일 끝에 블록+꼬리를 덧붙입니다.
+        /// </para>
+        /// </summary>
+        public static RebuildResult RebuildForReplay(
+            string replayPath,
+            int intervalTicks,
+            Action<ReplayData> initWorld,
+            Action<int, ReplayPlayerCore> stepTick,
+            Action<SnapshotWriter> writeSnapshot,
+            bool appendToReplay = false,
+            CancellationToken ct = default,
+            Action<int, int> onProgress = null)
+        {
+            var res = new RebuildResult();
+            var totalSw = Stopwatch.StartNew();
+
+            if (string.IsNullOrEmpty(replayPath) || !File.Exists(replayPath))
+            {
+                res.Error = "리플레이 파일 없음";
+                return res;
+            }
+            if (intervalTicks <= 0) intervalTicks = 600;
+            if (initWorld == null || stepTick == null || writeSnapshot == null)
+            {
+                res.Error = "필수 콜백(initWorld/stepTick/writeSnapshot) 누락";
+                return res;
+            }
+
+            string tempPath = replayPath + ".rebuild.tmp";
+            try
+            {
+                var deserSw = Stopwatch.StartNew();
+                byte[] fileBytes = File.ReadAllBytes(replayPath);
+                res.ReplayBodyBytes = ReplayLength(fileBytes);
+                ReplayData data = ReplaySerializer.Deserialize(fileBytes);
+                if (data == null)
+                {
+                    res.Error = "리플레이 역직렬화 실패";
+                    return res;
+                }
+                var player = new ReplayPlayerCore();
+                if (!player.Load(data))
+                {
+                    res.Error = "리플레이 드라이버 로드 실패";
+                    return res;
+                }
+                deserSw.Stop();
+                res.DeserializeMs = deserSw.ElapsedMilliseconds;
+
+                int startTick = data.Start.StartTick;
+                int finalTick = data.FinalTick;
+                res.TotalTicks = Math.Max(0, finalTick - startTick + 1);
+
+                initWorld(data);
+
+                var writer = new Writer(tempPath, data.RecordedAtUnixSec, unchecked((int)data.Start.RandomSeed), intervalTicks);
+                var delta = new SnapshotDelta();
+                var snapWriter = new SnapshotWriter(64 * 1024);
+                var segs = new List<SnapshotDelta.Seg>(1);
+                var simSw = new Stopwatch();
+                var snapSw = new Stopwatch();
+
+                for (int t = startTick; t <= finalTick; t++)
+                {
+                    ct.ThrowIfCancellationRequested();
+
+                    simSw.Start();
+                    stepTick(t, player);
+                    simSw.Stop();
+
+                    bool isInterval = ((t - startTick) % intervalTicks == 0) || (t == finalTick);
+                    if (isInterval)
+                    {
+                        snapSw.Start();
+                        snapWriter.Reset();
+                        writeSnapshot(snapWriter);
+
+                        segs.Clear();
+                        segs.Add(new SnapshotDelta.Seg { Key = "world", Start = 0, Len = snapWriter.Length });
+                        byte[] encoded = delta.Encode(snapWriter.Buffer, segs, out int deltaLen);
+                        delta.SetPrev(snapWriter.Buffer, snapWriter.Length, segs);
+
+                        byte[] copy = new byte[deltaLen];
+                        Buffer.BlockCopy(encoded, 0, copy, 0, deltaLen);
+                        writer.Enqueue(t, copy, deltaLen);
+                        res.SnapshotCount++;
+                        snapSw.Stop();
+                        onProgress?.Invoke(t - startTick, res.TotalTicks);
+                    }
+                }
+
+                snapSw.Start();
+                if (appendToReplay)
+                {
+                    long blockLen = writer.Finish(replayPath);
+                    if (blockLen < 0 || writer.Error != null)
+                    {
+                        res.Error = writer.Error ?? "스냅샷 꼬리 덧붙이기 실패";
+                        return res;
+                    }
+                    res.SnapshotBytes = blockLen;
+                    res.OutputPath = replayPath;
+                }
+                else
+                {
+                    string sidecarPath = PathFor(replayPath);
+                    long blockLen = writer.FinishToSidecar(sidecarPath);
+                    if (blockLen < 0 || writer.Error != null)
+                    {
+                        res.Error = writer.Error ?? "스냅샷 사이드카 저장 실패";
+                        return res;
+                    }
+                    res.SnapshotBytes = blockLen;
+                    res.OutputPath = sidecarPath;
+                }
+                snapSw.Stop();
+
+                totalSw.Stop();
+                res.SimElapsedMs = simSw.ElapsedMilliseconds;
+                res.SnapshotWriteMs = snapSw.ElapsedMilliseconds;
+                res.TotalElapsedMs = totalSw.ElapsedMilliseconds;
+                res.Ok = true;
+                return res;
+            }
+            catch (OperationCanceledException)
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                res.Error = "취소됨";
+                return res;
+            }
+            catch (Exception ex)
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                res.Error = ex.GetType().Name + ": " + ex.Message;
+                return res;
+            }
+        }
 
         #region 쓰기 (녹화 중)
 
@@ -196,6 +412,36 @@ namespace LockstepKit.Replay
                 finally
                 {
                     try { File.Delete(_tempPath); } catch (Exception) { }
+                }
+            }
+
+            /// <summary>
+            /// 녹화/재생성 끝 — 압축 스레드를 마무리하고 임시 파일을 별도 사이드카(<c>.lksnap</c>) 경로로 이동합니다.
+            /// 원본 리플레이 파일을 건드리지 않아 공유용 경량 본문을 유지할 수 있습니다.
+            /// </summary>
+            public long FinishToSidecar(string sidecarPath)
+            {
+                _queue.CompleteAdding();
+                if (!_thread.Join(10000)) _error = _error ?? "압축 스레드가 10초 안에 끝나지 않음";
+                try { _fs.Flush(); _fs.Dispose(); } catch (Exception) { }
+                try
+                {
+                    if (string.IsNullOrEmpty(sidecarPath) || _error != null || Entries == 0 || !File.Exists(_tempPath))
+                    {
+                        try { File.Delete(_tempPath); } catch (Exception) { }
+                        return -1;
+                    }
+                    string dir = Path.GetDirectoryName(Path.GetFullPath(sidecarPath));
+                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                    if (File.Exists(sidecarPath)) File.Delete(sidecarPath);
+                    File.Move(_tempPath, sidecarPath);
+                    return new FileInfo(sidecarPath).Length;
+                }
+                catch (Exception e)
+                {
+                    _error = _error ?? (e.GetType().Name + ": " + e.Message);
+                    try { File.Delete(_tempPath); } catch (Exception) { }
+                    return -1;
                 }
             }
         }

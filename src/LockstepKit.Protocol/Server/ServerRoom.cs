@@ -47,6 +47,11 @@ namespace LockstepKit.Protocol.Server
         public string RoomId = "";
         /// <summary>방장으로 정해 둔 Steam ID(관리자가 확인한 방 만든 사람). 토큰 방에서는 <see cref="ReservedMasterName"/> 대신 이것을 본다.</summary>
         public string ReservedMasterSteamId = "";
+
+        /// <summary>게임 진행 중 재접속(이탈 슬롯 복귀) 및 중도 관전 입장을 허용할지 여부. 기본 false.</summary>
+        public bool AllowInGameLateJoin;
+        /// <summary>해시 불일치 감지 시 방장에게 권위 스냅샷 복구를 자동 요청하는 단계적 Desync 복구 활성화 여부. 기본 true.</summary>
+        public bool EnableGradedDesyncRecovery = true;
     }
 
     /// <summary>
@@ -140,6 +145,10 @@ namespace LockstepKit.Protocol.Server
         private readonly Dictionary<string, PasswordFailures> _passwordFailures = new Dictionary<string, PasswordFailures>();
         /// <summary>토큰 방 — 입장한 사람의 Steam ID (PlayerId → Steam ID). 같은 계정 중복 입장 · 토큰 재사용을 막는다.</summary>
         private readonly Dictionary<int, string> _steamIdOfPlayer = new Dictionary<int, string>();
+        private readonly Dictionary<string, PlayerInfo> _disconnectedInGame = new Dictionary<string, PlayerInfo>(StringComparer.Ordinal);
+        private readonly DesyncRecoveryLadder _desyncRecovery = new DesyncRecoveryLadder();
+        private GameStartMessage _lastGameStart;
+        private bool _hasLastGameStart;
         private readonly List<int> _dueCache = new List<int>();
 
         // PlayerId 순으로 돌게 SortedDictionary — 명부 브로드캐스트 · 색 정리 순서가 실행마다 같다.
@@ -412,6 +421,12 @@ namespace LockstepKit.Protocol.Server
             }
 
             bool wasObserver = _players.TryGetValue(playerId, out var info) && info.IsObserver;
+            _steamIdOfPlayer.TryGetValue(playerId, out string leavingSteamId);
+            if (State == RoomState.InGame && !wasObserver && _config.AllowInGameLateJoin)
+            {
+                string key = !string.IsNullOrEmpty(leavingSteamId) ? ("steam:" + leavingSteamId) : ("name:" + (info.PlayerName ?? ""));
+                _disconnectedInGame[key] = info;
+            }
             _players.Remove(playerId);
             _peerToPlayer.Remove(peerId);
             _lastChatSec.Remove(playerId);
@@ -462,6 +477,9 @@ namespace LockstepKit.Protocol.Server
                     case MessageType.TickInput:            HandleTickInput(peerId, reader); break;
                     case MessageType.StateHash:            HandleStateHash(peerId, reader); break;
                     case MessageType.DesyncStateReport:    HandleDesyncStateReport(peerId, reader); break;
+                    case MessageType.SnapshotRequest:      HandleSnapshotRequest(peerId, reader); break;
+                    case MessageType.SnapshotChunk:        HandleSnapshotChunk(peerId, reader); break;
+                    case MessageType.SnapshotAck:          HandleSnapshotAck(peerId, reader); break;
                     case MessageType.SceneReady:
                         // 받기만 한다 — 각 클라는 자기 씬이 준비되면 스스로 락스텝을 시작한다(P2P 호스트도 집계 결과를 보내지 않는다).
                         break;
@@ -513,6 +531,11 @@ namespace LockstepKit.Protocol.Server
 
             if (State != RoomState.Lobby)
             {
+                if (_config.AllowInGameLateJoin && _hasLastGameStart)
+                {
+                    HandleInGameLateJoin(peerId, request);
+                    return;
+                }
                 Reject(peerId, request.PlayerName, "게임 진행 중");
                 return;
             }
@@ -887,6 +910,10 @@ namespace LockstepKit.Protocol.Server
                 start.RandomSeed = NewSeed();
 
             State = RoomState.InGame;
+            _lastGameStart = start;
+            _hasLastGameStart = true;
+            _disconnectedInGame.Clear();
+            _desyncRecovery.Clear();
             _gameTeams.Clear();
             if (start.RosterTeamIds != null)
                 for (int k = 0; k < start.RosterPlayerIds.Length; k++) _gameTeams[start.RosterPlayerIds[k]] = start.RosterTeamIds[k];
@@ -1328,6 +1355,171 @@ namespace LockstepKit.Protocol.Server
             MessageSerializer.WriteMessage(writer, MessageType.DesyncDetected,
                 new DesyncDetectedMessage { Tick = tick, MismatchedPlayers = mismatched.ToArray() });
             SendAll(writer);
+
+            if (_config.EnableGradedDesyncRecovery && TryGetPeerForPlayer(_roomMasterId, out int masterPeer))
+            {
+                for (int i = 0; i < mismatched.Count; i++)
+                {
+                    int targetPid = mismatched[i];
+                    if (targetPid == _roomMasterId) continue;
+                    var decision = _desyncRecovery.Evaluate(targetPid, tick);
+                    if (decision == DesyncRecoveryLadder.Decision.RequestSnapshotRecovery)
+                    {
+                        var reqWriter = _transport.GetWriter();
+                        MessageSerializer.WriteMessage(reqWriter, MessageType.SnapshotRequest, new SnapshotRequestMessage
+                        {
+                            TargetPlayerId = targetPid,
+                            Reason = (byte)SnapshotRequestReason.DesyncRecovery,
+                            RequestedTick = tick,
+                        });
+                        _transport.SendTo(masterPeer, reqWriter, Reliable);
+                        Log($"단계적 Desync 복구 요청 → master={_roomMasterId}, target={targetPid}, tick={tick}");
+                    }
+                    else if (decision == DesyncRecoveryLadder.Decision.EscalateTerminal)
+                    {
+                        Warn($"Desync 복구 횟수 초과(영구 불일치) target={targetPid} tick={tick}");
+                    }
+                }
+            }
+        }
+
+        private void HandleInGameLateJoin(int peerId, JoinRequestMessage request)
+        {
+            if (request.ProtocolVersion != NetworkConst.ProtocolVersion)
+            {
+                Reject(peerId, request.PlayerName, $"프로토콜 불일치 — 서버 {NetworkConst.ProtocolVersion} / 참가자 {request.ProtocolVersion}", JoinRejectCode.ProtocolMismatch);
+                return;
+            }
+
+            string steamId = null;
+            if (_config.JoinSecret != null)
+            {
+                var tr = JoinToken.Verify(_config.JoinSecret, _config.RoomId, request.JoinToken,
+                                          DateTimeOffset.UtcNow.ToUnixTimeSeconds(), out steamId);
+                if (tr != JoinToken.Result.Ok)
+                {
+                    Reject(peerId, request.PlayerName, $"입장 토큰 {tr}", JoinRejectCode.AuthFailed);
+                    return;
+                }
+                if (_steamIdOfPlayer.ContainsValue(steamId))
+                {
+                    Reject(peerId, request.PlayerName, $"같은 계정이 이미 입장해 있음", JoinRejectCode.AuthFailed);
+                    return;
+                }
+            }
+
+            string key = !string.IsNullOrEmpty(steamId) ? ("steam:" + steamId) : ("name:" + (request.PlayerName ?? ""));
+            bool isReconnect = _disconnectedInGame.TryGetValue(key, out var restoredInfo);
+            int assignedId;
+            PlayerInfo info;
+            if (isReconnect)
+            {
+                _disconnectedInGame.Remove(key);
+                assignedId = restoredInfo.PlayerId;
+                info = restoredInfo;
+                info.IsHost = false;
+            }
+            else
+            {
+                assignedId = _nextPlayerId++;
+                info = new PlayerInfo
+                {
+                    PlayerId = assignedId,
+                    PlayerName = string.IsNullOrWhiteSpace(request.PlayerName) ? $"Observer{assignedId}" : request.PlayerName.Trim(),
+                    IsReady = true,
+                    IsHost = false,
+                    TeamId = 0,
+                    Faction = DefaultFaction,
+                    IsObserver = true,
+                    IsNonPlayer = false,
+                };
+            }
+
+            _pendingSince.Remove(peerId);
+            _peerToPlayer[peerId] = assignedId;
+            _players[assignedId] = info;
+            if (!string.IsNullOrEmpty(steamId)) _steamIdOfPlayer[assignedId] = steamId;
+
+            var joinWriter = _transport.GetWriter();
+            MessageSerializer.WriteMessage(joinWriter, MessageType.JoinResponse, new JoinResponseMessage
+            {
+                Accepted = true,
+                PlayerId = assignedId,
+                RejectReason = "",
+                RejectCode = (int)JoinRejectCode.None,
+                IsDedicatedServer = true,
+            });
+            _transport.SendTo(peerId, joinWriter, Reliable);
+
+            var startWriter = _transport.GetWriter();
+            MessageSerializer.WriteMessage(startWriter, MessageType.GameStart, _lastGameStart);
+            _transport.SendTo(peerId, startWriter, Reliable);
+
+            BroadcastPlayerList();
+
+            if (TryGetPeerForPlayer(_roomMasterId, out int masterPeer))
+            {
+                var reqWriter = _transport.GetWriter();
+                MessageSerializer.WriteMessage(reqWriter, MessageType.SnapshotRequest, new SnapshotRequestMessage
+                {
+                    TargetPlayerId = assignedId,
+                    Reason = (byte)(isReconnect ? SnapshotRequestReason.Reconnect : SnapshotRequestReason.LateJoinObserver),
+                    RequestedTick = 0,
+                });
+                _transport.SendTo(masterPeer, reqWriter, Reliable);
+            }
+
+            Log($"{(isReconnect ? "재접속" : "중도 관전")} 입장 승인 player={assignedId} '{info.PlayerName}' → 스냅샷 요청 전달");
+        }
+
+        private void HandleSnapshotRequest(int peerId, NetDataReader reader)
+        {
+            if (State != RoomState.InGame || !_peerToPlayer.TryGetValue(peerId, out int senderPid)) return;
+            var msg = MessageSerializer.ReadData<SnapshotRequestMessage>(reader);
+            if (msg.TargetPlayerId <= 0) msg.TargetPlayerId = senderPid;
+            if (TryGetPeerForPlayer(_roomMasterId, out int masterPeer) && masterPeer != peerId)
+            {
+                var w = _transport.GetWriter();
+                MessageSerializer.WriteMessage(w, MessageType.SnapshotRequest, msg);
+                _transport.SendTo(masterPeer, w, Reliable);
+            }
+        }
+
+        private void HandleSnapshotChunk(int peerId, NetDataReader reader)
+        {
+            if (State != RoomState.InGame || !_peerToPlayer.TryGetValue(peerId, out int senderPid)) return;
+            if (senderPid != _roomMasterId) return; // 권위 스냅샷은 방장만 전송 허용
+            var msg = MessageSerializer.ReadData<SnapshotChunkMessage>(reader);
+            if (TryGetPeerForPlayer(msg.TargetPlayerId, out int targetPeer))
+            {
+                var w = _transport.GetWriter();
+                MessageSerializer.WriteMessage(w, MessageType.SnapshotChunk, msg);
+                _transport.SendTo(targetPeer, w, Reliable);
+            }
+        }
+
+        private void HandleSnapshotAck(int peerId, NetDataReader reader)
+        {
+            if (State != RoomState.InGame || !_peerToPlayer.TryGetValue(peerId, out int senderPid)) return;
+            var msg = MessageSerializer.ReadData<SnapshotAckMessage>(reader);
+            msg.TargetPlayerId = senderPid;
+            Log($"스냅샷 복구 응답 player={senderPid} transfer={msg.TransferId} tick={msg.RestoredTick} ok={msg.Success}");
+            if (TryGetPeerForPlayer(_roomMasterId, out int masterPeer) && masterPeer != peerId)
+            {
+                var w = _transport.GetWriter();
+                MessageSerializer.WriteMessage(w, MessageType.SnapshotAck, msg);
+                _transport.SendTo(masterPeer, w, Reliable);
+            }
+        }
+
+        private bool TryGetPeerForPlayer(int playerId, out int peerId)
+        {
+            foreach (var kv in _peerToPlayer)
+            {
+                if (kv.Value == playerId) { peerId = kv.Key; return true; }
+            }
+            peerId = -1;
+            return false;
         }
 
         /// <summary>오래된 미완성 묶음을 버린다 — 나간 사람 · 해시를 안 보내는 클라 때문에 끝없이 쌓이지 않게.</summary>

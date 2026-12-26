@@ -1,4 +1,3 @@
-using MessagePack;
 using LockstepKit.Protocol.Messages;
 
 namespace LockstepKit.Replay
@@ -19,7 +18,6 @@ namespace LockstepKit.Replay
     ///   ML 외부참조 계획이 그 순환을 "진짜 장애물"로 지목했으므로 리플레이로 더 얹지 않는다.
     ///   Network 는 이미 전 레이어를 참조하므로 여기 두면 신규 namespace 엣지가 0 이다.
     /// </summary>
-    [MessagePackObject]
     public class ReplayData
     {
         // ─────────────────────────────────────────────────────────────
@@ -30,7 +28,6 @@ namespace LockstepKit.Replay
         /// 포맷 구조 버전. 구조가 바뀌면 <see cref="ReplayConst.FORMAT_VERSION"/> 을 올린다.
         /// 불일치 파일은 재생하지 않는다 (차후 마이그레이션 툴이 이 값을 보고 변환).
         /// </summary>
-        [Key(0)]
         public int FormatVersion { get; set; }
 
         /// <summary>
@@ -40,7 +37,6 @@ namespace LockstepKit.Replay
         /// 데미지 공식 전환(2026-08-04 뺄셈 → 퍼센트 감쇄) 하나로 모든 전투 결과가 바뀐다.
         /// 파일 가공으로 보정할 수 없으므로(입력은 있고 출력이 달라지는 역문제) 거부하는 게 정답이다.
         /// </summary>
-        [Key(1)]
         public string BuildId { get; set; }
 
         /// <summary>
@@ -51,15 +47,12 @@ namespace LockstepKit.Replay
         ///   씬 SerializeField(PathfindingQueue.maxPathfindsPerTick 등)는 지문에 들어가지 않는다.
         ///   "다르면 확실히 위험"만 알려주는 장치다.
         /// </summary>
-        [Key(2)]
         public string DataFingerprint { get; set; }
 
         /// <summary>스테이지 식별자 (<c>StageData.StageId</c>). 재생 시 어느 맵을 로드할지.</summary>
-        [Key(3)]
         public string StageId { get; set; }
 
         /// <summary>녹화 시각(Unix 초). 목록 정렬·표시용 — 시뮬레이션과 무관.</summary>
-        [Key(4)]
         public long RecordedAtUnixSec { get; set; }
 
         // ─────────────────────────────────────────────────────────────
@@ -76,7 +69,6 @@ namespace LockstepKit.Replay
         ///
         /// ⚠️ 재생 시 <b>명부·템포 적용은 씬 로드 전</b>이어야 한다 — 시작 일꾼이 씬 로드 중 스폰된다.
         /// </summary>
-        [Key(5)]
         public GameStartMessage Start { get; set; }
 
         // ─────────────────────────────────────────────────────────────
@@ -87,7 +79,6 @@ namespace LockstepKit.Replay
         /// 사람(네트워크) 입력. <b>틱 실행 1단계</b>에서 적용된다.
         /// Tick 오름차순. 빈 입력 틱은 저장하지 않는다(§ 재생 시 합성 필요).
         /// </summary>
-        [Key(6)]
         public ReplayTickData[] HumanInputs { get; set; }
 
         /// <summary>
@@ -112,7 +103,6 @@ namespace LockstepKit.Replay
         ///
         /// 판단 주기가 기본 30틱이라 대부분의 틱은 비어 있다(희소 = 용량 부담 없음).
         /// </summary>
-        [Key(7)]
         public ReplayTickData[] AIInputs { get; set; }
 
         // ─────────────────────────────────────────────────────────────
@@ -120,7 +110,6 @@ namespace LockstepKit.Replay
         // ─────────────────────────────────────────────────────────────
 
         /// <summary>마지막으로 실행된 틱. 재생 종료 판정용.</summary>
-        [Key(8)]
         public int FinalTick { get; set; }
 
         /// <summary>
@@ -131,7 +120,6 @@ namespace LockstepKit.Replay
         ///   ② 차후 재검증·재스탬프 마이그레이션 툴의 판정 근거 (해시 일치 = 코드 변경이 이 판에
         ///      영향을 주지 않았다는 증명. 추측이 아니라 확인이다)
         /// </summary>
-        [Key(9)]
         public ReplayHashCheckpoint[] Hashes { get; set; }
 
         /// <summary>
@@ -141,11 +129,9 @@ namespace LockstepKit.Replay
         /// <c>ResourceManager.AddResources()</c> 를 직접 호출하므로 스트림에 흔적이 남지 않는다.
         /// 파일 자체는 남긴다(왜 무효인지 알 수 있는 게 낫다).
         /// </summary>
-        [Key(10)]
         public bool Invalidated { get; set; }
 
         /// <summary>무효 사유(표시용). <see cref="Invalidated"/> 가 false 면 null.</summary>
-        [Key(11)]
         public string InvalidatedReason { get; set; }
 
         // ─────────────────────────────────────────────────────────────
@@ -160,7 +146,6 @@ namespace LockstepKit.Replay
         /// 대신 100배 무겁다(30분 ≈ 8~15MB). 그래서 밸런스 동결 후 본격 수집 시점에 켠다.
         /// 그때까지의 대안은 비용 0 인 <b>빌드 아카이빙</b>(리플레이 + 그 빌드 보관).
         /// </summary>
-        [Key(12)]
         public string TraceFileName { get; set; }
 
         /// <summary>
@@ -168,7 +153,6 @@ namespace LockstepKit.Replay
         /// 재생 때 이 값으로 SO 를 덮어써서 <b>데이터만 바뀐 패치에도 이전 판이 그대로 재생된다.</b>
         /// 형식·적용·되돌리기는 <c>GameDataSnapshot</c>. 비었으면 현재 데이터로 재생한다(이전 녹화).
         /// </summary>
-        [Key(13)]
         public byte[] DataSnapshot { get; set; }
 
         // ─────────────────────────────────────────────────────────────
@@ -190,7 +174,6 @@ namespace LockstepKit.Replay
         ///
         /// null/빈 배열 = 구버전 파일 → 재생 측이 "명부 − AI 슬롯" 으로 폴백한다(전원 AI 판은 실패).
         /// </summary>
-        [Key(14)]
         public int[] InputDriverPlayerIds { get; set; }
 
         // ─────────────────────────────────────────────────────────────
@@ -205,7 +188,6 @@ namespace LockstepKit.Replay
         /// 그런데 이름이 가장 필요한 쪽이 바로 그 싱글 판이다(설문·리포트와 판을 잇는 근거).
         /// 그래서 어느 배열과 병렬인지 파일 안에서 스스로 밝히도록 id 를 함께 적는다.</para>
         /// </summary>
-        [Key(15)]
         public int[] NamePlayerIds { get; set; }
 
         /// <summary>
@@ -221,7 +203,6 @@ namespace LockstepKit.Replay
         /// <para>구버전 파일은 null 이다. 그때는 에디터 도구가 <b>같은 판의 매치 로그</b>(시드로 조인)에서
         /// 이름을 되찾는다 — 포맷 버전을 올리지 않으므로 옛 파일은 그대로 재생된다.</para>
         /// </summary>
-        [Key(16)]
         public string[] PlayerNames { get; set; }
 
         /// <summary>
@@ -234,7 +215,6 @@ namespace LockstepKit.Replay
         /// <para>⚠️ 표시·필터 전용. 재생 코드는 읽지 않는다. 구버전 파일은 null —
         /// 에디터 도구가 짝 매치 로그(<c>replayFileName</c>)에서 되찾는다.</para>
         /// </summary>
-        [Key(17)]
         public string RecorderCode { get; set; }
 
         /// <summary>
@@ -246,7 +226,6 @@ namespace LockstepKit.Replay
         /// <para>⚠️ 표시·필터 전용. 재생 코드는 읽지 않는다. 구버전 파일은 null.
         /// 🔑 <b>키 번호는 <see cref="ReplayHeader"/> 와 반드시 같아야 한다.</b></para>
         /// </summary>
-        [Key(18)]
         public string[] PlayerCodes { get; set; }
 
         /// <summary>
@@ -255,7 +234,6 @@ namespace LockstepKit.Replay
         /// <para>지금 값과 다르면 "이전 판이 다르게 돌아가는 변경이 있었다" 고 <b>선언된</b> 것이라 관전 불가다.
         /// 이 필드가 생기기 전 파일은 0 → 유저 목록에서 아예 숨긴다.</para>
         /// </summary>
-        [Key(19)]
         public int ReplayVersion { get; set; }
 
         /// <summary>
@@ -265,21 +243,18 @@ namespace LockstepKit.Replay
         /// 시뮬에 닿는 파일이 하나도 안 바뀐 것이라 빌드가 달라도 '재생 가능'(초록)으로 본다.
         /// 다르면 '다른 버전'(노랑) — 어긋날 수도, 아닐 수도 있다. 에디터 녹화·구버전 파일은 빈 값.</para>
         /// </summary>
-        [Key(20)]
         public string SimCodeHash { get; set; }
 
         /// <summary>
         /// <see cref="DataSnapshot"/> 형식 (0 = 동봉 없음). 헤더만 읽는 목록이 Key13 을 열지 않고
         /// '데이터 동봉 판' 을 가리기 위한 칸 — 동봉 판은 SO 데이터가 달라도 재생 가능으로 본다.
         /// </summary>
-        [Key(21)]
         public int DataSnapshotFormat { get; set; }
 
         /// <summary>
         /// [H3-SAVE] 승패가 나서 끝난 판인가 (녹화 종료 시점의 <c>VictoryManager.IsGameEnded</c>).
         /// true 면 이어가기 대상이 아니다 — 리플레이 보기·구간 이동에는 영향 없다. 이전 파일은 false(= 중간에 나간 판으로 본다).
         /// </summary>
-        [Key(22)]
         public bool GameEnded { get; set; }
     }
 
@@ -297,57 +272,51 @@ namespace LockstepKit.Replay
     ///
     /// <para>재생·검증에는 쓰지 않는다 (그쪽은 스트림이 필요하므로 언제나 전체 로드다).</para>
     /// </summary>
-    [MessagePackObject]
     public class ReplayHeader
     {
-        [Key(0)] public int FormatVersion { get; set; }
-        [Key(1)] public string BuildId { get; set; }
-        [Key(2)] public string DataFingerprint { get; set; }
-        [Key(3)] public string StageId { get; set; }
-        [Key(4)] public long RecordedAtUnixSec { get; set; }
-        [Key(5)] public GameStartMessage Start { get; set; }
+        public int FormatVersion { get; set; }
+        public string BuildId { get; set; }
+        public string DataFingerprint { get; set; }
+        public string StageId { get; set; }
+        public long RecordedAtUnixSec { get; set; }
+        public GameStartMessage Start { get; set; }
 
         // Key 6·7 = 사람/AI 커맨드 스트림, Key 9 = 해시 체크포인트, Key 12·13 = 트레이스/스냅샷
         //   → 선언하지 않는다(= Skip). 이게 이 타입의 존재 이유다.
 
-        [Key(8)] public int FinalTick { get; set; }
-        [Key(10)] public bool Invalidated { get; set; }
-        [Key(11)] public string InvalidatedReason { get; set; }
-        [Key(14)] public int[] InputDriverPlayerIds { get; set; }
-        [Key(15)] public int[] NamePlayerIds { get; set; }
-        [Key(16)] public string[] PlayerNames { get; set; }
-        [Key(17)] public string RecorderCode { get; set; }
-        [Key(18)] public string[] PlayerCodes { get; set; }
-        [Key(19)] public int ReplayVersion { get; set; }
-        [Key(20)] public string SimCodeHash { get; set; }
-        [Key(21)] public int DataSnapshotFormat { get; set; }
-        [Key(22)] public bool GameEnded { get; set; }
+        public int FinalTick { get; set; }
+        public bool Invalidated { get; set; }
+        public string InvalidatedReason { get; set; }
+        public int[] InputDriverPlayerIds { get; set; }
+        public int[] NamePlayerIds { get; set; }
+        public string[] PlayerNames { get; set; }
+        public string RecorderCode { get; set; }
+        public string[] PlayerCodes { get; set; }
+        public int ReplayVersion { get; set; }
+        public string SimCodeHash { get; set; }
+        public int DataSnapshotFormat { get; set; }
+        public bool GameEnded { get; set; }
     }
 
     /// <summary>
     /// 한 틱의 입력 묶음. 사람/AI 스트림이 같은 타입을 공유한다.
     /// </summary>
-    [MessagePackObject]
     public class ReplayTickData
     {
-        [Key(0)]
         public int Tick { get; set; }
 
         /// <summary>
         /// PlayerId 오름차순. 정렬 근거: 커맨드 적용 순서가 결정론에 영향을 주고
         /// (LockstepRunnerCore.ApplyCommands 가 playerId 정렬 후 순회한다) 재생도 같은 순서여야 한다.
         /// </summary>
-        [Key(1)]
         public ReplayPlayerInput[] Inputs { get; set; }
     }
 
     /// <summary>
     /// 한 플레이어의 한 틱 커맨드 바이트.
     /// </summary>
-    [MessagePackObject]
     public class ReplayPlayerInput
     {
-        [Key(0)]
         public int PlayerId { get; set; }
 
         /// <summary>
@@ -355,20 +324,16 @@ namespace LockstepKit.Replay
         /// 재생 시에도 이 바이트를 그대로 커맨드 실행 진입점에 넣으므로,
         /// 커맨드 스키마가 바뀌지 않는 한 손댈 이유가 없다.
         /// </summary>
-        [Key(1)]
         public byte[] CommandData { get; set; }
     }
 
     /// <summary>
     /// 상태 해시 체크포인트. <c>DesyncDetector.CalculateStateHash()</c> 결과.
     /// </summary>
-    [MessagePackObject]
     public class ReplayHashCheckpoint
     {
-        [Key(0)]
         public int Tick { get; set; }
 
-        [Key(1)]
         public uint StateHash { get; set; }
 
         /// <summary>
@@ -382,7 +347,6 @@ namespace LockstepKit.Replay
         ///   Network CLAUDE.md 이력 #22 가 남긴 교훈과 같다 —
         ///   *"이번엔 이게 없어서 해시 차이를 수치로 역산해야 했다"*.
         /// </summary>
-        [Key(2)]
         public ReplayProbe Probe { get; set; }
     }
 
@@ -393,70 +357,69 @@ namespace LockstepKit.Replay
     /// 전부 이미 계산되거나 즉시 얻을 수 있는 값이라 추가 비용이 사실상 없다
     /// (체크포인트 간격 = 20틱 마다 1회).
     /// </summary>
-    [MessagePackObject]
     public class ReplayProbe
     {
         /// <summary>결정론 랜덤 상태. 소비 횟수가 갈리면 여기서 먼저 드러난다.</summary>
-        [Key(0)] public uint RandomState { get; set; }
+        public uint RandomState { get; set; }
 
         /// <summary>영웅 영속 상태 해시. 17 = 딕셔너리 비어 있음(무영웅).</summary>
-        [Key(1)] public int HeroHash { get; set; }
+        public int HeroHash { get; set; }
 
         /// <summary>환경(날씨/계절 등) 상태 해시.</summary>
-        [Key(2)] public uint EnvHash { get; set; }
+        public uint EnvHash { get; set; }
 
         // ── 집합 크기 — 월드 구성이 갈렸는지 (가장 흔한 원인) ──
-        [Key(3)] public int UnitCount { get; set; }
-        [Key(4)] public int BuildingCount { get; set; }
-        [Key(5)] public int NodeCount { get; set; }
+        public int UnitCount { get; set; }
+        public int BuildingCount { get; set; }
+        public int NodeCount { get; set; }
 
         // ── 합계 — 같은 개수인데 내용이 갈렸는지 ──
         /// <summary>살아있는 유닛 수.</summary>
-        [Key(6)] public int AliveUnitCount { get; set; }
+        public int AliveUnitCount { get; set; }
         /// <summary>유닛 HP 총합.</summary>
-        [Key(7)] public long UnitHpSum { get; set; }
+        public long UnitHpSum { get; set; }
         /// <summary>유닛 서브타일 위치(mm) x+z 총합. 1mm 차이도 드러난다.</summary>
-        [Key(8)] public long UnitPosMMSum { get; set; }
+        public long UnitPosMMSum { get; set; }
         /// <summary>건물 HP 총합.</summary>
-        [Key(9)] public long BuildingHpSum { get; set; }
+        public long BuildingHpSum { get; set; }
         /// <summary>건물 작업 진행 틱 총합 (생산·건설·연구가 1틱 어긋나도 드러난다).</summary>
-        [Key(10)] public long BuildingTaskTickSum { get; set; }
+        public long BuildingTaskTickSum { get; set; }
         /// <summary>자원 노드 잔량 총합.</summary>
-        [Key(11)] public long NodeAmountSum { get; set; }
+        public long NodeAmountSum { get; set; }
 
         /// <summary>
         /// 플레이어별 식량 (인덱스 = playerId, 0~<see cref="PLAYER_SLOTS"/>-1).
         /// 자원은 '생산 개시 여부' 를 가르는 입력이라 어긋나면 수백 틱 뒤 엉뚱한 곳에서 드러난다.
         /// </summary>
-        [Key(12)] public int[] Food { get; set; }
+        public int[] Food { get; set; }
 
         /// <summary>플레이어별 목재.</summary>
-        [Key(13)] public int[] Wood { get; set; }
+        public int[] Wood { get; set; }
 
         // ── 추가 합계 (합계만으로 부분 특정) ──
         /// <summary>유닛 적재 자원 총합 (식량+목재). 채집 진행이 어긋나면 여기서 드러난다.</summary>
-        [Key(14)] public long UnitCarrySum { get; set; }
+        public long UnitCarrySum { get; set; }
         /// <summary>이동 상태 합계. 누가 멈춰/움직이는지가 갈리면 드러난다.</summary>
-        [Key(15)] public long UnitMoveStateSum { get; set; }
+        public long UnitMoveStateSum { get; set; }
         /// <summary>이동 목표 그리드 합계 (x+y).</summary>
-        [Key(16)] public long UnitTargetGridSum { get; set; }
+        public long UnitTargetGridSum { get; set; }
         /// <summary>공격 타겟 id 합계. 타겟 선택이 갈리면 드러난다.</summary>
-        [Key(17)] public long UnitAttackTargetSum { get; set; }
+        public long UnitAttackTargetSum { get; set; }
         /// <summary>마지막 공격 틱 합계. 공격 타이밍이 1틱 어긋나도 드러난다.</summary>
-        [Key(18)] public long UnitLastAttackTickSum { get; set; }
+        public long UnitLastAttackTickSum { get; set; }
         /// <summary>노드별 채집 작업자 수 합계.</summary>
-        [Key(19)] public long NodeWorkerCountSum { get; set; }
+        public long NodeWorkerCountSum { get; set; }
         /// <summary>고갈된 노드 수.</summary>
-        [Key(20)] public int NodeDepletedCount { get; set; }
+        public int NodeDepletedCount { get; set; }
         /// <summary>건물 생산 큐 길이 합계.</summary>
-        [Key(21)] public long BuildingQueueSum { get; set; }
+        public long BuildingQueueSum { get; set; }
 
         /// <summary>
         /// 마지막 타겟 탐색 틱 합계.
         /// ⚠️ 이 값은 <b>메인 desync 해시에 없다</b> — 탐색 스케줄이 어긋나도 결과(타겟)가
         /// 달라질 때까지 보이지 않는다. 그 사각지대를 메우기 위한 진단 항목.
         /// </summary>
-        [Key(26)] public long UnitLastSearchTickSum { get; set; }
+        public long UnitLastSearchTickSum { get; set; }
 
         // ── 엔티티별 해시 (정확한 특정) ──
         /// <summary>
@@ -466,16 +429,16 @@ namespace LockstepKit.Replay
         ///   실측으로 그 상황이 발생했다 — "진단 항목은 전부 일치" 로 더 좁힐 수 없었다.
         ///   이게 있으면 diff 가 <b>어느 유닛</b>인지 짚어 준다.
         /// </summary>
-        [Key(22)] public int[] UnitIds { get; set; }
+        public int[] UnitIds { get; set; }
 
         /// <summary>유닛별 상태 해시 (<c>ReplayProbeBuilder.HashUnit</c>).</summary>
-        [Key(23)] public uint[] UnitHashes { get; set; }
+        public uint[] UnitHashes { get; set; }
 
         /// <summary>건물 NetworkId 오름차순.</summary>
-        [Key(24)] public int[] BuildingIds { get; set; }
+        public int[] BuildingIds { get; set; }
 
         /// <summary>건물별 상태 해시.</summary>
-        [Key(25)] public uint[] BuildingHashes { get; set; }
+        public uint[] BuildingHashes { get; set; }
 
         /// <summary>
         /// 유닛별 <b>필드값</b> (NetworkId 오름차순). null = 구버전 파일.
@@ -487,16 +450,16 @@ namespace LockstepKit.Replay
         /// 비용: 유닛 수 × 약 70바이트 × 체크포인트 수 (95유닛 × 420 ≈ 2.8MB).
         /// 진단용으로는 충분히 감당 가능하다.
         /// </summary>
-        [Key(27)] public ReplayUnitDetail[] UnitDetails { get; set; }
+        public ReplayUnitDetail[] UnitDetails { get; set; }
 
         /// <summary>
         /// '접근 불가' 로 학습된 자원 노드 수. <b>선택을 가르는 상태</b>인데 오래 해시 밖에 있었다 —
         /// 갈리면 일꾼이 다른 노드를 고르고, 그 결과만 한참 뒤에 위치 차이로 드러난다.
         /// </summary>
-        [Key(28)] public int NodeInaccessibleCount { get; set; }
+        public int NodeInaccessibleCount { get; set; }
 
         /// <summary>학습된 노드들의 (id + 만료틱) 합 — 개수가 같고 <b>대상만 다른</b> 경우를 가른다.</summary>
-        [Key(29)] public long NodeInaccessibleSum { get; set; }
+        public long NodeInaccessibleSum { get; set; }
 
         /// <summary>진단이 훑는 playerId 개수. DesyncDetector 의 MaxHashPlayerId 와 같은 취지.</summary>
         public const int PLAYER_SLOTS = 8;
@@ -508,29 +471,28 @@ namespace LockstepKit.Replay
     /// 필드 집합은 메인 desync 해시가 보는 것 + <b>메인 해시에 없는 <c>LastSearchTick</c></b>.
     /// (탐색 스케줄이 어긋나도 결과가 달라질 때까지 안 보이던 사각지대)
     /// </summary>
-    [MessagePackObject]
     public class ReplayUnitDetail
     {
-        [Key(0)]  public int Id { get; set; }
-        [Key(1)]  public int GridX { get; set; }
-        [Key(2)]  public int GridY { get; set; }
-        [Key(3)]  public int Hp { get; set; }
-        [Key(4)]  public int Flags { get; set; }          // bit0 = Alive, bit1 = Dying
-        [Key(5)]  public int MoveState { get; set; }
-        [Key(6)]  public int PathIndex { get; set; }
-        [Key(7)]  public int TargetGridX { get; set; }
-        [Key(8)]  public int TargetGridY { get; set; }
-        [Key(9)]  public int PosMMX { get; set; }
-        [Key(10)] public int PosMMZ { get; set; }
-        [Key(11)] public int AttackTargetId { get; set; }
-        [Key(12)] public int LastAttackTick { get; set; }
-        [Key(13)] public int LastSearchTick { get; set; }
-        [Key(14)] public int GatherState { get; set; }
-        [Key(15)] public int CarryFood { get; set; }
-        [Key(16)] public int CarryWood { get; set; }
-        [Key(17)] public int GatherNodeId { get; set; }
-        [Key(18)] public int EncourageAtk { get; set; }
-        [Key(19)] public int EncourageDef { get; set; }
+        public int Id { get; set; }
+        public int GridX { get; set; }
+        public int GridY { get; set; }
+        public int Hp { get; set; }
+        public int Flags { get; set; }          // bit0 = Alive, bit1 = Dying
+        public int MoveState { get; set; }
+        public int PathIndex { get; set; }
+        public int TargetGridX { get; set; }
+        public int TargetGridY { get; set; }
+        public int PosMMX { get; set; }
+        public int PosMMZ { get; set; }
+        public int AttackTargetId { get; set; }
+        public int LastAttackTick { get; set; }
+        public int LastSearchTick { get; set; }
+        public int GatherState { get; set; }
+        public int CarryFood { get; set; }
+        public int CarryWood { get; set; }
+        public int GatherNodeId { get; set; }
+        public int EncourageAtk { get; set; }
+        public int EncourageDef { get; set; }
 
         // ── 권위 vs 캐시 (2026-08-25 추가) ──
         /// <summary>
@@ -542,27 +504,27 @@ namespace LockstepKit.Replay
         ///   실측(T9060)에서 <c>simPositionMM</c> 은 같은데 <c>unit.GridPosition</c> 만 1타일 달랐다.
         ///   권위값이 있으면 "시뮬레이터가 갈렸나 / 캐시만 갈렸나" 가 즉시 갈린다.
         /// </summary>
-        [Key(20)] public int SimGridX { get; set; }
-        [Key(21)] public int SimGridY { get; set; }
+        public int SimGridX { get; set; }
+        public int SimGridY { get; set; }
 
         /// <summary>내부 추적 점유 타일 (<c>currentOccupiedTile</c>). 점유/해제가 어긋나면 여기서 드러난다.</summary>
-        [Key(22)] public int OccupiedX { get; set; }
-        [Key(23)] public int OccupiedY { get; set; }
+        public int OccupiedX { get; set; }
+        public int OccupiedY { get; set; }
 
         /// <summary>대기 시작 틱 (-1 = 대기 아님). 타일 점유 대기가 이동 타이밍을 가른다.</summary>
-        [Key(24)] public int WaitStartTick { get; set; }
+        public int WaitStartTick { get; set; }
         /// <summary>대기 중인 타일 (진입하려는 칸).</summary>
-        [Key(25)] public int WaitTileX { get; set; }
-        [Key(26)] public int WaitTileY { get; set; }
+        public int WaitTileX { get; set; }
+        public int WaitTileY { get; set; }
 
         /// <summary>
         /// 그리드 캐시가 써진 누적 횟수 + 마지막 호출 지점(<c>Unit.GridSetSource</c>).
         /// 캐시만 갈렸을 때 <b>어느 코드가 썼는지</b>를 확정한다 — 호출부가 8곳이라 읽기로는 특정이 안 된다.
         /// </summary>
-        [Key(27)] public int GridSetCount { get; set; }
+        public int GridSetCount { get; set; }
 
         /// <summary>마지막으로 캐시를 쓴 호출 지점 (0=Unknown … 8=시뮬레이터 도착, 9=Reset).</summary>
-        [Key(28)] public int GridSetSource { get; set; }
+        public int GridSetSource { get; set; }
     }
 
     /// <summary>

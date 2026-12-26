@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Windows.Forms;
 using LockstepKit.Playtest.Audio;
+using LockstepKit.Playtest.Campaign;
 using LockstepKit.Playtest.Rendering;
 
 namespace LockstepKit.Playtest
@@ -21,6 +22,9 @@ namespace LockstepKit.Playtest
         public bool HeadlessNet;
         public string CaptureDir = "";
         public string RecordBattleDir = "";
+        public bool RecordMarchFocus;
+        public string RecordFrontendDir = "";
+        public string RecordTitleDir = "";
         public bool IsNetworkMode => !string.IsNullOrEmpty(NetHost);
     }
 
@@ -59,7 +63,28 @@ namespace LockstepKit.Playtest
         private int _recordChapterFrame;
         private int _recordSeekStartTick;
         private int _recordQuietFrames;
+        private int _feRecordFrame;
+        private int _feRecordPhase;
+        private int _fePhaseFrame;
+        private int _titleRecordFrame;
+        private bool _titleImpactFired;
+        private bool _titleEntryOrdersIssued;
+        private bool _titleFormationPulseFired;
+        private float _titleSimAccum;
+        private int _titleSimTick;
+        private readonly List<(PlaytestRtsSystem.UnitState u, int destX, int destY, int guardCenterDeg, int guardArcDeg, bool isAir, int idx)> _titleHeroes
+            = new List<(PlaytestRtsSystem.UnitState, int, int, int, int, bool, int)>(16);
         private bool _fogOfWarEnabled = true;
+
+        // 타이틀 3D 디오라마 · 캠페인/트리거 시스템 · 로비 맵 프리뷰 (제로 에셋 재사용)
+        private PlaytestRtsSystem _titleShowcaseRts;
+        private PlaytestRtsSystem _cutsceneRts = null;
+        private readonly CampaignCutsceneSequencer _cutscene = new CampaignCutsceneSequencer();
+        private readonly CampaignManager _campaign = new CampaignManager();
+        private int _lastCampaignTick = -1;
+        private float _cutsceneSimAccum;
+        private int _cutsceneTick;
+        private readonly TerrainMap _lobbyPreviewTerrain = new TerrainMap();
 
         // 제로 에셋 실시간 프로시저럴 오디오 (BGM + 스테레오 SFX)
         private readonly ProceduralAudioEngine _audio;
@@ -125,11 +150,22 @@ namespace LockstepKit.Playtest
             };
 
             // 헤드리스/자동캡처가 아닌 일반 플레이 창에서만 제로-에셋 오디오 엔진 가동
-            if (string.IsNullOrEmpty(_opt.CaptureDir))
+            if (string.IsNullOrEmpty(_opt.CaptureDir) && string.IsNullOrEmpty(_opt.RecordFrontendDir) && string.IsNullOrEmpty(_opt.RecordTitleDir))
                 _audio = new ProceduralAudioEngine();
 
             if (!_opt.IsNetworkMode && _opt.StartAiVsAi)
                 StartAiVsAiMatch();
+
+            // 로비 맵 프리뷰 및 초기 화면 결정 (CLI 자동화·네트워크 모드는 즉시 인게임 진입)
+            _hud.LobbyPreviewTerrain = _lobbyPreviewTerrain;
+            _lobbyPreviewTerrain.BuildMap(_hud.LobbyMap);
+            bool skipTitle = _opt.IsNetworkMode
+                || _opt.StartAiVsAi
+                || !string.IsNullOrEmpty(_opt.CaptureDir)
+                || !string.IsNullOrEmpty(_opt.RecordBattleDir);
+            _hud.Screen = skipTitle ? AppScreen.InGame : AppScreen.Title;
+            if (_hud.Screen == AppScreen.Title)
+                EnsureTitleShowcaseReady();
 
             _lastFrameSec = _clock.Elapsed.TotalSeconds;
             _frameTimer = new Timer { Interval = 16 };
@@ -391,7 +427,10 @@ namespace LockstepKit.Playtest
                     TogglePause();
                     break;
                 case HudActionKind.StartReplay:
-                    StartReplay();
+                    if (StartReplay())
+                        _hud.Screen = AppScreen.InGame;
+                    else
+                        ShowToast("먼저 대전을 1회 진행하면 리플레이를 볼 수 있습니다");
                     _hud.SessionPopupOpen = false;
                     break;
                 case HudActionKind.ToggleFlowField:
@@ -417,6 +456,7 @@ namespace LockstepKit.Playtest
                     break;
                 case HudActionKind.StartAiVsAi:
                     StartAiVsAiMatch();
+                    _hud.Screen = AppScreen.InGame;
                     _hud.SessionPopupOpen = false;
                     break;
                 case HudActionKind.StartNewMatch:
@@ -466,6 +506,77 @@ namespace LockstepKit.Playtest
                     ShowToast(_glView.MiniatureShaderEnabled
                         ? (_glView.IsMiniatureShaderSupported ? "미니어쳐 셰이더 켜짐 (틸트시프트 + 2048 그림자 · F7)" : $"미니어쳐 셰이더 미지원 ({_glView.MiniatureShaderStatus})")
                         : "미니어쳐 셰이더 꺼짐 — 클래식 렌더 (F7)");
+                    break;
+                case HudActionKind.GoToScreen:
+                    _audio?.PlaySfx(SfxKind.UiClick, 0.6f);
+                    _hud.SessionPopupOpen = false;
+                    ClosePopRow();
+                    ClearTargetMode();
+                    _campaign.StopCampaign();
+                    _hud.Screen = (AppScreen)param;
+                    if (_hud.Screen == AppScreen.Title || _hud.Screen == AppScreen.MultiMenu || _hud.Screen == AppScreen.MatchLobby || _hud.Screen == AppScreen.CampaignSelect)
+                    {
+                        EnsureTitleShowcaseReady();
+                        _hud.CampaignClearedMask = _campaign.GetClearedMask();
+                        if (_hud.Screen == AppScreen.MatchLobby)
+                            _lobbyPreviewTerrain.BuildMap(_hud.LobbyMap);
+                    }
+                    break;
+                case HudActionKind.StartCampaign:
+                    StartCampaignCutscene(param);
+                    break;
+                case HudActionKind.SkipCutscene:
+                    if (_campaign.IsActive && _campaign.Triggers.ControlLocked)
+                        SkipCampaignIntro();
+                    else
+                        FinishOrSkipCutscene();
+                    break;
+                case HudActionKind.LobbyCycleMap:
+                    _audio?.PlaySfx(SfxKind.UiClick, 0.55f);
+                    _hud.LobbyMap = (MapKind)(((int)_hud.LobbyMap + 1) % 3);
+                    _lobbyPreviewTerrain.BuildMap(_hud.LobbyMap);
+                    break;
+                case HudActionKind.LobbyCyclePlayers:
+                    _audio?.PlaySfx(SfxKind.UiClick, 0.55f);
+                    _hud.LobbyPlayerCount = _hud.LobbyPlayerCount == 2 ? 4 : (_hud.LobbyPlayerCount == 4 ? 8 : 2);
+                    break;
+                case HudActionKind.LobbyToggleTeamPreset:
+                    _audio?.PlaySfx(SfxKind.UiClick, 0.55f);
+                    {
+                        bool anyTeam = false;
+                        for (int p = 1; p <= _hud.LobbyPlayerCount; p++)
+                            if (_hud.LobbyTeams[p] != 0) { anyTeam = true; break; }
+                        for (int p = 1; p <= PlaytestRtsSystem.MaxPlayers; p++)
+                            _hud.LobbyTeams[p] = anyTeam ? 0 : (p <= _hud.LobbyPlayerCount / 2 ? 1 : 2);
+                    }
+                    break;
+                case HudActionKind.LobbyCycleSlotRace:
+                    if (param >= 1 && param <= PlaytestRtsSystem.MaxPlayers)
+                    {
+                        _audio?.PlaySfx(SfxKind.UiClick, 0.55f);
+                        _hud.LobbyRaces[param] = (RaceKind)(((int)_hud.LobbyRaces[param] + 1) % 3);
+                    }
+                    break;
+                case HudActionKind.LobbyCycleSlotTeam:
+                    if (param >= 1 && param <= PlaytestRtsSystem.MaxPlayers)
+                    {
+                        _audio?.PlaySfx(SfxKind.UiClick, 0.55f);
+                        _hud.LobbyTeams[param] = (_hud.LobbyTeams[param] + 1) % 3;
+                    }
+                    break;
+                case HudActionKind.LobbyToggleSpeed:
+                    _audio?.PlaySfx(SfxKind.UiClick, 0.55f);
+                    _hud.LobbySpeed = _hud.LobbySpeed == 1 ? 2 : 1;
+                    break;
+                case HudActionKind.LobbyToggleFog:
+                    _audio?.PlaySfx(SfxKind.UiClick, 0.55f);
+                    _hud.LobbyFog = !_hud.LobbyFog;
+                    break;
+                case HudActionKind.LobbyStartMatch:
+                    StartLobbyMatch();
+                    break;
+                case HudActionKind.ExitApp:
+                    Close();
                     break;
             }
         }
@@ -762,7 +873,7 @@ namespace LockstepKit.Playtest
             else _localSession.IsPaused = !_localSession.IsPaused;
         }
 
-        private void StartReplay()
+        private bool StartReplay()
         {
             bool ok = _opt.IsNetworkMode
                 ? _netSession.StartReplayFromCurrentMatch()
@@ -774,11 +885,337 @@ namespace LockstepKit.Playtest
                 ClosePopRow();
                 ResetAudioTracking();
             }
+            return ok;
+        }
+
+        private void EnsureTitleShowcaseReady()
+        {
+            if (_titleShowcaseRts != null) return;
+            var rts = new PlaytestRtsSystem(new LockstepKit.Simulation.Deterministic.DeterministicRandom(12345))
+            {
+                ActivePlayerCount = 8,
+                SelectedMap = MapKind.Hunters8P,
+                SimAiPlayerMask = 0,
+                DisableVictoryCheck = true,
+            };
+            // 타이틀 디오라마 중 3진영이 서로 공격하지 않고 사주경계하도록 동맹 설정
+            for (int p = 1; p <= PlaytestRtsSystem.MaxPlayers; p++)
+                rts.ConfiguredTeams[p] = 1;
+            rts.ResetForSimulation();
+            rts.ClearEntitiesForShowcase();
+
+            // 중앙 고지(128, 128) 외곽 경사로 입구(화면 밖)에 3진영 대표 유닛 스폰 → 타이틀 노출 후 실제 이동으로 진입!
+            _titleHeroes.Clear();
+            _titleImpactFired = false;
+            _titleEntryOrdersIssued = false;
+            _titleFormationPulseFired = false;
+            _titleSimAccum = 0f;
+            _titleSimTick = 0;
+            int heroIdx = 0;
+            void PlaceHero(int owner, UnitKind kind, int spawnX, int spawnY, int destX, int destY, int guardCenterDeg, int guardArcDeg, bool isAir = false)
+            {
+                var u = rts.SpawnUnit(owner, kind, spawnX, spawnY);
+                if (u != null)
+                {
+                    int initFacing = (int)(Math.Atan2(destY - spawnY, destX - spawnX) * 180.0 / Math.PI);
+                    u.FacingDeg = initFacing;
+                    u.PrevFacingDeg = initFacing;
+                    u.PrevXmm = u.Xmm;
+                    u.PrevYmm = u.Ymm;
+                    _titleHeroes.Add((u, destX, destY, guardCenterDeg, guardArcDeg, isAir, heroIdx++));
+                }
+            }
+
+            // 좌측 서쪽 경사로 정상(건조 지대 · 1막 화면 밖): 테란 — 시즈 탱크 · 마린 2 · 레이스 (서남/좌측 사주경계)
+            PlaceHero(1, UnitKind.SiegeTank, 112_200, 128_200, 121_600, 128_800, 112, 30);
+            PlaceHero(1, UnitKind.Marine,    111_500, 129_800, 119_400, 131_200, 142, 36);
+            PlaceHero(1, UnitKind.Marine,    113_200, 130_200, 123_400, 131_400, 104, 32);
+            PlaceHero(1, UnitKind.Wraith,    105_000, 114_000, 117_200, 125_200,  75, 25, isAir: true);
+
+            // 정면 남쪽 경사로 정상(건조 지대 · 1막 화면 밖): 프로토스 — 드라군 · 질럿 2 · 캐리어 + 인터셉터 3 (정면 사주경계)
+            PlaceHero(6, UnitKind.Dragoon,     128_000, 140_500, 128_000, 127_600,  90, 36);
+            PlaceHero(6, UnitKind.Zealot,      126_400, 141_500, 126_000, 131_000, 112, 34);
+            PlaceHero(6, UnitKind.Zealot,      129_600, 141_500, 130_000, 131_000,  68, 34);
+            PlaceHero(6, UnitKind.Carrier,     128_000, 103_000, 128_000, 117_200,  90, 20, isAir: true);
+            PlaceHero(6, UnitKind.Interceptor, 128_000,  98_000, 128_000, 117_200,  90, 20, isAir: true);
+            PlaceHero(6, UnitKind.Interceptor, 128_000,  98_000, 128_000, 117_200,  90, 20, isAir: true);
+            PlaceHero(6, UnitKind.Interceptor, 128_000,  98_000, 128_000, 117_200,  90, 20, isAir: true);
+
+            // 우측 동쪽 경사로 정상(건조 지대 · 1막 화면 밖): 저그 — 울트라리스크 · 히드라 2 · 뮤탈 (동남/우측 사주경계)
+            PlaceHero(4, UnitKind.Ultralisk, 143_800, 128_200, 134_400, 128_800,  68, 30);
+            PlaceHero(4, UnitKind.Hydralisk, 142_800, 130_000, 132_600, 131_400,  76, 32);
+            PlaceHero(4, UnitKind.Hydralisk, 144_500, 129_800, 136_600, 131_200,  38, 36);
+            PlaceHero(4, UnitKind.Mutalisk,  151_000, 114_000, 138_800, 125_200, 105, 25, isAir: true);
+
+            // 타이틀 행군 진입 시 경쾌한 리듬감을 위해 이동속도 소폭 보정
+            for (int i = 0; i < _titleHeroes.Count; i++)
+                _titleHeroes[i].u.SpeedPerTickMm = (int)(_titleHeroes[i].u.SpeedPerTickMm * 1.45f);
+
+            _titleShowcaseRts = rts;
+        }
+
+        private float UpdateTitleShowcaseAnimation(float t, float dt)
+        {
+            // 클릭 펄스(지상 임팩트 링) 갱신
+            for (int i = _pulses.Count - 1; i >= 0; i--)
+            {
+                var p = _pulses[i];
+                p.Age += dt;
+                if (p.Age >= 0.65f) _pulses.RemoveAt(i);
+                else _pulses[i] = p;
+            }
+
+            // 1막 완료(2.25s): "1MEGA SHOCK" 블럭 착지 순간 GLSL 공간 왜곡 충격파 발동!
+            if (!_titleImpactFired && t >= 2.25f)
+            {
+                _titleImpactFired = true;
+                float groundY = _titleShowcaseRts?.Terrain.GetVisualHeightM(128f, 121.2f) ?? 2f;
+                _glView.TriggerTitleShockwave(128f, groundY + 2.8f, 121.2f);
+            }
+
+            // 2막 개시(2.30s): 실제 인게임 이동 명령(IssueMove)으로 경사로를 타고 자연스럽게 고지대 진입!
+            if (!_titleEntryOrdersIssued && t >= 2.30f && _titleShowcaseRts != null)
+            {
+                _titleEntryOrdersIssued = true;
+                for (int i = 0; i < _titleHeroes.Count; i++)
+                {
+                    var h = _titleHeroes[i];
+                    if (h.u.Kind == UnitKind.Interceptor) continue;
+                    _titleShowcaseRts.IssueMove(h.u.OwnerId, new[] { h.u.Id }, h.destX, h.destY, attackMove: false);
+                }
+            }
+
+            // 실제 20Hz 시뮬레이션 틱 구동 (실제 이동·가감속·선회반경·경사로 높이 추종 적용!)
+            const float fixedStep = 0.05f;
+            _titleSimAccum += dt;
+            int steps = 0;
+            while (_titleSimAccum >= fixedStep && steps < 4)
+            {
+                _titleSimAccum -= fixedStep;
+                _titleSimTick++;
+                _titleShowcaseRts?.UpdateTick(_titleSimTick);
+                steps++;
+            }
+
+            // 전술 사주경계 리듬 함수: 좌측 주시(정지) → 부드러운 선회 → 우측 주시(정지) → 복귀
+            static float TacticalGuardScan(float timeSec, int seed)
+            {
+                float period = 3.8f + (seed % 4) * 0.45f;
+                float phase = ((timeSec + seed * 0.87f) % period) / period; // 0..1
+                if (phase < 0.34f) return -1f; // 왼쪽 섹터 주시 유지
+                if (phase < 0.50f)
+                {
+                    float k = (phase - 0.34f) / 0.16f;
+                    return -1f + 2f * (k * k * (3f - 2f * k));
+                }
+                if (phase < 0.84f) return 1f;  // 오른쪽 섹터 주시 유지
+                float k2 = (phase - 0.84f) / 0.16f;
+                return 1f - 2f * (k2 * k2 * (3f - 2f * k2));
+            }
+
+            static int StepAngleToward(int curDeg, int targetDeg, int maxStepDeg)
+            {
+                int diff = ((targetDeg - curDeg + 540) % 360) - 180;
+                if (Math.Abs(diff) <= maxStepDeg) return targetDeg;
+                return curDeg + (diff > 0 ? maxStepDeg : -maxStepDeg);
+            }
+
+            int arrivedGroundCount = 0;
+            int totalGroundCount = 0;
+
+            for (int i = 0; i < _titleHeroes.Count; i++)
+            {
+                var h = _titleHeroes[i];
+                var u = h.u;
+
+                if (u.Kind == UnitKind.Interceptor)
+                {
+                    // 캐리어 호위 인터셉터 3기: 캐리어가 중앙 상공에 도착한 뒤(4.4s) 사출 → 상공 사주경계 초계!
+                    u.PrevXmm = u.Xmm;
+                    u.PrevYmm = u.Ymm;
+                    u.PrevFacingDeg = u.FacingDeg;
+                    float launchT = Math.Max(0f, Math.Min(1f, (t - 4.35f) / 1.05f));
+                    if (launchT <= 0.001f)
+                    {
+                        u.Xmm = 128_000;
+                        u.Ymm = 90_000;
+                        u.FacingDeg = 90;
+                    }
+                    else
+                    {
+                        float launchEase = 1f - (1f - launchT) * (1f - launchT);
+                        float ang = (t - 4.35f) * 2.2f + (h.idx % 3) * 2.094f;
+                        int ox = (int)(Math.Cos(ang) * 7_400f * launchEase);
+                        int oy = (int)(Math.Sin(ang * 2f) * 3_200f * launchEase) + (int)(5_600f * launchEase);
+                        u.Xmm = 128_000 + ox;
+                        u.Ymm = 117_200 + oy;
+                        float vx = -(float)Math.Sin(ang) * 7.4f;
+                        float vy = (float)Math.Cos(ang * 2f) * 6.4f;
+                        u.FacingDeg = (int)(Math.Atan2(vy, vx) * 180.0 / Math.PI);
+                    }
+                    continue;
+                }
+
+                long ddx = u.Xmm - h.destX, ddy = u.Ymm - h.destY;
+                bool arrived = _titleEntryOrdersIssued && u.Order == UnitOrder.Idle && (ddx * ddx + ddy * ddy <= 3_200L * 3_200L);
+
+                if (!h.isAir)
+                {
+                    totalGroundCount++;
+                    if (arrived)
+                    {
+                        arrivedGroundCount++;
+                        // 정위치 도착 후: 각자 맡은 외곽/전방 섹터를 천천히 훑는 전술 사주경계(Perimeter Watch)!
+                        int desiredDeg = h.guardCenterDeg + (int)Math.Round(TacticalGuardScan(t, h.idx) * h.guardArcDeg);
+                        u.PrevFacingDeg = u.FacingDeg;
+                        u.FacingDeg = StepAngleToward(u.FacingDeg, desiredDeg, 5);
+
+                        if (u.Kind == UnitKind.SiegeTank && !u.IsSieged && t >= 4.6f)
+                        {
+                            u.IsSieged = true;
+                            AddPulse(u.Xmm, u.Ymm, 1.00f, 0.72f, 0.20f);
+                        }
+                    }
+                }
+                else if (arrived)
+                {
+                    // 공중 유닛 도착 후: 좌/우측 외곽 상공을 선회하며 공중 사주경계(실제 Patrol 명령 활용!)
+                    if (u.Kind == UnitKind.Wraith)
+                        _titleShowcaseRts?.IssuePatrol(u.OwnerId, new[] { u.Id }, 115_200, 127_800);
+                    else if (u.Kind == UnitKind.Mutalisk)
+                        _titleShowcaseRts?.IssuePatrol(u.OwnerId, new[] { u.Id }, 140_800, 127_800);
+                    else if (u.Kind == UnitKind.Carrier)
+                    {
+                        int desiredDeg = h.guardCenterDeg + (int)Math.Round(TacticalGuardScan(t, h.idx) * h.guardArcDeg);
+                        u.PrevFacingDeg = u.FacingDeg;
+                        u.FacingDeg = StepAngleToward(u.FacingDeg, desiredDeg, 2);
+                    }
+                }
+            }
+
+            // 지상 3진영 과반 도착 시점(사주경계 돌입!) 3진영 컬러 지상 링 1회 점등
+            if (!_titleFormationPulseFired && totalGroundCount > 0 && arrivedGroundCount >= totalGroundCount - 2)
+            {
+                _titleFormationPulseFired = true;
+                AddPulse(121_600, 129_400, 0.24f, 0.68f, 1.00f);
+                AddPulse(128_000, 128_800, 0.98f, 0.82f, 0.24f);
+                AddPulse(134_400, 129_400, 0.84f, 0.36f, 1.00f);
+            }
+
+            return Math.Max(0f, Math.Min(1f, _titleSimAccum / fixedStep));
+        }
+
+        private void StartCampaignCutscene(int missionIndex = 0)
+        {
+            _audio?.PlaySfx(SfxKind.UiClick, 0.7f);
+            if (_opt.IsNetworkMode) return;
+
+            var mission = CampaignManager.CreateMissionByIndex(missionIndex);
+            _hud.CampaignMissionIndex = missionIndex;
+            _localSession.SelectedMap = mission.Map;
+            _localSession.ConfiguredPlayerCount = mission.PlayerCount;
+            for (int p = 1; p <= PlaytestRtsSystem.MaxPlayers; p++)
+            {
+                _localSession.ConfiguredRaces[p] = mission.Races[p];
+                _localSession.ConfiguredTeams[p] = mission.Teams[p];
+            }
+            _localSession.P1AiEnabled = false;
+            _localSession.P2AiEnabled = false; // 오프닝 컷신 중 AI 비활성화 (트리거가 전투 개시 시 활성화)
+            _localSession.SpeedMultiplier = 1;
+            _fogOfWarEnabled = false; // 컷신 중 전체 시야
+
+            StartNewMatch();
+
+            // 트리거 연출 콜백 연결 (공간 왜곡 · 지상 핑 · 알림 · AI 토글 · 미션 클리어 저장)
+            _campaign.Triggers.OnShockwave = (wx, wy, wz) => _glView.TriggerTitleShockwave(wx, wy, wz);
+            _campaign.Triggers.OnGroundPing = (xMm, yMm, r, g, b) => AddPulse(xMm, yMm, r, g, b);
+            _campaign.Triggers.OnToast = msg => ShowToast(msg);
+            _campaign.Triggers.OnAiToggled = enabled =>
+            {
+                _localSession.P2AiEnabled = enabled;
+                if (enabled) _fogOfWarEnabled = true;
+            };
+            _campaign.Triggers.OnMissionEnded = victory =>
+            {
+                if (victory && _campaign.ActiveMission != null)
+                    _campaign.MarkMissionCleared(_campaign.ActiveMission.Id);
+            };
+
+            // 양측 락스텝 클라이언트에 동일한 초기 부대 배치 후 트리거 틱 0 시작
+            _localSession.ApplyToAllSystems(rts => mission.SetupInitialForces?.Invoke(rts));
+            _campaign.StartMission(mission, ActiveSystem, _glView, setupForces: false);
+            _lastCampaignTick = 0;
+
+            _hud.Screen = AppScreen.InGame;
+            _hud.SessionPopupOpen = false;
+            ClosePopRow();
+            ClearTargetMode();
+        }
+
+        private void SkipCampaignIntro()
+        {
+            if (!_campaign.IsActive || !_campaign.Triggers.ControlLocked) return;
+            _campaign.SkipIntroCutscene(ActiveSystem, _glView);
+            _fogOfWarEnabled = true;
+        }
+
+        private void FinishOrSkipCutscene()
+        {
+            _cutscene.Skip();
+            _hud.CutsceneLetterbox01 = 0f;
+            if (!_opt.IsNetworkMode)
+            {
+                _localSession.SelectedMap = MapKind.CanyonOutpost;
+                _localSession.ConfiguredPlayerCount = 3;
+                _localSession.ConfiguredRaces[1] = RaceKind.Terran;
+                _localSession.ConfiguredRaces[2] = RaceKind.Protoss;
+                _localSession.ConfiguredRaces[3] = RaceKind.Zerg;
+                _localSession.ConfiguredTeams[1] = 1;
+                _localSession.ConfiguredTeams[2] = 2;
+                _localSession.ConfiguredTeams[3] = 2;
+                _localSession.P1AiEnabled = false;
+                _localSession.P2AiEnabled = true;
+                _localSession.SpeedMultiplier = 1;
+                _fogOfWarEnabled = true;
+                StartNewMatch();
+                _glView.CamPitchDeg = 52f;
+                _glView.CamYawDeg = 0f;
+                FocusCameraOnBase();
+            }
+            _hud.Screen = AppScreen.InGame;
+            ShowToast("캠페인: 협곡 전초기지 — 프로토스·저그 연합 침공을 격퇴하세요!");
+        }
+
+        private void StartLobbyMatch()
+        {
+            _audio?.PlaySfx(SfxKind.UiClick, 0.7f);
+            _campaign.StopCampaign();
+            if (!_opt.IsNetworkMode)
+            {
+                _localSession.SelectedMap = _hud.LobbyMap;
+                _localSession.ConfiguredPlayerCount = _hud.LobbyPlayerCount;
+                for (int p = 1; p <= PlaytestRtsSystem.MaxPlayers; p++)
+                {
+                    _localSession.ConfiguredRaces[p] = _hud.LobbyRaces[p];
+                    _localSession.ConfiguredTeams[p] = _hud.LobbyTeams[p];
+                }
+                _localSession.P1AiEnabled = false;
+                _localSession.P2AiEnabled = true;
+                _localSession.SpeedMultiplier = _hud.LobbySpeed;
+                _fogOfWarEnabled = _hud.LobbyFog;
+                StartNewMatch();
+                _glView.CamPitchDeg = 52f;
+                _glView.CamYawDeg = 0f;
+                FocusCameraOnBase();
+            }
+            _hud.Screen = AppScreen.InGame;
+            ShowToast($"{TerrainMap.GetMapKoreanName(_hud.LobbyMap)} · {_hud.LobbyPlayerCount}P 대전 시작!");
         }
 
         private void StartAiVsAiMatch()
         {
             if (_opt.IsNetworkMode) return;
+            _campaign.StopCampaign();
             _localSession.P1AiEnabled = true;
             _localSession.P2AiEnabled = true;
             if (_localSession.SpeedMultiplier < 2) _localSession.SpeedMultiplier = 2;
@@ -808,6 +1245,36 @@ namespace LockstepKit.Playtest
 
         private void OnFormKeyDown(object sender, KeyEventArgs e)
         {
+            if (_hud.Screen != AppScreen.InGame)
+            {
+                if (_hud.Screen == AppScreen.CampaignCutscene && (e.KeyCode == Keys.Escape || e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter))
+                {
+                    FinishOrSkipCutscene();
+                    e.SuppressKeyPress = true;
+                }
+                else if (_hud.Screen == AppScreen.MatchLobby && e.KeyCode == Keys.Escape)
+                {
+                    _hud.Screen = AppScreen.MultiMenu;
+                    e.SuppressKeyPress = true;
+                }
+                else if ((_hud.Screen == AppScreen.MultiMenu || _hud.Screen == AppScreen.CampaignSelect) && e.KeyCode == Keys.Escape)
+                {
+                    _hud.Screen = AppScreen.Title;
+                    e.SuppressKeyPress = true;
+                }
+                return;
+            }
+
+            if (_hud.Screen == AppScreen.InGame && _campaign.IsActive && _campaign.Triggers.ControlLocked)
+            {
+                if (e.KeyCode == Keys.Escape || e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+                {
+                    SkipCampaignIntro();
+                    e.SuppressKeyPress = true;
+                }
+                return;
+            }
+
             if (e.Control && e.KeyCode == Keys.A)
             {
                 SelectRoleBucket(0);
@@ -839,7 +1306,35 @@ namespace LockstepKit.Playtest
                 return;
             }
             if (e.KeyCode == Keys.F9) { ToggleSpeed(); e.SuppressKeyPress = true; return; }
-            if (e.KeyCode == Keys.F10) { StartReplay(); e.SuppressKeyPress = true; return; }
+            if (e.KeyCode == Keys.F10)
+            {
+                if (e.Shift && !_opt.IsNetworkMode)
+                {
+                    string dir = System.IO.Path.Combine(AppContext.BaseDirectory, "Logs");
+                    string path = System.IO.Path.Combine(dir, $"replay_{DateTime.Now:yyyyMMdd_HHmmss}.lkrep");
+                    if (_localSession.SaveShareableReplay(path, out long bytes))
+                        ShowToast($"공유용 경량 리플레이 저장 완료 ({bytes / 1024.0:F1} KB) — {System.IO.Path.GetFileName(path)}");
+                    else
+                        ShowToast("저장할 리플레이 데이터가 없습니다.");
+                }
+                else
+                {
+                    StartReplay();
+                }
+                e.SuppressKeyPress = true;
+                return;
+            }
+            if (!_opt.IsNetworkMode && CurrentMode == SessionMode.Replay && (e.KeyCode == Keys.OemOpenBrackets || e.KeyCode == Keys.OemCloseBrackets))
+            {
+                int deltaTicks = e.KeyCode == Keys.OemOpenBrackets ? -300 : 300; // ±15초
+                int target = CurrentTick + deltaTicks;
+                if (_localSession.SeekReplayToTick(target, out string seekErr))
+                    ShowToast($"리플레이 구간 이동: {target / 20.0:F1}초 ({target}t)");
+                else
+                    ShowToast($"구간 이동 대기 중: {seekErr}");
+                e.SuppressKeyPress = true;
+                return;
+            }
             if (e.KeyCode == Keys.F11) { _glView.ShowFlowFieldDebug = !_glView.ShowFlowFieldDebug; e.SuppressKeyPress = true; return; }
             if (e.KeyCode == Keys.P) { TogglePause(); return; }
             if (e.KeyCode == Keys.M)
@@ -926,7 +1421,7 @@ namespace LockstepKit.Playtest
 
         private void OnViewMouseWheel(object sender, MouseEventArgs e)
         {
-            if (_hud.SessionPopupOpen) return;
+            if (_hud.Screen != AppScreen.InGame || _hud.SessionPopupOpen) return;
             float step = Math.Max(3.5f, _glView.CamDist * 0.12f);
             _glView.Zoom(e.Delta > 0 ? -step : step);
         }
@@ -936,6 +1431,13 @@ namespace LockstepKit.Playtest
             _glView.Focus();
             _lastMousePos = e.Location;
             _hud.MousePos = e.Location;
+
+            if (_hud.Screen != AppScreen.InGame || (_campaign.IsActive && _campaign.Triggers.ControlLocked))
+            {
+                if (e.Button == MouseButtons.Left && _glView.HitTestHud(e.Location, out var feHit) && feHit.Action != HudActionKind.BlockOnly)
+                    HandleHudAction(feHit.Action, feHit.Param);
+                return;
+            }
 
             if (e.Button == MouseButtons.Middle)
             {
@@ -1293,7 +1795,7 @@ namespace LockstepKit.Playtest
             for (int i = 0; i < rts.Units.Count; i++)
             {
                 var u = rts.Units[i];
-                if (u.Hp <= 0 || !PlaytestRtsSystem.IsEnemy(myPlayerId, u.OwnerId)) continue;
+                if (u.Hp <= 0 || !rts.IsEnemy(myPlayerId, u.OwnerId)) continue;
                 if (_fogOfWarEnabled && (!rts.FogOfWar.IsUnitVisibleTo(myPlayerId, u) || !rts.IsUnitDetectedBy(u, myPlayerId))) continue;
                 int hitR = u.RadiusMm + 1_100;
                 long dx = u.Xmm - wx, dy = u.Ymm - wy;
@@ -1331,12 +1833,131 @@ namespace LockstepKit.Playtest
             float dt = (float)Math.Min(0.1, Math.Max(0.0, now - _lastFrameSec));
             _lastFrameSec = now;
 
-            UpdateCameraFromKeyboard(dt);
+            bool recFrontend = !string.IsNullOrEmpty(_opt.RecordFrontendDir);
+            bool recTitle = !string.IsNullOrEmpty(_opt.RecordTitleDir);
+            if (recFrontend)
+            {
+                if (_feRecordFrame == 0 && _feRecordPhase == 0)
+                {
+                    ClientSize = new Size(1280, 720);
+                    System.IO.Directory.CreateDirectory(_opt.RecordFrontendDir);
+                }
+                dt = 0.05f; // 정확히 20fps 고정 타임스텝으로 매끄러운 시퀀스 녹화
+                StepRecordFrontendPreRender();
+            }
+            else if (recTitle)
+            {
+                if (_titleRecordFrame == 0)
+                {
+                    ClientSize = new Size(1280, 720);
+                    System.IO.Directory.CreateDirectory(_opt.RecordTitleDir);
+                    _hud.TitleAnimTime = 0f;
+                }
+                dt = 0.05f; // 정확히 20fps × 200프레임 = 10초 타이틀 인트로 연출 녹화
+            }
 
+            _hud.TitleAnimTime += dt;
             if (_hud.ToastTimer > 0f) _hud.ToastTimer = Math.Max(0f, _hud.ToastTimer - dt);
+
+            // ── 프론트엔드 화면 (타이틀 / 캠페인 선택 / 멀티 메뉴 / 매칭 로비): 3D 인게임 대표유닛 디오라마 ──
+            if (_hud.Screen == AppScreen.Title || _hud.Screen == AppScreen.MultiMenu || _hud.Screen == AppScreen.MatchLobby || _hud.Screen == AppScreen.CampaignSelect)
+            {
+                EnsureTitleShowcaseReady();
+                float titleAlpha = UpdateTitleShowcaseAnimation(_hud.TitleAnimTime, dt);
+                _hud.CampaignClearedMask = _campaign.GetClearedMask();
+                _hud.HasRecordedReplay = _opt.IsNetworkMode ? _netSession.HasRecordedReplay : _localSession.HasRecordedReplay;
+                _hud.FogOfWarEnabled = false;
+                _hud.HoveredUnitId = -1;
+
+                // 타이틀 시네마틱 카메라 (3막 구성):
+                // 1막(0~2.25s): 타이틀 모뉴먼트 근접 스윕 → 2막(2.25~4.50s): 3진영 경사로 진입 풀백 → 3막(4.50s+): 사주경계 궤도 파노라마
+                float t = _hud.TitleAnimTime;
+                float act1T = Math.Max(0f, Math.Min(1f, t / 2.25f));
+                float act1Ease = 1f - (1f - act1T) * (1f - act1T) * (1f - act1T);
+                float act2T = Math.Max(0f, Math.Min(1f, (t - 2.25f) / 2.25f));
+                float act2Ease = 1f - (1f - act2T) * (1f - act2T) * (1f - act2T);
+                float orbitT = Math.Max(0f, t - 4.50f);
+
+                // "SHOCK" 착지 시점(2.15s~2.55s) 미세 카메라 임팩트 진동
+                float shakeX = 0f, shakeZ = 0f;
+                if (t > 2.15f && t < 2.55f)
+                {
+                    float decay = 1f - (t - 2.15f) / 0.40f;
+                    shakeX = (float)Math.Sin(t * 68f) * 0.22f * decay;
+                    shakeZ = (float)Math.Cos(t * 54f) * 0.16f * decay;
+                }
+
+                // 인터랙티브 마우스 패럴랙스 (일반 플레이 대기 시 마우스 커서에 따라 ±3.5° 미세 시선 반응)
+                float mouseParYaw = 0f, mouseParPitch = 0f;
+                if (!recTitle && !recFrontend && _glView.ClientSize.Width > 0 && _glView.ClientSize.Height > 0)
+                {
+                    float nx = (_lastMousePos.X / (float)_glView.ClientSize.Width - 0.5f) * 2f;
+                    float ny = (_lastMousePos.Y / (float)_glView.ClientSize.Height - 0.5f) * 2f;
+                    mouseParYaw = Math.Max(-1f, Math.Min(1f, nx)) * 3.5f * act2Ease;
+                    mouseParPitch = Math.Max(-1f, Math.Min(1f, ny)) * 1.8f * act2Ease;
+                }
+
+                _glView.CamX = 128f + (float)Math.Sin(orbitT * 0.42f) * 1.4f + shakeX;
+                _glView.CamZ = 121.8f + (122.6f - 121.8f) * act1Ease + (124.8f - 122.6f) * act2Ease + shakeZ;
+                _glView.CamDist = 15.6f + (20.8f - 15.6f) * act1Ease + (25.2f - 20.8f) * act2Ease + (float)Math.Sin(orbitT * 0.50f) * 0.85f;
+                _glView.CamPitchDeg = 16.5f + (21.5f - 16.5f) * act1Ease + (24.5f - 21.5f) * act2Ease + mouseParPitch;
+                _glView.CamYawDeg = -22f * (1f - act1Ease) + (float)Math.Sin(orbitT * 0.45f) * 16f + mouseParYaw;
+                _glView.UpdateCameraMatrices();
+
+                _glView.RenderFrame(_titleShowcaseRts, titleAlpha, dt, _selectedIds, _pulses, false, Rectangle.Empty, null, _hud);
+                if (recFrontend) CaptureFrontendFrame();
+                else if (recTitle)
+                {
+                    _glView.RequestScreenshot(System.IO.Path.Combine(_opt.RecordTitleDir, $"frame_{_titleRecordFrame:D5}.jpg"));
+                    _titleRecordFrame++;
+                    if (_titleRecordFrame >= 240) Close();
+                }
+                return;
+            }
+
+            // ── 캠페인 시퀀스 컷신 (대사 없는 유닛·카메라 애니메이션) ──
+            if (_hud.Screen == AppScreen.CampaignCutscene)
+            {
+                _hud.FogOfWarEnabled = false;
+                _hud.HoveredUnitId = -1;
+                _cutsceneSimAccum += dt;
+                const float fixedStep = 0.05f; // 20Hz 시뮬레이션
+                int steps = 0;
+                while (_cutsceneSimAccum >= fixedStep && steps < 4)
+                {
+                    _cutsceneSimAccum -= fixedStep;
+                    _cutsceneTick++;
+                    _cutsceneRts?.UpdateTick(_cutsceneTick);
+                    steps++;
+                }
+                float cutAlpha = Math.Max(0f, Math.Min(1f, _cutsceneSimAccum / fixedStep));
+                bool finished = _cutscene.Update(dt, _cutsceneRts, _glView, _cutsceneTick);
+                _hud.CutsceneLetterbox01 = _cutscene.Letterbox01;
+
+                _glView.RenderFrame(_cutsceneRts, cutAlpha, dt, _selectedIds, _pulses, false, Rectangle.Empty, null, _hud);
+                if (recFrontend) CaptureFrontendFrame();
+                if (finished)
+                    FinishOrSkipCutscene();
+                return;
+            }
+
+            if (!(_campaign.IsActive && _campaign.Triggers.ControlLocked))
+                UpdateCameraFromKeyboard(dt);
 
             if (_opt.IsNetworkMode) _netSession.Update(dt);
             else _localSession.Update(dt);
+
+            // 캠페인 트리거 이벤트 20Hz 결정론 평가 & 컷신/레터박스 비주얼 갱신
+            if (_campaign.IsActive && !_opt.IsNetworkMode)
+            {
+                int curTick = CurrentTick;
+                if (curTick > _lastCampaignTick)
+                {
+                    _lastCampaignTick = curTick;
+                    _campaign.Triggers.EvaluateTick(ActiveSystem, curTick);
+                }
+                _campaign.Triggers.UpdateVisuals(dt, _glView);
+            }
 
             // 인간 플레이어 v4.0 자동 운영(정삼각형 조합 + 무상 일꾼 + 자동 채집·생산) 기본 활성화 (Lockstep 1회 전송)
             if (!_initialAutoPolicySent && CurrentMode == SessionMode.Live && ActiveSystem != null && CurrentTick >= 1)
@@ -1347,7 +1968,8 @@ namespace LockstepKit.Playtest
                     int[] defMix = { 85, 65, 55, 45, 75, 75, 65, 60, 50, 45, 50, 45 };
                     Array.Copy(defMix, _lastMix, defMix.Length);
                     IssueSetRadialMix(true, _lastMix, true);
-                    FocusCameraOnBase();
+                    if (!(_campaign.IsActive && _campaign.Triggers.ControlLocked))
+                        FocusCameraOnBase();
                 }
                 _initialAutoPolicySent = true;
             }
@@ -1376,7 +1998,7 @@ namespace LockstepKit.Playtest
             UpdateAudioFromSimulation(rts, dt);
 
             // 마우스 오버 유닛/건물 3D 투영 픽킹 (HUD 위·드래그 중·팝업 중 제외, 공중 유닛 포함 · 워포그 미공개 적 제외)
-            if (rts != null && !_hud.SessionPopupOpen && !_isDragging && !_isCameraPanning && !_isMinimapDragging && _draggedRadialSlot < 0 && !_glView.HitTestHud(_lastMousePos, out _))
+            if (rts != null && string.IsNullOrEmpty(_opt.RecordBattleDir) && !_hud.SessionPopupOpen && !_isDragging && !_isCameraPanning && !_isMinimapDragging && _draggedRadialSlot < 0 && !_glView.HitTestHud(_lastMousePos, out _))
                 _hud.HoveredUnitId = _glView.PickHoveredUnitId(rts, InterpFactor, _lastMousePos, _fogOfWarEnabled, ControlledPlayerId);
             else
                 _hud.HoveredUnitId = -1;
@@ -1409,6 +2031,96 @@ namespace LockstepKit.Playtest
                 StepAutoCapture(rts);
             else if (!string.IsNullOrEmpty(_opt.RecordBattleDir) && rts != null)
                 StepRecordBattle(rts);
+            else if (recFrontend)
+                CaptureFrontendFrame();
+        }
+
+        private void CaptureFrontendFrame()
+        {
+            _glView.RequestScreenshot(System.IO.Path.Combine(_opt.RecordFrontendDir, $"frame_{_feRecordFrame:D5}.jpg"));
+            _feRecordFrame++;
+            _fePhaseFrame++;
+        }
+
+        private void StepRecordFrontendPreRender()
+        {
+            // Phase 0: 타이틀 화면 3D 디오라마 (3.5초 = 70프레임) → 캠페인 진입
+            if (_feRecordPhase == 0)
+            {
+                if (_fePhaseFrame >= 70)
+                {
+                    StartCampaignCutscene();
+                    _feRecordPhase = 1;
+                    _fePhaseFrame = 0;
+                }
+            }
+            // Phase 1: 캠페인 컷신 전체 재생 (자동 종료 시 InGame 전환)
+            else if (_feRecordPhase == 1)
+            {
+                if (_hud.Screen == AppScreen.InGame)
+                {
+                    _feRecordPhase = 2;
+                    _fePhaseFrame = 0;
+                }
+            }
+            // Phase 2: 캠페인(협곡 전초기지) 인게임 플레이 확인 (3.5초 = 70프레임) → 멀티플레이 메뉴
+            else if (_feRecordPhase == 2)
+            {
+                if (_fePhaseFrame > 10 && _fePhaseFrame < 60)
+                {
+                    _glView.CamZ += 0.28f; // 북쪽 전초기지에서 협곡 경사로 쪽으로 살짝 팬
+                    _glView.UpdateCameraMatrices();
+                }
+                if (_fePhaseFrame >= 70)
+                {
+                    HandleHudAction(HudActionKind.GoToScreen, (int)AppScreen.MultiMenu);
+                    _feRecordPhase = 3;
+                    _fePhaseFrame = 0;
+                }
+            }
+            // Phase 3: 멀티플레이 메뉴 (2.2초 = 44프레임) → 매칭 로비
+            else if (_feRecordPhase == 3)
+            {
+                if (_fePhaseFrame >= 44)
+                {
+                    HandleHudAction(HudActionKind.GoToScreen, (int)AppScreen.MatchLobby);
+                    _feRecordPhase = 4;
+                    _fePhaseFrame = 0;
+                }
+            }
+            // Phase 4: 매칭 로비 (맵 전환 · 인원 · 팀 설정 · 종족 변경 · 속도/안개 · 방 생성 시작)
+            else if (_feRecordPhase == 4)
+            {
+                if (_fePhaseFrame == 24) HandleHudAction(HudActionKind.LobbyCycleMap, 0);          // 협곡 전초기지
+                else if (_fePhaseFrame == 52) HandleHudAction(HudActionKind.LobbyCycleMap, 0);     // 십자 고지 전장
+                else if (_fePhaseFrame == 78) HandleHudAction(HudActionKind.LobbyCyclePlayers, 0); // 2인
+                else if (_fePhaseFrame == 96) HandleHudAction(HudActionKind.LobbyCyclePlayers, 0); // 4인
+                else if (_fePhaseFrame == 118) HandleHudAction(HudActionKind.LobbyToggleTeamPreset, 0); // 1팀 vs 2팀
+                else if (_fePhaseFrame == 140)
+                {
+                    HandleHudAction(HudActionKind.LobbyCycleSlotRace, 1); // P1 → 프로토스
+                    HandleHudAction(HudActionKind.LobbyCycleSlotRace, 2); // P2 → 저그
+                }
+                else if (_fePhaseFrame == 162)
+                {
+                    HandleHudAction(HudActionKind.LobbyToggleSpeed, 0);   // 2x
+                    HandleHudAction(HudActionKind.LobbyToggleFog, 0);     // 전장의 안개 OFF
+                }
+                else if (_fePhaseFrame >= 190)
+                {
+                    HandleHudAction(HudActionKind.LobbyStartMatch, 0);    // 방 생성 → 대전 시작!
+                    _feRecordPhase = 5;
+                    _fePhaseFrame = 0;
+                }
+            }
+            // Phase 5: 로비에서 생성한 4인 팀전(십자 고지 전장) 인게임 확인 (3.5초 = 70프레임) → 녹화 종료
+            else if (_feRecordPhase == 5)
+            {
+                if (_fePhaseFrame >= 70)
+                {
+                    Close();
+                }
+            }
         }
 
         private void SyncHudState(PlaytestRtsSystem rts)
@@ -1428,6 +2140,15 @@ namespace LockstepKit.Playtest
             _hud.HasRecordedReplay = _opt.IsNetworkMode ? _netSession.HasRecordedReplay : _localSession.HasRecordedReplay;
             _hud.DesyncCount = DesyncCount;
             _hud.PingMs = _opt.IsNetworkMode ? _netSession.PingMs : -1;
+
+            // 캠페인 · 트리거 HUD 상태 동기화
+            _hud.CampaignActive = _campaign.IsActive;
+            _hud.CampaignMissionTitle = _campaign.ActiveMission?.Title;
+            _hud.CampaignControlLocked = _campaign.IsActive && _campaign.Triggers.ControlLocked;
+            _hud.CampaignResult = _campaign.IsActive ? _campaign.Triggers.MissionResult : 0;
+            _hud.CampaignObjectives = _campaign.IsActive ? _campaign.Triggers.Objectives : null;
+            if (_campaign.IsActive)
+                _hud.CutsceneLetterbox01 = _campaign.Triggers.Letterbox01;
 
             if (_opt.IsNetworkMode)
             {
@@ -1453,9 +2174,14 @@ namespace LockstepKit.Playtest
                 _hud.ConfiguredPlayerCount = _localSession.ConfiguredPlayerCount;
                 _hud.P1AiEnabled = _localSession.P1AiEnabled;
                 _hud.P2AiEnabled = _localSession.P2AiEnabled;
+                string seekTag = _localSession.IsSeekReady
+                    ? "Seek:Ready([/])"
+                    : (_localSession.SeekIndexState == LockstepKit.Replay.SeekIndexState.Building
+                        ? $"Seek:{(int)(_localSession.SeekIndexProgress * 100)}%"
+                        : "Seek:-");
                 _hud.SyncOk = _hud.IsReplay ? _localSession.ReplayHashMismatches == 0 : _localSession.DesyncCount == 0;
                 _hud.SyncText = _hud.IsReplay
-                    ? $"REPLAY 0x{_localSession.ReplayHash:X8} · 일치:{_localSession.ReplayHashMatches} 불일치:{_localSession.ReplayHashMismatches}"
+                    ? $"REPLAY 0x{_localSession.ReplayHash:X8} · 일치:{_localSession.ReplayHashMatches} 불일치:{_localSession.ReplayHashMismatches} · {seekTag}"
                     : (_hud.SyncOk
                         ? $"SYNC OK (Desync:0 · {_localSession.VerifiedTicks}t) 0x{_localSession.P1Hash:X8}"
                         : $"DESYNC ({_localSession.DesyncCount})! P1:0x{_localSession.P1Hash:X8} != P2:0x{_localSession.P2Hash:X8}");
@@ -1502,8 +2228,9 @@ namespace LockstepKit.Playtest
 
         private void StepRecordBattle(PlaytestRtsSystem rts)
         {
-            // 전체 경기 12개 하이라이트 챕터 × 300프레임 = 3,600프레임 (20fps = 정확히 3분!)
-            const int targetFrames = 3600;
+            // 장거리 이동 중심 모드(--record-march): 8챕터 × 300프레임 = 2,400프레임 (20fps = 2분)
+            // 전투 하이라이트 모드(--record-battle): 12챕터 × 300프레임 = 3,600프레임 (20fps = 3분)
+            int targetFrames = _opt.RecordMarchFocus ? 2400 : 3600;
             const int chapterFrames = 300;
             int tick = CurrentTick;
 
@@ -1520,16 +2247,19 @@ namespace LockstepKit.Playtest
                 {
                     ClientSize = new Size(1280, 720);
                     _fogOfWarEnabled = false;
-                    _glView.CamDist = 38f;
-                    _glView.CamPitchDeg = 48f;
+                    _glView.CamDist = _opt.RecordMarchFocus ? 48f : 44f;
+                    _glView.CamPitchDeg = 50f;
                     _recordSeekStartTick = Math.Max(1, tick);
                 }
                 if (!_opt.IsNetworkMode) _localSession.SpeedMultiplier = 16;
 
-                int minWait = _recordFrame == 0 ? 2200 : 650;
+                int minWait = _recordFrame == 0 ? (_opt.RecordMarchFocus ? 1400 : 2200) : 500;
                 int waited = tick - _recordSeekStartTick;
-                int cluster = TryGetHottestCombatCluster(rts, out float cx, out float cz);
-                if ((waited >= minWait && cluster >= 6) || (waited >= minWait + 1600 && cluster >= 2) || waited >= minWait + 3000)
+                int cluster = _opt.RecordMarchFocus
+                    ? TryGetBestLongMarchCluster(rts, out float cx, out float cz)
+                    : TryGetHottestCombatCluster(rts, out cx, out cz);
+                int minCluster = _opt.RecordMarchFocus ? 6 : 6;
+                if ((waited >= minWait && cluster >= minCluster) || (waited >= minWait + 1400 && cluster >= 2) || waited >= minWait + 2600)
                 {
                     if (cluster > 0)
                     {
@@ -1537,7 +2267,7 @@ namespace LockstepKit.Playtest
                         _glView.CamZ = cz;
                         _glView.UpdateCameraMatrices();
                     }
-                    if (!_opt.IsNetworkMode) _localSession.SpeedMultiplier = 1;
+                    if (!_opt.IsNetworkMode) _localSession.SpeedMultiplier = 2;
                     _recordChapterFrame = 0;
                     _recordQuietFrames = 0;
                     _recordStage = 1;
@@ -1545,15 +2275,21 @@ namespace LockstepKit.Playtest
                 return;
             }
 
-            // 고정 관전 카메라: 현재 반경 26m 안의 전투만 데드존(3.5m)+저속 감쇠로 부드럽게 추적!
-            if (TryGetLocalCombatCenter(rts, _glView.CamX, _glView.CamZ, 26f, out float tx, out float tz) > 0)
+            // 추적 카메라: 장거리 이동 모드면 이동 대열 중심을 부드럽게 따라가고, 전투 모드면 교전 중심 추적
+            int localFound = _opt.RecordMarchFocus
+                ? TryGetLocalMarchCenter(rts, _glView.CamX, _glView.CamZ, 34f, out float tx, out float tz)
+                : TryGetLocalCombatCenter(rts, _glView.CamX, _glView.CamZ, 26f, out tx, out tz);
+            if (localFound > 0)
             {
                 _recordQuietFrames = 0;
                 float ddx = tx - _glView.CamX, ddz = tz - _glView.CamZ;
                 float dist = (float)Math.Sqrt(ddx * ddx + ddz * ddz);
-                if (dist > 3.5f)
+                float deadzone = _opt.RecordMarchFocus ? 2.0f : 3.5f;
+                if (dist > deadzone)
                 {
-                    float step = Math.Min(0.32f, (dist - 3.5f) * 0.03f);
+                    float maxStep = _opt.RecordMarchFocus ? 0.55f : 0.32f;
+                    float gain = _opt.RecordMarchFocus ? 0.06f : 0.03f;
+                    float step = Math.Min(maxStep, (dist - deadzone) * gain);
                     _glView.CamX += (ddx / dist) * step;
                     _glView.CamZ += (ddz / dist) * step;
                     _glView.UpdateCameraMatrices();
@@ -1562,8 +2298,11 @@ namespace LockstepKit.Playtest
             else
             {
                 _recordQuietFrames++;
-                // 현재 보고 있던 교전이 2.5초(50프레임) 이상 완전히 끝났을 때만 다음 교전으로 깔끔하게 컷 전환!
-                if (_recordQuietFrames >= 50 && TryGetHottestCombatCluster(rts, out float nx, out float nz) >= 4)
+                int switchThreshold = _opt.RecordMarchFocus ? 35 : 50;
+                int nextCluster = _opt.RecordMarchFocus
+                    ? TryGetBestLongMarchCluster(rts, out float nx, out float nz)
+                    : TryGetHottestCombatCluster(rts, out nx, out nz);
+                if (_recordQuietFrames >= switchThreshold && nextCluster >= 3)
                 {
                     _glView.CamX = nx;
                     _glView.CamZ = nz;
@@ -1602,6 +2341,67 @@ namespace LockstepKit.Playtest
             for (int i = 0; i < pr.Count; i++)
             {
                 float x = pr[i].Xmm / 1000f, z = pr[i].Ymm / 1000f;
+                float dx = x - camX, dz = z - camZ;
+                if (dx * dx + dz * dz <= r2) { sx += x; sz += z; cnt++; }
+            }
+            if (cnt == 0) { cx = camX; cz = camZ; return 0; }
+            cx = (float)(sx / cnt);
+            cz = (float)(sz / cnt);
+            return cnt;
+        }
+
+        private static bool IsLongMarchingUnit(PlaytestRtsSystem.UnitState u)
+        {
+            if (u.Hp <= 0 || PlaytestRtsSystem.IsBuilding(u.Kind) || u.Kind == UnitKind.Worker) return false;
+            if (u.Order != UnitOrder.Move && u.Order != UnitOrder.AttackMove && u.Order != UnitOrder.AttackUnit) return false;
+            long dx = (long)u.TargetXmm - u.Xmm;
+            long dy = (long)u.TargetYmm - u.Ymm;
+            return dx * dx + dy * dy >= 18_000L * 18_000L; // 목적지까지 18m 이상 남은 장거리 행군 유닛
+        }
+
+        private static int TryGetBestLongMarchCluster(PlaytestRtsSystem rts, out float cx, out float cz)
+        {
+            cx = 0f; cz = 0f;
+            var units = rts.Units;
+            int bestCount = 0;
+            double bestSx = 0, bestSz = 0;
+            const float radiusSq = 24f * 24f;
+
+            for (int i = 0; i < units.Count; i++)
+            {
+                var u = units[i];
+                if (!IsLongMarchingUnit(u)) continue;
+                float ux = u.Xmm / 1000f, uz = u.Ymm / 1000f;
+                int c = 0;
+                double sx = 0, sz = 0;
+                for (int j = 0; j < units.Count; j++)
+                {
+                    var v = units[j];
+                    if (!IsLongMarchingUnit(v)) continue;
+                    float vx = v.Xmm / 1000f, vz = v.Ymm / 1000f;
+                    float dx = vx - ux, dz = vz - uz;
+                    if (dx * dx + dz * dz <= radiusSq) { sx += vx; sz += vz; c++; }
+                }
+                if (c > bestCount) { bestCount = c; bestSx = sx; bestSz = sz; }
+            }
+
+            if (bestCount == 0) return 0;
+            cx = (float)(bestSx / bestCount);
+            cz = (float)(bestSz / bestCount);
+            return bestCount;
+        }
+
+        private static int TryGetLocalMarchCenter(PlaytestRtsSystem rts, float camX, float camZ, float radiusM, out float cx, out float cz)
+        {
+            float r2 = radiusM * radiusM;
+            double sx = 0, sz = 0;
+            int cnt = 0;
+            var units = rts.Units;
+            for (int i = 0; i < units.Count; i++)
+            {
+                var u = units[i];
+                if (!IsLongMarchingUnit(u)) continue;
+                float x = u.Xmm / 1000f, z = u.Ymm / 1000f;
                 float dx = x - camX, dz = z - camZ;
                 if (dx * dx + dz * dz <= r2) { sx += x; sz += z; cnt++; }
             }

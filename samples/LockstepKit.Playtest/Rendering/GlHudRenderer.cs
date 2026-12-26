@@ -5,6 +5,16 @@ using System.Runtime.InteropServices;
 
 namespace LockstepKit.Playtest.Rendering
 {
+    public enum AppScreen : byte
+    {
+        Title = 0,
+        CampaignCutscene = 1,
+        MultiMenu = 2,
+        MatchLobby = 3,
+        InGame = 4,
+        CampaignSelect = 5,
+    }
+
     public enum HudControlPreset : byte
     {
         CommandFirst = 0, // Q W E R F D + B/T/V
@@ -65,6 +75,18 @@ namespace LockstepKit.Playtest.Rendering
         ToggleSfx = 31,
         ToggleFogOfWar = 32,
         ToggleMiniatureShader = 33,
+        GoToScreen = 40,        // Param: (int)AppScreen
+        StartCampaign = 41,
+        SkipCutscene = 42,
+        LobbyCycleMap = 43,
+        LobbyCyclePlayers = 44,
+        LobbyToggleTeamPreset = 45,
+        LobbyCycleSlotRace = 46, // Param: playerId (1..8)
+        LobbyCycleSlotTeam = 47, // Param: playerId (1..8)
+        LobbyToggleSpeed = 48,
+        LobbyToggleFog = 49,
+        LobbyStartMatch = 50,
+        ExitApp = 51,
     }
 
     public struct HudHitRegion
@@ -113,6 +135,32 @@ namespace LockstepKit.Playtest.Rendering
         public int ConfiguredPlayerCount = 8;
         public string ToastText;
         public float ToastTimer;
+
+        // 프론트엔드 (타이틀 · 캠페인 컷신 · 멀티 메뉴 · 매칭 로비) 상태
+        public AppScreen Screen = AppScreen.Title;
+        public float CutsceneLetterbox01;
+        public float TitleAnimTime;
+        public MapKind LobbyMap = MapKind.Hunters8P;
+        public int LobbyPlayerCount = 8;
+        public int LobbySpeed = 1;
+        public bool LobbyFog = true;
+        public readonly RaceKind[] LobbyRaces =
+        {
+            RaceKind.Terran,
+            RaceKind.Terran, RaceKind.Protoss, RaceKind.Zerg, RaceKind.Terran,
+            RaceKind.Protoss, RaceKind.Zerg, RaceKind.Terran, RaceKind.Protoss,
+        };
+        public readonly int[] LobbyTeams = new int[PlaytestRtsSystem.MaxPlayers + 1];
+        public TerrainMap LobbyPreviewTerrain;
+
+        // 캠페인 · 트리거 이벤트 HUD 상태
+        public bool CampaignActive;
+        public int CampaignMissionIndex;
+        public int CampaignClearedMask;
+        public string CampaignMissionTitle;
+        public bool CampaignControlLocked;
+        public int CampaignResult; // 0=진행중, 1=승리, 2=패배
+        public IReadOnlyList<Campaign.MissionObjective> CampaignObjectives;
 
         public string CombatKey(int idx)
         {
@@ -328,6 +376,19 @@ namespace LockstepKit.Playtest.Rendering
             float s = Clamp(Math.Min(viewW / 1440f, viewH / 860f), 0.78f, 1.12f);
             float pad = (float)Math.Round(12f * s);
 
+            if (hud.Screen != AppScreen.InGame)
+            {
+                RenderFrontendScreen(viewW, viewH, hud, s);
+                return;
+            }
+
+            // 캠페인 트리거 컷신 진행 중(조작 잠금): 인게임 HUD를 숨기고 시네마틱 레터박스만 출력
+            if (hud.CampaignActive && hud.CampaignControlLocked)
+            {
+                RenderCutsceneOverlay(viewW, viewH, hud, s);
+                return;
+            }
+
             // ① 상단 초슬림 텔레메트리 필 + 우상단 [F12] 메뉴
             DrawTopTelemetryAndMenu(viewW, rts, hud, s, pad);
 
@@ -335,6 +396,8 @@ namespace LockstepKit.Playtest.Rendering
                 DrawBanner(viewW, hud.BannerText, s, pad);
             if (!string.IsNullOrEmpty(hud.ToastText) && hud.ToastTimer > 0f)
                 DrawToast(pad, pad + 42f * s, hud.ToastText, s);
+            if (hud.CampaignActive && hud.CampaignObjectives != null && hud.CampaignObjectives.Count > 0)
+                DrawCampaignObjectivesPanel(pad, pad + (hud.ToastTimer > 0f ? 82f : 44f) * s, hud, s);
 
             if (rts != null)
             {
@@ -356,6 +419,8 @@ namespace LockstepKit.Playtest.Rendering
         public void RenderOverlay(int viewW, int viewH, PlaytestRtsSystem rts, GlHudState hud)
         {
             float s = Clamp(Math.Min(viewW / 1440f, viewH / 860f), 0.78f, 1.12f);
+
+            if (hud.Screen != AppScreen.InGame) return;
 
             // 3D 아이콘 하단 % 배지
             int fPct = Math.Max(8, (int)Math.Round(9f * s));
@@ -384,6 +449,8 @@ namespace LockstepKit.Playtest.Rendering
             // ⑥ 세션·프리셋 팝업 (F12)
             if (hud.SessionPopupOpen)
                 DrawSessionPopup(viewW, viewH, hud, s);
+            else if (hud.CampaignActive && hud.CampaignResult != 0)
+                DrawCampaignResultModal(viewW, viewH, hud, s);
 
             // 커서 추종 타겟 모드 배지
             if (!hud.SessionPopupOpen && hud.TargetMode != HudTargetMode.None)
@@ -1654,19 +1721,20 @@ namespace LockstepKit.Playtest.Rendering
             }
             else
             {
-                float w5 = (cw - 16f * s) / 5f;
-                HudActionKind[] acts = { HudActionKind.ToggleView, HudActionKind.ToggleP1Ai, HudActionKind.ToggleP2Ai, HudActionKind.StartAiVsAi, HudActionKind.StartNewMatch };
-                string[] txts = { $"시점:P{hud.ViewedPlayerId}", $"P1 AI:{(hud.P1AiEnabled ? "ON" : "OFF")}", $"P2 AI:{(hud.P2AiEnabled ? "ON" : "OFF")}", "AI vs AI", "새 판" };
-                for (int i = 0; i < 5; i++)
+                float w6 = (cw - 20f * s) / 6f;
+                HudActionKind[] acts = { HudActionKind.ToggleView, HudActionKind.ToggleP1Ai, HudActionKind.ToggleP2Ai, HudActionKind.StartAiVsAi, HudActionKind.StartNewMatch, HudActionKind.GoToScreen };
+                int[] parms = { 0, 0, 0, 0, 0, (int)AppScreen.Title };
+                string[] txts = { $"시점:P{hud.ViewedPlayerId}", $"P1 AI:{(hud.P1AiEnabled ? "ON" : "OFF")}", $"P2 AI:{(hud.P2AiEnabled ? "ON" : "OFF")}", "AI vs AI", "새 판", "타이틀" };
+                for (int i = 0; i < 6; i++)
                 {
-                    var r = new RectangleF(x + i * (w5 + 4f * s), y, w5, 34f * s);
+                    var r = new RectangleF(x + i * (w6 + 4f * s), y, w6, 34f * s);
                     DrawCompactSlot(r, null, txts[i], (i == 1 && hud.P1AiEnabled) || (i == 2 && hud.P2AiEnabled), r.Contains(hud.MousePos.X, hud.MousePos.Y), s, warn: i == 4);
-                    AddHit(r, acts[i], 0);
+                    AddHit(r, acts[i], parms[i]);
                 }
                 y += 40f * s;
 
                 // 종족 선택 (테란 / 프로토스 / 저그) + 헌터 인원 (2인 / 4인 / 8인 FFA)
-                float w6 = (cw - 20f * s) / 6f;
+                w6 = (cw - 20f * s) / 6f;
                 string[] raceNames = { "테란", "프로토스", "저그" };
                 for (int i = 0; i < 3; i++)
                 {

@@ -58,6 +58,30 @@ namespace LockstepKit.Protocol.Server
             return Result.Ok;
         }
 
+        /// <summary>
+        /// 멀티룸 중계서버 라우팅용: 서명 검증 전 토큰 페이로드에서 방 ID만 미리 읽습니다.
+        /// 반환된 값은 신뢰하지 않으며, 실제 서명·만료·방 ID 검증은 해당 방의 <see cref="Verify"/>가 수행합니다.
+        /// </summary>
+        public static bool TryPeekRoomId(string token, out string roomId)
+        {
+            roomId = null;
+            if (string.IsNullOrEmpty(token) || token.Length > 512) return false;
+            int dot = token.IndexOf('.');
+            if (dot <= 0 || dot == token.Length - 1) return false;
+            try
+            {
+                byte[] payload = FromBase64Url(token.Substring(0, dot));
+                string[] parts = Encoding.UTF8.GetString(payload).Split('|');
+                if (parts.Length != 4 || parts[0] != Version || string.IsNullOrEmpty(parts[1])) return false;
+                roomId = parts[1];
+                return true;
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+        }
+
         public static string SecretToText(byte[] secret) => Convert.ToBase64String(secret);
         public static byte[] SecretFromText(string text) => Convert.FromBase64String(text.Trim());
 

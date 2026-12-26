@@ -329,7 +329,7 @@ namespace LockstepKit.Playtest
                 {
                     ids[i] = _lobbyPlayers[i].PlayerId;
                     factions[i] = (int)StarCraftSpecs.GetDefaultRaceForPlayer(ids[i]);
-                    teams[i] = PlaytestRtsSystem.GetTeamId(ids[i]);
+                    teams[i] = ids[i];
                     colors[i] = i;
                 }
 

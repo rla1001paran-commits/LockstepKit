@@ -216,6 +216,7 @@ namespace LockstepKit.Playtest.Rendering
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void Uniform1fDelegate(int location, float v0);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void Uniform2fDelegate(int location, float v0, float v1);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void Uniform3fDelegate(int location, float v0, float v1, float v2);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void Uniform4fDelegate(int location, float v0, float v1, float v2, float v3);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void UniformMatrix4fvDelegate(int location, int count, [MarshalAs(UnmanagedType.I1)] bool transpose, float[] value);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void GenFramebuffersDelegate(int n, uint[] ids);
@@ -248,6 +249,7 @@ namespace LockstepKit.Playtest.Rendering
         public Uniform1fDelegate Uniform1f;
         public Uniform2fDelegate Uniform2f;
         public Uniform3fDelegate Uniform3f;
+        public Uniform4fDelegate Uniform4f;
         public UniformMatrix4fvDelegate UniformMatrix4fv;
 
         public GenFramebuffersDelegate GenFramebuffers;
@@ -285,6 +287,7 @@ namespace LockstepKit.Playtest.Rendering
             Uniform1f = LoadProc<Uniform1fDelegate>("glUniform1f");
             Uniform2f = LoadProc<Uniform2fDelegate>("glUniform2f");
             Uniform3f = LoadProc<Uniform3fDelegate>("glUniform3f");
+            Uniform4f = LoadProc<Uniform4fDelegate>("glUniform4f");
             UniformMatrix4fv = LoadProc<UniformMatrix4fvDelegate>("glUniformMatrix4fv");
 
             HasShaders = ActiveTexture != null && CreateShader != null && ShaderSource != null &&

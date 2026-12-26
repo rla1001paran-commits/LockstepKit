@@ -35,11 +35,24 @@ namespace LockstepKit.Playtest.Rendering
         private int _uShadowMap = -1;
         private int _uRimBoost = -1;
 
-        // Post (Tilt-Shift) 셰이더 유니폼 위치
+        // Post (Tilt-Shift + 폭발 공간 왜곡 충격파) 셰이더 유니폼 위치
         private int _uSceneTex = -1;
         private int _uTexelSize = -1;
         private int _uBlurRadius = -1;
         private int _uPostTime = -1;
+        private int _uAspect = -1;
+        private int _uWaveCount = -1;
+        private readonly int[] _uWaves = new int[MaxShockwaves];
+
+        private const int MaxShockwaves = 6;
+        private struct Shockwave
+        {
+            public bool Active;
+            public float Wx, Wy, Wz;
+            public float Age, Life, MaxUvRadius, Strength;
+        }
+        private readonly Shockwave[] _shockwaves = new Shockwave[MaxShockwaves];
+        private int _shockwaveCursor;
 
         // Shadow Map FBO (2048x2048 Depth)
         private uint _shadowFbo;
@@ -102,6 +115,10 @@ namespace LockstepKit.Playtest.Rendering
                         _uTexelSize = _gl.GetUniformLocation(_postProg, "uTexelSize");
                         _uBlurRadius = _gl.GetUniformLocation(_postProg, "uBlurRadius");
                         _uPostTime = _gl.GetUniformLocation(_postProg, "uTime");
+                        _uAspect = _gl.GetUniformLocation(_postProg, "uAspect");
+                        _uWaveCount = _gl.GetUniformLocation(_postProg, "uWaveCount");
+                        for (int wi = 0; wi < MaxShockwaves; wi++)
+                            _uWaves[wi] = _gl.GetUniformLocation(_postProg, "uWave" + wi);
                         HasPostFbo = true;
                     }
                 }
@@ -304,8 +321,44 @@ namespace LockstepKit.Playtest.Rendering
             }
         }
 
-        /// <summary>3단계: 오프스크린 3D 씬을 틸트시프트 미니어쳐 보케 + 마이크로블룸 + 색감 보정으로 백버퍼에 출력!</summary>
-        public void EndSceneCaptureAndPresentTiltShift(int w, int h, float camDist, float animTime)
+        /// <summary>폭발 월드 좌표에 화면 공간 충격파 굴절(공간 왜곡)을 등록합니다 (Zero-GC · 표현 전용).</summary>
+        public void AddShockwave(float wx, float wy, float wz, float maxUvRadius, float strength, float duration)
+        {
+            int slot = -1;
+            for (int i = 0; i < MaxShockwaves; i++)
+            {
+                if (!_shockwaves[i].Active) { slot = i; break; }
+            }
+            if (slot < 0)
+            {
+                slot = _shockwaveCursor;
+                _shockwaveCursor = (_shockwaveCursor + 1) % MaxShockwaves;
+            }
+            _shockwaves[slot] = new Shockwave
+            {
+                Active = true,
+                Wx = wx, Wy = wy, Wz = wz,
+                Age = 0f,
+                Life = Math.Max(0.18f, duration),
+                MaxUvRadius = maxUvRadius,
+                Strength = strength,
+            };
+        }
+
+        public void UpdateShockwaves(float dt)
+        {
+            if (dt <= 0f) return;
+            for (int i = 0; i < MaxShockwaves; i++)
+            {
+                if (!_shockwaves[i].Active) continue;
+                _shockwaves[i].Age += dt;
+                if (_shockwaves[i].Age >= _shockwaves[i].Life)
+                    _shockwaves[i].Active = false;
+            }
+        }
+
+        /// <summary>3단계: 오프스크린 3D 씬을 틸트시프트 미니어쳐 보케 + 폭발 공간 왜곡 충격파 + 마이크로블룸으로 출력!</summary>
+        public void EndSceneCaptureAndPresentTiltShift(int w, int h, float camDist, float animTime, GlMat4 viewProj, bool matricesValid, float blurScale = 1f)
         {
             if (!IsSupported || _sceneFbo == 0 || _postProg == 0) return;
 
@@ -329,9 +382,38 @@ namespace LockstepKit.Playtest.Rendering
 
             // 해상도(1080p 기준) 비례 틸트시프트 보케 반경: FHD/QHD에서도 미니어쳐 아웃포커싱이 선명하게 체감!
             float resScale = Math.Max(0.75f, h / 1080f);
-            float blurRad = Math.Max(6.5f, Math.Min(15.0f, 12.0f * resScale * (58f / Math.Max(30f, camDist))));
+            float blurRad = Math.Max(5.2f, Math.Min(11.8f, 9.6f * resScale * (58f / Math.Max(30f, camDist)))) * Math.Max(0f, blurScale);
             if (_uBlurRadius >= 0) _gl.Uniform1f(_uBlurRadius, blurRad);
             if (_uPostTime >= 0) _gl.Uniform1f(_uPostTime, animTime);
+            if (_uAspect >= 0) _gl.Uniform1f(_uAspect, (float)w / Math.Max(1, h));
+
+            // 활성 폭발 공간 왜곡 충격파를 화면 UV로 투영해 Post 셰이더로 전달
+            int waveCount = 0;
+            if (matricesValid && viewProj.M != null && _gl.Uniform4f != null)
+            {
+                float zoomScale = Math.Max(0.55f, Math.Min(1.35f, 44f / Math.Max(22f, camDist)));
+                for (int i = 0; i < MaxShockwaves; i++)
+                {
+                    if (!_shockwaves[i].Active) continue;
+                    ref var sw = ref _shockwaves[i];
+                    viewProj.Transform4(sw.Wx, sw.Wy, sw.Wz, 1f, out float cx, out float cy, out _, out float cw);
+                    if (cw <= 0.1f) continue;
+                    float u = (cx / cw) * 0.5f + 0.5f;
+                    float v = (cy / cw) * 0.5f + 0.5f;
+                    if (u < -0.45f || u > 1.45f || v < -0.45f || v > 1.45f) continue;
+
+                    float p = Math.Max(0f, Math.Min(1f, sw.Age / sw.Life));
+                    float curR = sw.MaxUvRadius * zoomScale * (float)Math.Pow(p, 0.70);
+                    float fade = (1f - p) * (1f - p);
+                    float curStr = sw.Strength * fade;
+                    if (curStr <= 0.0005f) continue;
+
+                    if (_uWaves[waveCount] >= 0)
+                        _gl.Uniform4f(_uWaves[waveCount], u, v, curR, curStr);
+                    waveCount++;
+                }
+            }
+            if (_uWaveCount >= 0) _gl.Uniform1i(_uWaveCount, waveCount);
 
             GlNative.glBegin(GlNative.GL_QUADS);
             GlNative.glTexCoord2f(0f, 0f); GlNative.glVertex2f(0f, 0f);
@@ -564,13 +646,11 @@ void main() {
             float strata = VNoise(vec2(vWorldPos.x * 0.9 + vWorldPos.z * 0.9, vWorldPos.y * 2.4));
             baseCol *= mix(0.85, 1.13, strata);
         }
-        // 연속 높이 등고선 기반 곡선 해변 모래 & 해안선 흰 물보라 (직각 계단 0%!)
-        float shoreWave = (VNoise(vWorldPos.xz * 0.9 + vec2(uTime * 0.45, -uTime * 0.35)) - 0.5) * 0.06;
+        // 물가 경계는 완만한 해안선에만 아주 은은한 수면 테두리 유지 (급경사 절벽 누수 방지)
+        float shoreWave = (VNoise(vWorldPos.xz * 0.8 + vec2(uTime * 0.35, -uTime * 0.25)) - 0.5) * 0.035;
         float shoreDist = (vWorldPos.y + shoreWave) - (-0.16);
-        float sandMask = 1.0 - smoothstep(0.02, 0.24, abs(shoreDist));
-        baseCol = mix(baseCol, vec3(0.76, 0.69, 0.50) * grain, sandMask * 0.55);
-        float foamLine = 1.0 - smoothstep(0.0, 0.075, abs(shoreDist + 0.01));
-        baseCol = mix(baseCol, vec3(0.95, 0.99, 1.0), foamLine * 0.72);
+        float foamLine = (1.0 - smoothstep(0.0, 0.055, abs(shoreDist + 0.01))) * smoothstep(0.62, 0.88, N.y);
+        baseCol = mix(baseCol, vec3(0.52, 0.66, 0.72), foamLine * 0.20);
     }
 
     // 2) 밝고 따뜻한 스튜디오 미니어쳐 반구 조명 (햇살 키 라이트 + 푸른 그림자 보색 대비!)
@@ -600,15 +680,15 @@ void main() {
         float gz = (r2 - r3) * 0.22 + (r1 - 0.5) * 0.10;
         vec3 wN = normalize(vec3(gx, 1.0, gz));
 
-        float wSpec = pow(max(dot(wN, H), 0.0), 56.0) * 0.85 * shadow;
-        float wFres = pow(1.0 - max(dot(wN, V), 0.0), 2.5) * 0.34;
-        float caustic = smoothstep(0.54, 0.86, r1 * 0.55 + r2 * 0.45) * 0.28 * (1.0 - vColor.a * 0.5);
+        float wSpec = pow(max(dot(wN, H), 0.0), 48.0) * 0.34 * shadow;
+        float wFres = pow(1.0 - max(dot(wN, V), 0.0), 2.8) * 0.16;
+        float caustic = smoothstep(0.58, 0.88, r1 * 0.55 + r2 * 0.45) * 0.08 * (1.0 - vColor.a * 0.5);
 
-        // 얕은 해안선 가장자리(vColor.a가 낮은 구간)에 유기적으로 넘실거리는 흰 물보라 띠!
-        float shallowFoam = (1.0 - smoothstep(0.24, 0.48, vColor.a)) * smoothstep(0.32, 0.68, r2 + sin(uTime * 2.8 + wp.x * 0.8 + wp.y * 0.8) * 0.14);
-        baseCol = mix(baseCol, vec3(0.92, 0.98, 1.0), shallowFoam * 0.82);
-        outAlpha = clamp(outAlpha + shallowFoam * 0.35, 0.0, 0.96);
-        waterAdd = vec3(0.76, 0.96, 1.0) * (wSpec + wFres + caustic);
+        // 과한 흰 물보라를 줄이고 차분한 물결 느낌만 남김
+        float shallowFoam = (1.0 - smoothstep(0.32, 0.52, vColor.a)) * smoothstep(0.42, 0.75, r2 + sin(uTime * 2.2 + wp.x * 0.6 + wp.y * 0.6) * 0.10);
+        baseCol = mix(baseCol, vec3(0.48, 0.64, 0.72), shallowFoam * 0.24);
+        outAlpha = clamp(outAlpha + shallowFoam * 0.10, 0.0, 0.92);
+        waterAdd = vec3(0.56, 0.74, 0.84) * (wSpec + wFres + caustic);
     }
 
     vec3 col = baseCol * (ambient * heightAo * 0.58 + diffuse * 0.78) * shadowTint + vec3(specBroad + specSharp) * vec3(1.0, 0.97, 0.90) + rim + waterAdd;
@@ -635,7 +715,31 @@ uniform sampler2D uSceneTex;
 uniform vec2 uTexelSize;
 uniform float uBlurRadius;
 uniform float uTime;
+uniform float uAspect;
+uniform int uWaveCount;
+uniform vec4 uWave0;
+uniform vec4 uWave1;
+uniform vec4 uWave2;
+uniform vec4 uWave3;
+uniform vec4 uWave4;
+uniform vec4 uWave5;
 varying vec2 vUv;
+
+void ApplyShockwave(vec4 w, vec2 baseUv, float aspect, inout vec2 uvOff, inout vec2 cDir, inout float cAmt) {
+    vec2 d = baseUv - w.xy;
+    vec2 da = vec2(d.x * aspect, d.y);
+    float dist = length(da);
+    float ringWidth = max(0.024, w.z * 0.24);
+    float diff = (dist - w.z) / ringWidth;
+    float band = exp(-diff * diff);
+    if (band < 0.004) return;
+    vec2 dir = dist > 0.0001 ? (da / dist) : vec2(0.0);
+    vec2 dirUv = vec2(dir.x / max(0.5, aspect), dir.y);
+    // 도넛 파동 굴절: 파면 앞쪽을 밀고 뒤쪽을 당기는 렌즈 공간 왜곡!
+    uvOff += dirUv * (band * w.w * (-diff * 1.45));
+    cDir += dirUv * (band * w.w);
+    cAmt += band * w.w;
+}
 
 vec3 AcesFilmic(vec3 x) {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
@@ -679,9 +783,22 @@ vec3 SampleFxaa(vec2 uv) {
 }
 
 void main() {
-    // 1) 틸트시프트(Tilt-Shift) 미니어쳐 초점 밴드 + 중앙 영역 FXAA 안티앨리어싱!
-    float distFromFocus = abs(vUv.y - 0.47);
-    float blurAmt = smoothstep(0.13, 0.46, distFromFocus);
+    // 0) 폭발 화면 공간 충격파 왜곡(Refraction Distortion) + 파면 미세 RGB 색수차
+    vec2 uvOff = vec2(0.0);
+    vec2 cDir = vec2(0.0);
+    float cAmt = 0.0;
+    if (uWaveCount > 0) ApplyShockwave(uWave0, vUv, uAspect, uvOff, cDir, cAmt);
+    if (uWaveCount > 1) ApplyShockwave(uWave1, vUv, uAspect, uvOff, cDir, cAmt);
+    if (uWaveCount > 2) ApplyShockwave(uWave2, vUv, uAspect, uvOff, cDir, cAmt);
+    if (uWaveCount > 3) ApplyShockwave(uWave3, vUv, uAspect, uvOff, cDir, cAmt);
+    if (uWaveCount > 4) ApplyShockwave(uWave4, vUv, uAspect, uvOff, cDir, cAmt);
+    if (uWaveCount > 5) ApplyShockwave(uWave5, vUv, uAspect, uvOff, cDir, cAmt);
+    vec2 sampleUv = clamp(vUv + uvOff, vec2(0.001), vec2(0.999));
+
+    // 1) 틸트시프트(Tilt-Shift) 미니어쳐 초점 밴드 (상단 교전 가독성을 위해 상부 초점 밴드 확대 + 소프트 블러)
+    float distTop = max(0.0, vUv.y - 0.52);
+    float distBot = max(0.0, 0.46 - vUv.y);
+    float blurAmt = max(smoothstep(0.18, 0.47, distTop), smoothstep(0.16, 0.45, distBot));
     float rad = blurAmt * uBlurRadius;
 
     vec3 col;
@@ -694,7 +811,7 @@ void main() {
             float r = sqrt((fi + 0.5) / 20.0) * rad;
             float a = fi * golden;
             vec2 off = vec2(cos(a), sin(a)) * r * uTexelSize;
-            vec3 s = texture2D(uSceneTex, clamp(vUv + off, vec2(0.001), vec2(0.999))).rgb;
+            vec3 s = texture2D(uSceneTex, clamp(sampleUv + off, vec2(0.001), vec2(0.999))).rgb;
             float luma = dot(s, vec3(0.299, 0.587, 0.114));
             float w = 1.0 + smoothstep(0.45, 1.0, luma) * 1.65;
             acc += s * w;
@@ -702,21 +819,31 @@ void main() {
         }
         col = acc / max(0.0001, wSum);
     } else {
-        col = SampleFxaa(vUv);
+        col = SampleFxaa(sampleUv);
+    }
+
+    if (cAmt > 0.0018) {
+        vec2 caOff = cDir * 0.45;
+        float rCh = texture2D(uSceneTex, clamp(sampleUv + caOff, vec2(0.001), vec2(0.999))).r;
+        float bCh = texture2D(uSceneTex, clamp(sampleUv - caOff, vec2(0.001), vec2(0.999))).b;
+        float caMix = clamp(cAmt * 24.0, 0.0, 0.72);
+        col.r = mix(col.r, rCh, caMix);
+        col.b = mix(col.b, bCh, caMix);
+        col += vec3(0.90, 0.96, 1.0) * min(0.16, cAmt * 3.6);
     }
 
     // 2) 8-tap 마이크로 블룸 (수정·레이저·쉴드·스톰·핵 폭발에 몽환적 미니어쳐 광택 후광)
     vec3 bloom = vec3(0.0);
     vec2 b1 = uTexelSize * 2.6;
     vec2 b2 = uTexelSize * 5.8;
-    bloom += max(texture2D(uSceneTex, clamp(vUv + vec2( b1.x,  b1.y), vec2(0.001), vec2(0.999))).rgb - vec3(0.72), vec3(0.0));
-    bloom += max(texture2D(uSceneTex, clamp(vUv + vec2(-b1.x,  b1.y), vec2(0.001), vec2(0.999))).rgb - vec3(0.72), vec3(0.0));
-    bloom += max(texture2D(uSceneTex, clamp(vUv + vec2( b1.x, -b1.y), vec2(0.001), vec2(0.999))).rgb - vec3(0.72), vec3(0.0));
-    bloom += max(texture2D(uSceneTex, clamp(vUv + vec2(-b1.x, -b1.y), vec2(0.001), vec2(0.999))).rgb - vec3(0.72), vec3(0.0));
-    bloom += max(texture2D(uSceneTex, clamp(vUv + vec2( b2.x,  0.0),  vec2(0.001), vec2(0.999))).rgb - vec3(0.74), vec3(0.0)) * 0.65;
-    bloom += max(texture2D(uSceneTex, clamp(vUv + vec2(-b2.x,  0.0),  vec2(0.001), vec2(0.999))).rgb - vec3(0.74), vec3(0.0)) * 0.65;
-    bloom += max(texture2D(uSceneTex, clamp(vUv + vec2( 0.0,   b2.y), vec2(0.001), vec2(0.999))).rgb - vec3(0.74), vec3(0.0)) * 0.65;
-    bloom += max(texture2D(uSceneTex, clamp(vUv + vec2( 0.0,  -b2.y), vec2(0.001), vec2(0.999))).rgb - vec3(0.74), vec3(0.0)) * 0.65;
+    bloom += max(texture2D(uSceneTex, clamp(sampleUv + vec2( b1.x,  b1.y), vec2(0.001), vec2(0.999))).rgb - vec3(0.72), vec3(0.0));
+    bloom += max(texture2D(uSceneTex, clamp(sampleUv + vec2(-b1.x,  b1.y), vec2(0.001), vec2(0.999))).rgb - vec3(0.72), vec3(0.0));
+    bloom += max(texture2D(uSceneTex, clamp(sampleUv + vec2( b1.x, -b1.y), vec2(0.001), vec2(0.999))).rgb - vec3(0.72), vec3(0.0));
+    bloom += max(texture2D(uSceneTex, clamp(sampleUv + vec2(-b1.x, -b1.y), vec2(0.001), vec2(0.999))).rgb - vec3(0.72), vec3(0.0));
+    bloom += max(texture2D(uSceneTex, clamp(sampleUv + vec2( b2.x,  0.0),  vec2(0.001), vec2(0.999))).rgb - vec3(0.74), vec3(0.0)) * 0.65;
+    bloom += max(texture2D(uSceneTex, clamp(sampleUv + vec2(-b2.x,  0.0),  vec2(0.001), vec2(0.999))).rgb - vec3(0.74), vec3(0.0)) * 0.65;
+    bloom += max(texture2D(uSceneTex, clamp(sampleUv + vec2( 0.0,   b2.y), vec2(0.001), vec2(0.999))).rgb - vec3(0.74), vec3(0.0)) * 0.65;
+    bloom += max(texture2D(uSceneTex, clamp(sampleUv + vec2( 0.0,  -b2.y), vec2(0.001), vec2(0.999))).rgb - vec3(0.74), vec3(0.0)) * 0.65;
     col += bloom * 0.16;
 
     // 3) ACES 필르믹 톤매핑 + 미니어쳐 장난감 색감 보정 (따뜻한 햇살 + 생생한 채도 + 부드러운 렌즈 비네팅)
